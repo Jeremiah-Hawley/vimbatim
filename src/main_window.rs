@@ -21,14 +21,15 @@ use crate::find_bar::FindBarView;
 use crate::font_import_modal::FontImportModal;
 use crate::formatting_ribbon::FormattingRibbon;
 use crate::keybinds::{
-    AnalyticAction, BlockAction, BoldAction, CiteAction, CiteFromLinkAction, ClearFormattingAction,
-    CloseTabAction, CommandPaletteAction, CondenseAction, CopyAction, CutAction, DeleteTagsAction,
-    EmphasisAction, FindAction, FindReplaceAction, HatAction, HighlightAction, ItalicAction,
-    NewFileAction, NewTabAction, NextTabAction, OpenFileAction, OpenFolderAction, OpenStatsAction,
-    PasteAction, PasteSmartAction, PasteWithoutFormattingAction, PocketAction, PrevTabAction,
-    RedoAction, RefreshFileTreeAction, ReopenClosedTabAction, SaveAction, SaveAsAction,
-    SelectAllAction, SelectSimilarFormattingAction, ShrinkAction, StartTimerAction,
-    SwitchActivePaneAction, TagAction, ToggleSettingsAction, ToggleSidebarAction,
+    read_mode_key, AnalyticAction, BlockAction, BoldAction, CiteAction, CiteFromLinkAction,
+    ClearFormattingAction, CloseTabAction, CommandPaletteAction, CondenseAction, CopyAction,
+    CutAction, DeleteTagsAction, EmphasisAction, FindAction, FindReplaceAction, HatAction,
+    HighlightAction, ItalicAction, NewFileAction, NewTabAction, NextTabAction, OpenFileAction,
+    OpenFolderAction, OpenStatsAction, PasteAction, PasteSmartAction, PasteWithoutFormattingAction,
+    PocketAction, PrevTabAction, ReadModeKey, RedoAction, RefreshFileTreeAction,
+    ReopenClosedTabAction, SaveAction, SaveAsAction, SelectAllAction,
+    SelectSimilarFormattingAction, ShrinkAction, StartTimerAction, SwitchActivePaneAction,
+    TagAction, ToggleReadModeAction, ToggleSettingsAction, ToggleSidebarAction,
     ToggleSidebarModeAction, UnderlineAction, UndoAction, WikifiAction, ZoomInAction,
     ZoomOutAction, ZoomResetAction,
 };
@@ -114,6 +115,33 @@ impl MainWindow {
         // — sharing one editor would make the panes fight over all four.
         let text_editor_secondary =
             cx.new(|cx| TextEditor::for_pane(state.clone(), crate::state::Pane::Secondary, cx));
+        {
+            let s = state.clone();
+            cx.intercept_keystrokes(move |event, _window, cx| {
+                if !s.read(cx).ui().read_mode
+                    || !event.context_stack.iter().any(|c| c.contains("TextEditor"))
+                {
+                    return;
+                }
+                let ks = &event.keystroke;
+                let kind = read_mode_key(s.read(cx).keybinds(), &ks.modifiers, &ks.key);
+                match kind {
+                    ReadModeKey::PassThrough => return,
+                    ReadModeKey::NextPage | ReadModeKey::PrevPage => s.update(cx, |st, cx| {
+                        if st.read_mode_page(kind == ReadModeKey::NextPage) {
+                            cx.notify();
+                        }
+                    }),
+                    ReadModeKey::Exit => s.update(cx, |st, cx| {
+                        st.toggle_read_mode();
+                        cx.notify();
+                    }),
+                    ReadModeKey::Swallow => {}
+                }
+                cx.stop_propagation();
+            })
+            .detach();
+        }
         let timer = cx.new(|cx| Timer::new(state.clone(), cx));
         let file_explorer = cx.new(|cx| FileExplorer::new(state.clone(), timer.clone(), cx));
         let find_bar = cx.new(|cx| FindBarView::new(state.clone(), cx));
@@ -1028,6 +1056,14 @@ impl MainWindow {
         });
 
         let s = state.clone();
+        cx.on_action(move |_: &ToggleReadModeAction, cx| {
+            s.update(cx, |st, cx| {
+                st.toggle_read_mode();
+                cx.notify();
+            });
+        });
+
+        let s = state.clone();
         cx.on_action(move |_: &OpenStatsAction, cx| {
             s.update(cx, |st, cx| {
                 st.toggle_word_count();
@@ -1074,6 +1110,7 @@ impl Render for MainWindow {
             _window.dispatch_action(crate::keybinds::action_for(action), cx);
         }
         let sidebar_visible = self.state.read(cx).ui().sidebar_visible;
+        let read_mode = self.state.read(cx).ui().read_mode;
         let settings_visible = self.state.read(cx).ui().settings_visible;
         let pending_close = self.state.read(cx).ui().pending_close;
         let font_import_modal_open = self.state.read(cx).ui().font_import_modal_open;
@@ -1191,13 +1228,13 @@ impl Render for MainWindow {
             // ── Tab bar ────────────────────────────────────────────────────
             .child(self.tab_bar.clone())
             // ── App toolbar (Vimbatim label, sidebar toggle, placeholders) ──
-            .child(self.app_toolbar.clone())
+            .when(!read_mode, |d| d.child(self.app_toolbar.clone()))
             // ── Formatting ribbon ──────────────────────────────────────────
             // Keep the command palette centred against the full window width.
             .child(
                 div()
                     .relative()
-                    .child(self.formatting_ribbon.clone())
+                    .when(!read_mode, |d| d.child(self.formatting_ribbon.clone()))
                     // ── Command palette ────────────────────────────────────
                     // Hosted by this ribbon-relative wrapper: centring against the
                     // *window* is what "centred" actually means to the eye,
@@ -1238,7 +1275,7 @@ impl Render for MainWindow {
                     // min_h_0 is critical: without it a flex child won't respect
                     // the parent's height and will overflow.
                     .min_h_0()
-                    .when(sidebar_visible || timer_visible, |d| {
+                    .when(!read_mode && (sidebar_visible || timer_visible), |d| {
                         d.child(
                             div()
                                 .flex()
@@ -1293,8 +1330,9 @@ impl Render for MainWindow {
                                     .min_h_0()
                                     .child(self.text_editor.clone()),
                             )
-                            .when(split_view, |d| {
-                                d.child(
+                            .when(split_view || read_mode, |d| {
+                                d.when(!read_mode, |d| {
+                                    d.child(
                                     div()
                                         .id("split-divider")
                                         .w(px(4.0))
@@ -1310,10 +1348,14 @@ impl Render for MainWindow {
                                             },
                                         ),
                                 )
+                                })
                                 .child(
                                     div()
                                         .flex()
-                                        .flex_grow(1.0 - split_ratio)
+                                        .flex_grow(if read_mode { 1.0 } else { 1.0 - split_ratio })
+                                        .when(read_mode, |d| {
+                                            d.border_l_1().border_color(rgb(p.border))
+                                        })
                                         .flex_basis(px(0.0))
                                         .min_w_0()
                                         .min_h_0()

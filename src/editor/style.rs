@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{OnceLock, RwLock};
 
-use crate::docx_parser::Paragraph;
+use crate::docx_parser::{Paragraph, Run};
 
 /// Monospace glyph advance as a fraction of its font size.
 pub(crate) const CHAR_ADVANCE_RATIO: f32 = 8.4 / 14.0;
@@ -72,6 +72,91 @@ mod tests {
         assert_eq!(heading_font_size_px(0, 2.0), None);
         assert_eq!(heading_font_size_px(2, 1.5), Some(30.0));
     }
+
+    /// A Word file names Word's fonts; those paint in the bundled stand-in
+    /// with the same character widths. Anything unbundled has no answer, so
+    /// callers fall back to the document's body font.
+    #[test]
+    fn render_font_maps_word_fonts_to_their_stand_ins() {
+        assert_eq!(render_font("Calibri").as_deref(), Some(CARLITO));
+        assert_eq!(render_font("Georgia").as_deref(), Some(GELASIO));
+        // A file from LibreOffice may already name the stand-in itself.
+        assert_eq!(render_font(CARLITO).as_deref(), Some(CARLITO));
+        assert_eq!(render_font(FONT_FAMILY).as_deref(), Some(FONT_FAMILY));
+        assert_eq!(
+            render_font(CURATED_SERIF_FONT).as_deref(),
+            Some(CURATED_SERIF_FONT)
+        );
+        assert_eq!(render_font("Times New Roman"), None);
+        assert_eq!(render_font("calibri"), None, "rFonts names are exact");
+    }
+
+    fn para_with_runs(fonts: &[Option<&str>]) -> (Paragraph, Vec<(usize, usize, usize)>) {
+        let para = Paragraph {
+            runs: fonts
+                .iter()
+                .map(|f| crate::docx_parser::Run {
+                    text: "ab".to_string(),
+                    font: f.map(str::to_string),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let spans = crate::document_ops::paragraph_run_char_spans(&para);
+        (para, spans)
+    }
+
+    /// Wrap and click math must measure what's painted: a run with no font
+    /// of its own paints in the document's body font, so it's measured in it
+    /// too — not in `FONT_FAMILY`.
+    #[test]
+    fn effective_char_font_falls_back_to_the_body_font() {
+        let (para, spans) = para_with_runs(&[None, Some("Georgia"), Some("Times New Roman")]);
+        let font = |ci| effective_char_font(Some(&para), &spans, ci, CARLITO).into_owned();
+        assert_eq!(font(0), CARLITO, "no run font: body font");
+        assert_eq!(font(2), GELASIO, "Word font: its stand-in");
+        assert_eq!(font(4), CARLITO, "unbundled font: body font");
+    }
+
+    /// Click-to-position uses one mean advance per font. Re-measured from
+    /// the bundled files the same way `SERIF_CHAR_ADVANCE_RATIO` was, so a
+    /// font update can't leave a stale constant behind.
+    #[test]
+    fn stand_in_advance_ratios_match_the_bundled_files() {
+        fn mean_advance(bytes: &[u8]) -> f32 {
+            let face = ttf_parser::Face::parse(bytes, 0).unwrap();
+            let sample = "abcdefghijklmnopqrstuvwxyz0123456789";
+            let total: u32 = sample
+                .chars()
+                .map(|c| {
+                    u32::from(
+                        face.glyph_hor_advance(face.glyph_index(c).unwrap())
+                            .unwrap(),
+                    )
+                })
+                .sum();
+            total as f32 / (sample.len() as f32 * f32::from(face.units_per_em()))
+        }
+        for (name, bytes, constant) in [
+            (
+                CARLITO,
+                include_bytes!("../../assets/Carlito-Regular.ttf").as_slice(),
+                CARLITO_CHAR_ADVANCE_RATIO,
+            ),
+            (
+                GELASIO,
+                include_bytes!("../../assets/Gelasio-Regular.ttf").as_slice(),
+                GELASIO_CHAR_ADVANCE_RATIO,
+            ),
+        ] {
+            let measured = mean_advance(bytes);
+            assert!(
+                (measured - constant).abs() < 0.001,
+                "{name}: constant {constant}, measured {measured}"
+            );
+        }
+    }
 }
 
 // Font selection and per-character metrics are presentation policy, not GPUI view code.
@@ -105,7 +190,21 @@ pub(crate) const FONT_FAMILY: &str = "DejaVu Sans Mono";
 /// that font on screen — see `apply_run_style`.
 pub(crate) const CURATED_SERIF_FONT: &str = "DejaVu Serif";
 
-pub(crate) const CURATED_FONTS: &[&str] = &[FONT_FAMILY, CURATED_SERIF_FONT];
+/// Bundled, freely-licensed (SIL OFL) stand-ins for proprietary Word fonts,
+/// with the same character widths, so a Word document wraps where Word
+/// wraps it. See `WORD_FONT_STAND_INS`.
+pub(crate) const CARLITO: &str = "Carlito";
+pub(crate) const GELASIO: &str = "Gelasio";
+
+/// Word font → the bundled stand-in that paints in its place. Calibri is
+/// Verbatim's and Word's default, so most debate files are set in it; Georgia
+/// was the serif a tester first asked for. The *Word* name is what the picker
+/// offers and what gets saved, so the file still opens in the real font in
+/// Word — only Vimbatim's own rendering substitutes.
+pub(crate) const WORD_FONT_STAND_INS: &[(&str, &str)] =
+    &[("Calibri", CARLITO), ("Georgia", GELASIO)];
+
+pub(crate) const CURATED_FONTS: &[&str] = &[FONT_FAMILY, CURATED_SERIF_FONT, "Calibri", "Georgia"];
 
 /// A user-imported font family (`font_import.rs`), registered at runtime
 /// rather than baked into `CURATED_FONTS`. `ratio` is `char_advance_ratio`'s
@@ -122,7 +221,7 @@ struct ImportedFontMeta {
 
 /// Fonts the user has imported this run (or reloaded from disk at startup —
 /// see `font_import::load_persisted`), keyed by family name. Lives here
-/// rather than on `AppState`: every consumer (`is_curated_font`,
+/// rather than on `AppState`: every consumer (`render_font`,
 /// `effective_char_font`, `effective_char_advance_ratio`,
 /// `visual_rows_for_viewport`) is a free function taking `Option<&Paragraph>`
 /// data, not an `AppState` handle, so threading it through as a parameter
@@ -181,8 +280,38 @@ pub(crate) fn unregister_imported_font(name: &str) -> Option<PathBuf> {
         .map(|m| m.dir)
 }
 
-pub(crate) fn is_curated_font(name: &str) -> bool {
-    CURATED_FONTS.contains(&name) || is_imported_font(name)
+/// The family to actually paint for a font name a document or the picker
+/// uses: the bundled families as themselves, a Word font as its stand-in
+/// (`WORD_FONT_STAND_INS`), an imported font as itself. `None` for anything
+/// else — fonts Vimbatim can't vouch for having real bold/italic faces (see
+/// `apply_run_style`), which callers render in the document's body font.
+///
+/// The one resolver painting, wrapping and click-mapping all go through, so
+/// they can't disagree about which font a character is in. An imported font
+/// is checked first, so a user who imports their own real Calibri gets it
+/// rather than the stand-in.
+pub(crate) fn render_font(name: &str) -> Option<Cow<'static, str>> {
+    if is_imported_font(name) {
+        return Some(Cow::Owned(name.to_string()));
+    }
+    match name {
+        FONT_FAMILY => Some(Cow::Borrowed(FONT_FAMILY)),
+        CURATED_SERIF_FONT => Some(Cow::Borrowed(CURATED_SERIF_FONT)),
+        _ => WORD_FONT_STAND_INS
+            .iter()
+            .find(|&&(word, stand_in)| word == name || stand_in == name)
+            .map(|&(_, stand_in)| Cow::Borrowed(stand_in)),
+    }
+}
+
+/// The family a document's body text paints in: its own `<w:docDefaults>`
+/// font when Vimbatim can render it (`render_font`), otherwise
+/// `FONT_FAMILY`. Every Verbatim file names Calibri here, so this is what
+/// makes them paint (and measure) in Carlito.
+pub(crate) fn body_render_font(doc_default: Option<&str>) -> Cow<'static, str> {
+    doc_default
+        .and_then(render_font)
+        .unwrap_or(Cow::Borrowed(FONT_FAMILY))
 }
 
 /// `CURATED_SERIF_FONT`'s counterpart to `CHAR_ADVANCE_RATIO` below — same
@@ -199,6 +328,11 @@ pub(crate) fn is_curated_font(name: &str) -> bool {
 /// decisions do *not* use this — `visual_rows_for_viewport` measures each
 /// character's real rendered width per font instead.
 pub(crate) const SERIF_CHAR_ADVANCE_RATIO: f32 = 0.589;
+
+/// Same mean-advance measurement for the bundled Word stand-ins — pinned
+/// against the bundled files by `stand_in_advance_ratios_match_the_bundled_files`.
+pub(crate) const CARLITO_CHAR_ADVANCE_RATIO: f32 = 0.470;
+pub(crate) const GELASIO_CHAR_ADVANCE_RATIO: f32 = 0.513;
 
 /// Whether a run should be left unpainted in invisibility mode.
 ///
@@ -233,6 +367,24 @@ pub(crate) fn run_is_hidden(
 }
 
 /// The font size one character actually paints at, mirroring exactly how
+/// The run character `char_idx` falls in, given `spans` from
+/// `paragraph_run_char_spans` (contiguous and in order). A binary search, not
+/// a scan: re-wrap calls this for every character of the document after every
+/// edit, and a highlighted card paragraph can have hundreds of runs, so a
+/// linear scan made each re-wrap (chars × runs). Empty runs (`start == end`)
+/// never match, same as before.
+fn span_run<'a>(
+    para: Option<&'a Paragraph>,
+    spans: &[(usize, usize, usize)],
+    char_idx: usize,
+) -> Option<&'a Run> {
+    let i = spans.partition_point(|&(_, end, _)| end <= char_idx);
+    spans
+        .get(i)
+        .filter(|&&(start, _, _)| start <= char_idx)
+        .and_then(|&(_, _, run_idx)| para.and_then(|p| p.runs.get(run_idx)))
+}
+
 /// `render()` layers its three sources: a run-level `FontSize` wins (card
 /// styles Pocket/Hat/Block/Tag/Cite and Shrink all set one), otherwise the
 /// paragraph's heading level, otherwise the configured body size. Already
@@ -244,10 +396,7 @@ pub(crate) fn effective_char_size_px(
     normal_size_px: f32,
     zoom: f32,
 ) -> f32 {
-    let run = spans
-        .iter()
-        .find(|(start, end, _)| char_idx >= *start && char_idx < *end)
-        .and_then(|(_, _, run_idx)| para.and_then(|p| p.runs.get(*run_idx)));
+    let run = span_run(para, spans, char_idx);
     if let Some(run) = run {
         if run.size > 0 {
             return run.size as f32 / 2.0 * zoom;
@@ -260,26 +409,23 @@ pub(crate) fn effective_char_size_px(
 }
 
 /// The font family one character actually paints at — mirrors
-/// `apply_run_style`'s own rule exactly (a curated `run.font` wins,
-/// anything else falls back to `FONT_FAMILY`), so wrap/click/scroll math
-/// always measures against the same font that's actually painted.
-/// `Cow::Borrowed` for the two compile-time-known outcomes (no allocation on
-/// the hot path); `Cow::Owned` only when the run names an imported font,
-/// whose name isn't `'static`.
-pub(crate) fn effective_char_font(
+/// `apply_run_style`'s own rule exactly (a renderable `run.font` wins,
+/// anything else inherits the document's body font, `body_font`, from the
+/// row it sits in), so wrap/click/scroll math always measures against the
+/// same font that's actually painted. Measuring unstyled runs in
+/// `FONT_FAMILY` instead of the body font put every click in a Calibri
+/// document on the wrong character. No allocation on the hot path except
+/// for a run naming an imported font, whose name isn't `'static`.
+pub(crate) fn effective_char_font<'a>(
     para: Option<&Paragraph>,
     spans: &[(usize, usize, usize)],
     char_idx: usize,
-) -> Cow<'static, str> {
-    let run = spans
-        .iter()
-        .find(|(start, end, _)| char_idx >= *start && char_idx < *end)
-        .and_then(|(_, _, run_idx)| para.and_then(|p| p.runs.get(*run_idx)));
-    match run.and_then(|r| r.font.as_deref()) {
-        Some(CURATED_SERIF_FONT) => Cow::Borrowed(CURATED_SERIF_FONT),
-        Some(name) if is_imported_font(name) => Cow::Owned(name.to_string()),
-        _ => Cow::Borrowed(FONT_FAMILY),
-    }
+    body_font: &'a str,
+) -> Cow<'a, str> {
+    span_run(para, spans, char_idx)
+        .and_then(|r| r.font.as_deref())
+        .and_then(render_font)
+        .unwrap_or(Cow::Borrowed(body_font))
 }
 
 /// `column_for_x_in_row`/`x_for_col_in_row`'s per-character advance-ratio
@@ -295,10 +441,13 @@ pub(crate) fn effective_char_advance_ratio(
     para: Option<&Paragraph>,
     spans: &[(usize, usize, usize)],
     char_idx: usize,
+    body_font: &str,
 ) -> f32 {
-    match effective_char_font(para, spans, char_idx).as_ref() {
+    match effective_char_font(para, spans, char_idx, body_font).as_ref() {
         CURATED_SERIF_FONT => SERIF_CHAR_ADVANCE_RATIO,
         FONT_FAMILY => CHAR_ADVANCE_RATIO,
+        CARLITO => CARLITO_CHAR_ADVANCE_RATIO,
+        GELASIO => GELASIO_CHAR_ADVANCE_RATIO,
         name => imported_font_ratio(name).unwrap_or(CHAR_ADVANCE_RATIO),
     }
 }

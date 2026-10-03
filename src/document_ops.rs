@@ -99,10 +99,10 @@ pub fn sync_insert_char(paragraphs: &mut Vec<Paragraph>, byte_offset: usize, ch:
     true
 }
 
-/// Keeps `paragraphs` in sync with inserting `text` at `byte_offset`, one
-/// character at a time via `sync_insert_char` — simple and correct at the
-/// cost of not being O(1) for multi-line paste, which isn't a hot path in
-/// this editor.
+/// Keeps `paragraphs` in sync with inserting `text` at `byte_offset`: each
+/// line of `text` joins the run it lands inside (inheriting its formatting,
+/// exactly as typing it would), and each `'\n'` splits the paragraph via the
+/// same `split_paragraph_at` pressing Enter uses.
 pub fn sync_insert_str(paragraphs: &mut Vec<Paragraph>, byte_offset: usize, text: &str) {
     sync_insert_str_impl(paragraphs, byte_offset, text, None);
 }
@@ -132,56 +132,83 @@ fn sync_insert_str_impl(
     text: &str,
     runs: Option<&[Run]>,
 ) {
+    /*
+     * Resolves the insertion point once and then *carries* it forward as
+     * text goes in, a line at a time. This used to insert one character at a
+     * time and re-resolve every character's position with
+     * `resolve_position`, which scans from the top of the document — so a
+     * paste cost (pasted chars × document size): seconds for one card near
+     * the end of a long file, minutes for a big one.
+     *
+     * The carried position is exactly what that per-character re-resolve
+     * produced: text inserted into run `r` at `off` leaves the caret at
+     * `(p, r, off + len)`, and a split leaves it at the start of the new
+     * paragraph, `(p + 1, 0, 0)`. The one exception is a split that doesn't
+     * happen (`split_paragraph_at` returning false — Enter on an empty list
+     * item outdents instead); the position is re-resolved there, as before.
+     *
+     * Each `'\n'` still goes through `split_paragraph_at`, the primitive
+     * Enter uses, so the "no run's text contains '\n'" invariant the rest of
+     * this module relies on holds. With `runs`, each incoming run keeps its
+     * own formatting as a run of its own; this branch fires on the app's own
+     * clipboard data too, because `runs_in_range` emits a dedicated `"\n"`
+     * run for every paragraph boundary a copied selection crosses.
+     */
     let mut offset = byte_offset;
-    match runs {
-        None => {
-            for ch in text.chars() {
-                sync_insert_char(paragraphs, offset, ch);
-                offset += ch.len_utf8();
+    let mut pos = resolve_position(paragraphs, offset);
+    let plain = [Run {
+        text: text.to_string(),
+        ..Run::default()
+    }];
+    for run in runs.unwrap_or(&plain) {
+        for (i, piece) in run.text.split('\n').enumerate() {
+            if i > 0 {
+                let (para_idx, run_idx, char_offset) = pos;
+                offset += 1;
+                pos = if split_paragraph_at(paragraphs, para_idx, run_idx, char_offset) {
+                    (para_idx + 1, 0, 0)
+                } else {
+                    resolve_position(paragraphs, offset)
+                };
             }
+            if piece.is_empty() {
+                continue;
+            }
+            pos = if runs.is_some() {
+                insert_styled_piece(paragraphs, pos, piece, run)
+            } else {
+                // Plain text joins the run it lands inside, like typing.
+                let (para_idx, run_idx, char_offset) = pos;
+                paragraphs[para_idx].runs[run_idx]
+                    .text
+                    .insert_str(char_offset, piece);
+                paragraphs[para_idx].unsupported_xml = None;
+                (para_idx, run_idx, char_offset + piece.len())
+            };
+            offset += piece.len();
         }
-        Some(runs) => {
-            // Each incoming run keeps its own formatting rather than
-            // inheriting whatever's already at the insertion point — still
-            // driven one *character* at a time (matching sync_insert_str's
-            // own "simple and correct" tradeoff above) so a `'\n'` inside a
-            // run's text splits the paragraph structurally via the exact
-            // same primitive `sync_insert_char` uses, instead of corrupting
-            // the "no run's text contains '\n'" invariant the rest of this
-            // module relies on. This *does* fire on data produced by this
-            // app's own `encode`/`decode`: `runs_in_range` emits a dedicated
-            // `"\n"` run for every paragraph boundary a copied selection
-            // crosses, so a multi-paragraph paste always sends at least one
-            // run through this branch.
-            for run in runs {
-                for ch in run.text.chars() {
-                    if ch == '\n' {
-                        let (para_idx, run_idx, char_offset) = resolve_position(paragraphs, offset);
-                        split_paragraph_at(paragraphs, para_idx, run_idx, char_offset);
-                    } else {
-                        insert_styled_char(paragraphs, offset, ch, run);
-                    }
-                    offset += ch.len_utf8();
-                }
-            }
-            // Re-fuses the one-char-at-a-time runs above back into one run
-            // per contiguous same-formatting stretch — the same cleanup
-            // `apply_formatting` already runs after its own splits.
-            for para in paragraphs.iter_mut() {
-                merge_adjacent_same_format_runs(&mut para.runs);
-            }
+    }
+    if runs.is_some() {
+        // Fuses each pasted run into its same-formatting neighbours — the same
+        // cleanup `apply_formatting` already runs after its own splits.
+        for para in paragraphs.iter_mut() {
+            merge_adjacent_same_format_runs(&mut para.runs);
         }
     }
 }
 
-/// Inserts a single character as its own run carrying `style`'s formatting
-/// (not the run it lands inside's) at `byte_offset`, splitting the
-/// surrounding run first via `split_run_at_position` when the insertion
-/// point falls in the middle of one.
-fn insert_styled_char(paragraphs: &mut [Paragraph], byte_offset: usize, ch: char, style: &Run) {
-    let (para_idx, run_idx, char_offset) = resolve_position(paragraphs, byte_offset);
+/// Inserts `piece` (no `'\n'`) as its own run carrying `style`'s formatting —
+/// not the formatting of the run it lands inside — at `pos`, splitting that
+/// run first when `pos` falls in the middle of it. Returns the position just
+/// after the inserted text.
+fn insert_styled_piece(
+    paragraphs: &mut [Paragraph],
+    (para_idx, run_idx, char_offset): (usize, usize, usize),
+    piece: &str,
+    style: &Run,
+) -> (usize, usize, usize) {
     let mut new_run = style.clone();
-    new_run.text = ch.to_string();
+    new_run.text = piece.to_string();
 
     let run_len = paragraphs[para_idx].runs[run_idx].text.len();
     let insert_at = if char_offset == 0 {
@@ -194,6 +221,7 @@ fn insert_styled_char(paragraphs: &mut [Paragraph], byte_offset: usize, ch: char
     };
     paragraphs[para_idx].runs.insert(insert_at, new_run);
     paragraphs[para_idx].unsupported_xml = None;
+    (para_idx, insert_at, piece.len())
 }
 
 fn split_paragraph_at(

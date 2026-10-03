@@ -88,7 +88,9 @@ impl AppState {
     }
 
     pub fn open_editor_context_menu(&mut self, menu: EditorContextMenu) {
-        self.ui.editor_context_menu = Some(menu);
+        if !self.ui.read_mode {
+            self.ui.editor_context_menu = Some(menu);
+        }
     }
 
     pub fn open_find_bar(&mut self) {
@@ -414,5 +416,33 @@ impl AppState {
 
     pub fn toggle_print_layout(&mut self) {
         self.ui.print_layout = !self.ui.print_layout;
+    }
+
+    fn max_read_page(&self) -> usize {
+        self.ui.read_page_count.saturating_sub(2)
+    }
+
+    /// Moves the spread one page, stopping with the final page on the right.
+    pub fn read_mode_page(&mut self, forward: bool) -> bool {
+        let current = self.ui.read_page.unwrap_or(0);
+        let next = if forward {
+            current.saturating_add(1).min(self.max_read_page())
+        } else {
+            current.saturating_sub(1)
+        };
+        self.ui.read_page = Some(next);
+        next != current
+    }
+
+    /// Places an uninitialized spread at the current scroll page and clamps it after relayout.
+    pub(crate) fn sync_read_page(&mut self, page_at_scroll: usize, count: usize) -> usize {
+        self.ui.read_page_count = count.max(1);
+        let page = self
+            .ui
+            .read_page
+            .unwrap_or(page_at_scroll)
+            .min(self.max_read_page());
+        self.ui.read_page = Some(page);
+        page
     }
 }

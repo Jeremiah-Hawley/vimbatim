@@ -4,20 +4,24 @@
 // sends the test-attribute expansion into infinite recursion if it's in
 // scope here.
 use super::{
-    build_visual_rows, column_for_x_in_row, display_line, document_lines, effective_char_font,
-    effective_char_size_px, expand_rows_for_display, heading_font_size_px, hidden_wrap_rows,
-    line_col_from_mouse_position, line_font_px, line_for_y, line_height_px, line_segments,
-    list_item_ordinal, list_marker_text, list_marker_text_for_level,
-    nearest_wrap_row_for_display_row, page_scroll_offset, paints_run_box, real_row_height_px,
-    row_cache_is_valid_for, row_edge_target_col, row_slot_px, run_is_hidden,
-    scrollbar_fade_opacity, selection_span_for_line, slot_count_for_paragraph, spell_ranges_cached,
-    sub_cursor_for_run, text_line_box_px, to_letter, to_roman, usable_wrap_width,
-    visual_row_for_line_col, visual_row_step, x_for_col_in_row, RowCache, RowEdge, SegmentStyle,
-    SpellCache, CARD_BOX_EXTRA_PX, CHAR_ADVANCE_RATIO, CURATED_SERIF_FONT, EMPHASIS_BOX_EXTRA_PX,
-    FONT_FAMILY, LINE_HEIGHT_PX, LINE_HEIGHT_RATIO, LIST_GUTTER_PX, ROW_SUBDIVISIONS,
-    SCROLLBAR_GUTTER_PX, SCROLLBAR_IDLE_OPACITY, SCROLLBAR_MIN_THUMB_PX, SERIF_CHAR_ADVANCE_RATIO,
+    build_visual_rows_reusing, column_for_x_in_row, display_line, document_lines,
+    effective_char_font, effective_char_size_px, expand_rows_for_display, heading_font_size_px,
+    hidden_wrap_rows, line_col_from_mouse_position, line_font_px, line_for_y, line_height_px,
+    line_segments, list_item_ordinal, list_marker_text, list_marker_text_for_level,
+    nearest_wrap_row_for_display_row, paints_run_box, real_row_height_px, row_cache_is_valid_for,
+    row_edge_target_col, row_slot_px, run_is_hidden, scrollbar_fade_opacity,
+    selection_span_for_line, slot_count_for_paragraph, spell_ranges_cached, sub_cursor_for_run,
+    text_line_box_px, to_letter, to_roman, usable_wrap_width, visual_row_for_line_col,
+    visual_row_step, x_for_col_in_row, RowCache, RowEdge, SegmentStyle, SpellCache,
+    CARD_BOX_EXTRA_PX, CHAR_ADVANCE_RATIO, CURATED_SERIF_FONT, EMPHASIS_BOX_EXTRA_PX, FONT_FAMILY,
+    LINE_HEIGHT_PX, LINE_HEIGHT_RATIO, LIST_GUTTER_PX, ROW_SUBDIVISIONS, SCROLLBAR_GUTTER_PX,
+    SCROLLBAR_IDLE_OPACITY, SCROLLBAR_MIN_THUMB_PX, SERIF_CHAR_ADVANCE_RATIO,
 };
 use crate::docx_parser::{Alignment, ListItem, ListKind, Paragraph, Run};
+use crate::editor::geometry::{
+    caret_anchor_if_visible, caret_anchored_offset, page_count, page_index_for_offset, page_step,
+};
+use crate::editor::layout::build_visual_rows;
 use crate::editor::layout::wrap_line_into_rows;
 use crate::editor::style::effective_char_advance_ratio;
 use crate::state::AppState;
@@ -215,7 +219,7 @@ fn test_column_in_row_uses_the_rendered_body_size() {
     for col in [0usize, 1, 5, 20, 60] {
         let x = col as f32 * char_width;
         assert_eq!(
-            column_for_x_in_row(x, None, &[], 0, 80, 11.0, 1.0),
+            column_for_x_in_row(x, None, &[], 0, 80, 11.0, 1.0, FONT_FAMILY,),
             col,
             "click at column {col}",
         );
@@ -225,16 +229,31 @@ fn test_column_in_row_uses_the_rendered_body_size() {
 #[test]
 fn test_column_in_row_rounds_to_the_nearest_boundary() {
     let w = 11.0 * CHAR_ADVANCE_RATIO; // 6.6
-    assert_eq!(column_for_x_in_row(w * 0.4, None, &[], 0, 10, 11.0, 1.0), 0);
-    assert_eq!(column_for_x_in_row(w * 0.6, None, &[], 0, 10, 11.0, 1.0), 1);
+    assert_eq!(
+        column_for_x_in_row(w * 0.4, None, &[], 0, 10, 11.0, 1.0, FONT_FAMILY,),
+        0
+    );
+    assert_eq!(
+        column_for_x_in_row(w * 0.6, None, &[], 0, 10, 11.0, 1.0, FONT_FAMILY,),
+        1
+    );
 }
 
 #[test]
 fn test_column_in_row_clamps_negative_and_past_the_end() {
-    assert_eq!(column_for_x_in_row(-30.0, None, &[], 0, 10, 11.0, 1.0), 0);
-    assert_eq!(column_for_x_in_row(9999.0, None, &[], 0, 10, 11.0, 1.0), 10);
+    assert_eq!(
+        column_for_x_in_row(-30.0, None, &[], 0, 10, 11.0, 1.0, FONT_FAMILY,),
+        0
+    );
+    assert_eq!(
+        column_for_x_in_row(9999.0, None, &[], 0, 10, 11.0, 1.0, FONT_FAMILY,),
+        10
+    );
     // An empty row has no column but 0.
-    assert_eq!(column_for_x_in_row(50.0, None, &[], 4, 4, 11.0, 1.0), 0);
+    assert_eq!(
+        column_for_x_in_row(50.0, None, &[], 4, 4, 11.0, 1.0, FONT_FAMILY,),
+        0
+    );
 }
 
 /// Bug report: clicking a centered line placed the cursor to the right of
@@ -275,6 +294,7 @@ fn line_col_from_mouse_position_accounts_for_center_alignment() {
         11.0,
         &paragraphs,
         line_height_px(11.0, 1.0),
+        FONT_FAMILY,
     );
     assert_eq!((line, col), (0, 0));
 }
@@ -322,7 +342,7 @@ fn test_column_in_row_tracks_zoom() {
     for zoom in [0.5f32, 1.0, 1.5, 2.0] {
         let w = 11.0 * CHAR_ADVANCE_RATIO * zoom;
         assert_eq!(
-            column_for_x_in_row(12.0 * w, None, &[], 0, 40, 11.0, zoom),
+            column_for_x_in_row(12.0 * w, None, &[], 0, 40, 11.0, zoom, FONT_FAMILY,),
             12,
             "zoom {zoom}"
         );
@@ -354,7 +374,8 @@ fn test_column_in_row_follows_a_run_level_font_size() {
                 0,
                 16,
                 11.0,
-                1.0
+                1.0,
+                FONT_FAMILY,
             ),
             col,
             "block-sized column {col}",
@@ -373,8 +394,11 @@ fn test_column_in_row_follows_a_run_level_font_size() {
 #[test]
 fn test_x_for_col_in_row_round_trips_with_column_for_x_in_row() {
     for col in [0usize, 1, 5, 10] {
-        let x = x_for_col_in_row(col, None, &[], 0, 10, 11.0, 1.0);
-        assert_eq!(column_for_x_in_row(x, None, &[], 0, 10, 11.0, 1.0), col);
+        let x = x_for_col_in_row(col, None, &[], 0, 10, 11.0, 1.0, FONT_FAMILY);
+        assert_eq!(
+            column_for_x_in_row(x, None, &[], 0, 10, 11.0, 1.0, FONT_FAMILY,),
+            col
+        );
     }
 
     let para = Paragraph {
@@ -387,9 +411,9 @@ fn test_x_for_col_in_row_round_trips_with_column_for_x_in_row() {
     };
     let spans = crate::document_ops::paragraph_run_char_spans(&para);
     for col in [1usize, 5, 10] {
-        let x = x_for_col_in_row(col, Some(&para), &spans, 0, 16, 11.0, 1.0);
+        let x = x_for_col_in_row(col, Some(&para), &spans, 0, 16, 11.0, 1.0, FONT_FAMILY);
         assert_eq!(
-            column_for_x_in_row(x, Some(&para), &spans, 0, 16, 11.0, 1.0),
+            column_for_x_in_row(x, Some(&para), &spans, 0, 16, 11.0, 1.0, FONT_FAMILY,),
             col
         );
     }
@@ -398,8 +422,8 @@ fn test_x_for_col_in_row_round_trips_with_column_for_x_in_row() {
 #[test]
 fn test_x_for_col_in_row_clamps_past_the_end() {
     assert_eq!(
-        x_for_col_in_row(50, None, &[], 0, 10, 11.0, 1.0),
-        x_for_col_in_row(10, None, &[], 0, 10, 11.0, 1.0)
+        x_for_col_in_row(50, None, &[], 0, 10, 11.0, 1.0, FONT_FAMILY,),
+        x_for_col_in_row(10, None, &[], 0, 10, 11.0, 1.0, FONT_FAMILY,)
     );
 }
 
@@ -501,13 +525,22 @@ fn test_column_in_row_handles_mixed_sizes_within_one_row() {
 
     // Boundary between the two runs.
     assert_eq!(
-        column_for_x_in_row(5.0 * body, Some(&para), &spans, 0, 10, 11.0, 1.0),
+        column_for_x_in_row(
+            5.0 * body,
+            Some(&para),
+            &spans,
+            0,
+            10,
+            11.0,
+            1.0,
+            FONT_FAMILY,
+        ),
         5
     );
     // Three characters into the larger run.
     let x = 5.0 * body + 3.0 * cite;
     assert_eq!(
-        column_for_x_in_row(x, Some(&para), &spans, 0, 10, 11.0, 1.0),
+        column_for_x_in_row(x, Some(&para), &spans, 0, 10, 11.0, 1.0, FONT_FAMILY,),
         8
     );
 }
@@ -564,8 +597,8 @@ fn test_effective_char_size_prefers_run_then_heading_then_body() {
 /// Bug report: choosing a font from the Font Family picker didn't
 /// visibly change anything. `effective_char_font` is the piece that
 /// tells wrap/click/scroll math which font a character actually paints
-/// at — it must mirror `apply_run_style`'s own rule (a curated
-/// `run.font` wins, anything else falls back to `FONT_FAMILY`) or wrap
+/// at — it must mirror `apply_run_style`'s own rule (a renderable
+/// `run.font` wins, anything else falls back to the body font) or wrap
 /// decisions and what's on screen would disagree.
 #[test]
 fn test_effective_char_font_follows_run_font_only_when_curated() {
@@ -578,7 +611,7 @@ fn test_effective_char_font_follows_run_font_only_when_curated() {
     };
     let none_spans = crate::document_ops::paragraph_run_char_spans(&none);
     assert_eq!(
-        effective_char_font(Some(&none), &none_spans, 0),
+        effective_char_font(Some(&none), &none_spans, 0, FONT_FAMILY,),
         FONT_FAMILY
     );
 
@@ -592,29 +625,31 @@ fn test_effective_char_font_follows_run_font_only_when_curated() {
     };
     let serif_spans = crate::document_ops::paragraph_run_char_spans(&serif);
     assert_eq!(
-        effective_char_font(Some(&serif), &serif_spans, 0),
+        effective_char_font(Some(&serif), &serif_spans, 0, FONT_FAMILY,),
         CURATED_SERIF_FONT
     );
 
-    // An uncurated font (e.g. read from a real imported .docx naming
-    // "Georgia" or "Calibri") must not be applied — falls back to
-    // FONT_FAMILY exactly like `apply_run_style` does.
+    // A font Vimbatim can't render (e.g. a real .docx naming "Times New
+    // Roman", which has no bundled stand-in) must not be applied — falls
+    // back to the body font exactly like `apply_run_style` does. Calibri and
+    // Georgia used to be the examples here; they now render as their
+    // bundled stand-ins (`render_font_maps_word_fonts_to_their_stand_ins`).
     let uncurated = Paragraph {
         runs: vec![Run {
             text: "ab".into(),
-            font: Some("Georgia".to_string()),
+            font: Some("Times New Roman".to_string()),
             ..Run::default()
         }],
         ..Paragraph::default()
     };
     let uncurated_spans = crate::document_ops::paragraph_run_char_spans(&uncurated);
     assert_eq!(
-        effective_char_font(Some(&uncurated), &uncurated_spans, 0),
+        effective_char_font(Some(&uncurated), &uncurated_spans, 0, FONT_FAMILY,),
         FONT_FAMILY
     );
 
     // No paragraph data at all falls back to FONT_FAMILY too.
-    assert_eq!(effective_char_font(None, &[], 0), FONT_FAMILY);
+    assert_eq!(effective_char_font(None, &[], 0, FONT_FAMILY,), FONT_FAMILY);
 }
 
 #[test]
@@ -629,11 +664,11 @@ fn test_effective_char_advance_ratio_matches_effective_char_font() {
     };
     let spans = crate::document_ops::paragraph_run_char_spans(&serif);
     assert_eq!(
-        effective_char_advance_ratio(Some(&serif), &spans, 0),
+        effective_char_advance_ratio(Some(&serif), &spans, 0, FONT_FAMILY,),
         SERIF_CHAR_ADVANCE_RATIO
     );
     assert_eq!(
-        effective_char_advance_ratio(None, &[], 0),
+        effective_char_advance_ratio(None, &[], 0, FONT_FAMILY,),
         CHAR_ADVANCE_RATIO
     );
 }
@@ -663,7 +698,8 @@ fn test_column_in_row_uses_serif_ratio_for_a_serif_run() {
                 0,
                 10,
                 11.0,
-                1.0
+                1.0,
+                FONT_FAMILY,
             ),
             col,
         );
@@ -1141,7 +1177,7 @@ fn test_visual_row_step_up_into_wrapped_continuation_row() {
     // the font-size-aware column math (covered separately below).
     let rows = vec![(0, 0, 5), (0, 6, 11), (1, 0, 3)];
     assert_eq!(
-        visual_row_step(&rows, 2, 0, -1, &[], 11.0, 1.0),
+        visual_row_step(&rows, 2, 0, -1, &[], 11.0, 1.0, FONT_FAMILY,),
         Some((0, 6))
     );
 }
@@ -1150,7 +1186,7 @@ fn test_visual_row_step_up_into_wrapped_continuation_row() {
 fn test_visual_row_step_down_into_wrapped_continuation_row() {
     let rows = vec![(0, 0, 5), (0, 6, 11), (1, 0, 3)];
     assert_eq!(
-        visual_row_step(&rows, 0, 3, 1, &[], 11.0, 1.0),
+        visual_row_step(&rows, 0, 3, 1, &[], 11.0, 1.0, FONT_FAMILY,),
         Some((0, 9))
     );
 }
@@ -1159,7 +1195,7 @@ fn test_visual_row_step_down_into_wrapped_continuation_row() {
 fn test_visual_row_step_preserves_screen_column() {
     let rows = vec![(0, 0, 10), (1, 0, 10)];
     assert_eq!(
-        visual_row_step(&rows, 0, 4, 1, &[], 11.0, 1.0),
+        visual_row_step(&rows, 0, 4, 1, &[], 11.0, 1.0, FONT_FAMILY,),
         Some((1, 4))
     );
 }
@@ -1168,7 +1204,7 @@ fn test_visual_row_step_preserves_screen_column() {
 fn test_visual_row_step_clamps_to_shorter_target_row() {
     let rows = vec![(0, 0, 10), (1, 0, 3)];
     assert_eq!(
-        visual_row_step(&rows, 0, 8, 1, &[], 11.0, 1.0),
+        visual_row_step(&rows, 0, 8, 1, &[], 11.0, 1.0, FONT_FAMILY,),
         Some((1, 3))
     );
 }
@@ -1176,7 +1212,10 @@ fn test_visual_row_step_clamps_to_shorter_target_row() {
 #[test]
 fn test_visual_row_step_up_past_first_row_is_none() {
     let rows = vec![(0, 0, 5)];
-    assert_eq!(visual_row_step(&rows, 0, 2, -1, &[], 11.0, 1.0), None);
+    assert_eq!(
+        visual_row_step(&rows, 0, 2, -1, &[], 11.0, 1.0, FONT_FAMILY,),
+        None
+    );
 }
 
 /// The reported bug: cursor near the end of an 11pt line, pressing `k`
@@ -1209,7 +1248,7 @@ fn test_visual_row_step_lands_on_pixel_equivalent_column_across_a_font_size_chan
     let rows = vec![(0, 0, 20), (1, 0, 20)];
     // Moving up (line 1, col 18) -> (line 0, the 16pt row).
     assert_eq!(
-        visual_row_step(&rows, 1, 18, -1, &paragraphs, 11.0, 1.0),
+        visual_row_step(&rows, 1, 18, -1, &paragraphs, 11.0, 1.0, FONT_FAMILY,),
         Some((0, 12)),
         "must preserve on-screen X position, not the raw character index"
     );
@@ -1218,7 +1257,10 @@ fn test_visual_row_step_lands_on_pixel_equivalent_column_across_a_font_size_chan
 #[test]
 fn test_visual_row_step_down_past_last_row_is_none() {
     let rows = vec![(0, 0, 5)];
-    assert_eq!(visual_row_step(&rows, 0, 2, 1, &[], 11.0, 1.0), None);
+    assert_eq!(
+        visual_row_step(&rows, 0, 2, 1, &[], 11.0, 1.0, FONT_FAMILY,),
+        None
+    );
 }
 
 // ── highlight_color_hex / heading_font_size_px ──────────────────────────
@@ -1629,6 +1671,12 @@ fn test_row_cache(tab_id: usize, content_version: u64, viewport_width: f32, zoom
         paragraphs: Rc::new(Vec::new()),
         display_to_wrap: Rc::new(Vec::new()),
         wrap_to_display: Rc::new(Vec::new()),
+        wrap_key: crate::editor::layout::WrapKey {
+            wrap_width_px: viewport_width,
+            zoom,
+            normal_size_px: 14.0,
+            body_font: FONT_FAMILY.to_string(),
+        },
     }
 }
 
@@ -1842,57 +1890,32 @@ fn test_hidden_rows_get_no_display_slot() {
     assert_eq!(wrap_to_display, vec![n - 1, n, 2 * n - 1]);
 }
 
-// ── read mode paging ─────────────────────────────────────────────────────
-
-/// The two guarantees together: a page advances by whole rows only, so
-/// nothing is skipped, and by a *full* screenful of them, so nothing
-/// fully-read repeats.
+// ── read mode pagination ─────────────────────────────────────────────────
 #[test]
-fn test_page_scroll_advances_by_whole_rows() {
-    // 100px viewport, 24px rows -> 4 whole rows fit (96px), not 100.
-    assert_eq!(
-        page_scroll_offset(0.0, 100.0, 24.0, 1000.0, true),
-        Some(-96.0)
-    );
-    // ...and back up by the same amount.
-    assert_eq!(
-        page_scroll_offset(-96.0, 100.0, 24.0, 1000.0, false),
-        Some(0.0)
-    );
+fn test_page_step_is_whole_rows_and_at_least_one() {
+    assert_eq!(page_step(100.0, 24.0), 96.0);
+    assert_eq!(page_step(10.0, 24.0), 24.0);
 }
-
 #[test]
-fn test_page_scroll_stops_at_the_document_ends() {
-    // Already at the top: nothing above to page to.
-    assert_eq!(page_scroll_offset(0.0, 100.0, 24.0, 1000.0, false), None);
-    // Already at the bottom.
-    assert_eq!(page_scroll_offset(-1000.0, 100.0, 24.0, 1000.0, true), None);
-    // A partial page remaining still moves, clamped to the end rather
-    // than overshooting into blank space.
-    assert_eq!(
-        page_scroll_offset(-950.0, 100.0, 24.0, 1000.0, true),
-        Some(-1000.0)
-    );
+fn test_page_count_includes_short_last_page() {
+    assert_eq!(page_count(1000.0, 100.0, 24.0), 11);
 }
-
-/// A viewport shorter than one row must still advance, or the keys lock up.
 #[test]
-fn test_page_scroll_advances_at_least_one_row() {
-    assert_eq!(
-        page_scroll_offset(0.0, 10.0, 24.0, 1000.0, true),
-        Some(-24.0)
-    );
+fn test_page_count_exact_multiple_has_no_phantom_page() {
+    assert_eq!(page_count(192.0, 100.0, 24.0), 2);
+    assert_eq!(page_count(192.0001, 100.0, 24.0), 2);
 }
-
-/// Rows scale with zoom, so a page must too — otherwise zoomed-in text
-/// would page by more lines than are on screen and skip content.
 #[test]
-fn test_page_scroll_follows_zoom() {
-    let zoomed_row = 24.0 * 2.0;
-    assert_eq!(
-        page_scroll_offset(0.0, 100.0, zoomed_row, 1000.0, true),
-        Some(-96.0)
-    );
+fn test_page_count_short_or_empty_document_is_one_page() {
+    assert_eq!(page_count(50.0, 100.0, 24.0), 1);
+    assert_eq!(page_count(0.0, 100.0, 24.0), 1);
+}
+#[test]
+fn test_page_index_for_offset() {
+    assert_eq!(page_index_for_offset(0.0, 100.0, 24.0), 0);
+    assert_eq!(page_index_for_offset(-50.0, 100.0, 24.0), 0);
+    assert_eq!(page_index_for_offset(-146.0, 100.0, 24.0), 1);
+    assert_eq!(page_index_for_offset(-191.9999, 100.0, 24.0), 2);
 }
 
 // ── spell cache ──────────────────────────────────────────────────────────
@@ -2326,14 +2349,6 @@ fn scroll_extent_reaches_last_display_slot() {
                 0.0
             );
             assert_eq!(max_scroll_for_display_rows(&[], slot, viewport), 0.0);
-
-            // Page by complete text lines, not their six layout slots.
-            let next = page_scroll_offset(0.0, viewport, line, max_y, true).unwrap();
-            assert!((next + (2.0 * line).min(max_y)).abs() < 0.001);
-            assert_eq!(
-                page_scroll_offset(-max_y, viewport, line, max_y, true),
-                None
-            );
         }
     }
 }
@@ -3129,6 +3144,7 @@ fn test_line_col_from_mouse_position_accounts_for_list_gutter_width() {
         11.0,
         &[list_para],
         line_height_px(11.0, 1.0),
+        FONT_FAMILY,
     );
     let (_line, col_plain) = line_col_from_mouse_position(
         position,
@@ -3140,9 +3156,211 @@ fn test_line_col_from_mouse_position_accounts_for_list_gutter_width() {
         11.0,
         &[plain_para],
         line_height_px(11.0, 1.0),
+        FONT_FAMILY,
     );
     assert!(
         col_list < col_plain,
         "list col {col_list} should be earlier than plain col {col_plain}"
+    );
+}
+
+/// Re-wrap looks up every character's run, for the whole document, after
+/// every edit. A linear scan of the paragraph's runs per character made that
+/// (chars × runs) — a heavily highlighted card paragraph has hundreds of
+/// runs — and froze large formatted files on every keystroke and paste.
+#[test]
+fn test_char_style_lookup_is_not_linear_in_run_count() {
+    let runs: Vec<Run> = (0..5000)
+        .map(|i| Run {
+            text: "card".to_string(),
+            size: if i % 2 == 0 { 22 } else { 0 },
+            ..Run::default()
+        })
+        .collect();
+    let para = Paragraph {
+        runs,
+        ..Paragraph::default()
+    };
+    let spans = crate::document_ops::paragraph_run_char_spans(&para);
+    let started = std::time::Instant::now();
+    let mut total = 0.0;
+    for ci in 0..20_000 {
+        total += effective_char_size_px(Some(&para), &spans, ci, 14.0, 1.0);
+        let _ = crate::editor::style::effective_char_font(Some(&para), &spans, ci, FONT_FAMILY);
+    }
+    let elapsed = started.elapsed();
+    // Even runs are 11px, odd runs fall back to the 14px body size.
+    assert_eq!(total, 10_000.0 * 11.0 + 10_000.0 * 14.0);
+    assert!(
+        elapsed < std::time::Duration::from_millis(300),
+        "20k lookups over 5k runs took {elapsed:?}"
+    );
+}
+
+// ── incremental re-wrap ──────────────────────────────────────────────────
+
+fn rewrap_paras(texts: &[&str]) -> (Vec<String>, Vec<Paragraph>) {
+    let paras: Vec<Paragraph> = texts
+        .iter()
+        .map(|t| Paragraph {
+            runs: vec![Run {
+                text: t.to_string(),
+                ..Run::default()
+            }],
+            ..Paragraph::default()
+        })
+        .collect();
+    (texts.iter().map(|t| t.to_string()).collect(), paras)
+}
+
+/// Re-wraps `new` reusing `old`'s rows, and checks the result is exactly
+/// what a full re-wrap gives. Returns which lines had to be measured.
+fn rewrap_and_compare(old: &[&str], new: &[&str]) -> Vec<usize> {
+    let (old_lines, old_paras) = rewrap_paras(old);
+    let (new_lines, new_paras) = rewrap_paras(new);
+    let old_rows = build_visual_rows(&old_lines, 64.0, &mut |_, _, _| 8.0);
+    let full = build_visual_rows(&new_lines, 64.0, &mut |_, _, _| 8.0);
+    let mut measured = Vec::new();
+    let reused = build_visual_rows_reusing(
+        &new_lines,
+        &new_paras,
+        Some((&old_paras, &old_rows)),
+        64.0,
+        &mut |li, _, _| {
+            if measured.last() != Some(&li) {
+                measured.push(li);
+            }
+            8.0
+        },
+    );
+    assert_eq!(reused, full, "reused rows differ from a full re-wrap");
+    measured
+}
+
+// 64px at 8px/char = 8 chars a row, so "aaaa bbbb cccc" wraps to 2 rows.
+
+#[test]
+fn test_rewrap_only_measures_the_edited_paragraph() {
+    let measured = rewrap_and_compare(
+        &["one", "aaaa bbbb cccc", "three", "four"],
+        &["one", "aaaa bbbb cccc dddd eeee", "three", "four"],
+    );
+    assert_eq!(measured, vec![1]);
+}
+
+/// Enter / a multi-line paste: every paragraph after the edit moves down,
+/// so reused rows must have their line numbers shifted, not just copied.
+#[test]
+fn test_rewrap_shifts_rows_after_inserted_paragraphs() {
+    let measured = rewrap_and_compare(
+        &["one", "two", "aaaa bbbb cccc", "four"],
+        &["one", "new a", "new b", "two", "aaaa bbbb cccc", "four"],
+    );
+    assert_eq!(measured, vec![1, 2]);
+}
+
+#[test]
+fn test_rewrap_shifts_rows_after_deleted_paragraphs() {
+    let measured = rewrap_and_compare(
+        &["one", "gone", "gone too", "aaaa bbbb cccc", "four"],
+        &["one", "aaaa bbbb cccc", "four"],
+    );
+    assert!(
+        measured.is_empty(),
+        "pure deletion re-measured {measured:?}"
+    );
+}
+
+#[test]
+fn test_rewrap_handles_edits_at_both_ends() {
+    assert_eq!(
+        rewrap_and_compare(&["a", "b", "c"], &["A", "b", "c"]),
+        vec![0]
+    );
+    assert_eq!(
+        rewrap_and_compare(&["a", "b", "c"], &["a", "b", "C"]),
+        vec![2]
+    );
+    assert_eq!(rewrap_and_compare(&["a", "b"], &["a", "b", "c"]), vec![2]);
+    assert_eq!(
+        rewrap_and_compare(&["a", "b", "c"], &["a"]),
+        Vec::<usize>::new()
+    );
+}
+
+/// Identical paragraphs on both sides of an edit must not be double-counted
+/// as both "unchanged prefix" and "unchanged suffix".
+#[test]
+fn test_rewrap_repeated_paragraphs_do_not_overlap() {
+    rewrap_and_compare(&["x", "x", "x"], &["x", "x"]);
+    rewrap_and_compare(&["x", "x"], &["x", "x", "x"]);
+    rewrap_and_compare(&["x", "y", "x"], &["x", "x"]);
+}
+
+/// Nothing to reuse (first wrap of a tab) is just a full wrap.
+#[test]
+fn test_rewrap_without_previous_rows_is_a_full_wrap() {
+    let (lines, paras) = rewrap_paras(&["aaaa bbbb cccc", "two"]);
+    assert_eq!(
+        build_visual_rows_reusing(&lines, &paras, None, 64.0, &mut |_, _, _| 8.0),
+        build_visual_rows(&lines, 64.0, &mut |_, _, _| 8.0)
+    );
+}
+
+// ── caret anchoring across relayout ──────────────────────────────────────
+
+/// Bug report: shrinking a large section scrolled the view by the amount
+/// shrunk. Shrink makes the text above the caret shorter, and the scroll
+/// offset is in pixels, so everything below slid up. The caret must stay
+/// where it was on screen.
+#[test]
+fn test_caret_stays_put_when_text_above_it_shrinks() {
+    // Caret was 300px down the viewport, its row 1500px into the document.
+    let prev = caret_anchor_if_visible(7, 40, 3, 1500.0, -1200.0, 600.0);
+    assert_eq!(prev.map(|a| a.screen_y), Some(300.0));
+    // Shrinking the text above moved its row up to 1200px.
+    let offset = caret_anchored_offset(prev, 7, 40, 3, 1200.0, 5000.0);
+    assert_eq!(offset, Some(-900.0));
+    assert_eq!(1200.0 + offset.unwrap(), 300.0, "caret back at 300px");
+}
+
+/// Typing, Enter, arrow keys: the caret moving is the change, so the view
+/// keeps its ordinary behaviour instead of being re-pinned to the caret.
+#[test]
+fn test_caret_anchor_ignores_a_caret_that_moved() {
+    let prev = caret_anchor_if_visible(7, 40, 3, 1500.0, -1200.0, 600.0);
+    assert_eq!(caret_anchored_offset(prev, 7, 40, 4, 1500.0, 5000.0), None);
+    assert_eq!(caret_anchored_offset(prev, 7, 41, 3, 1500.0, 5000.0), None);
+    assert_eq!(
+        caret_anchored_offset(prev, 8, 40, 3, 1500.0, 5000.0),
+        None,
+        "other tab"
+    );
+}
+
+#[test]
+fn test_caret_anchor_never_scrolls_past_either_end() {
+    let prev = caret_anchor_if_visible(7, 2, 0, 400.0, -100.0, 600.0); // y = 300
+                                                                       // The document shrank so much the caret's row is now only 100px down:
+                                                                       // keeping it at 300px would need a positive (past-the-top) offset.
+    assert_eq!(
+        caret_anchored_offset(prev, 7, 2, 0, 100.0, 5000.0),
+        Some(0.0)
+    );
+    // And never past the bottom.
+    assert_eq!(
+        caret_anchored_offset(prev, 7, 2, 0, 9000.0, 5000.0),
+        Some(-5000.0)
+    );
+}
+
+/// An off-screen caret (the user scrolled away with the wheel) is not an
+/// anchor — re-pinning it would yank the view back to the caret.
+#[test]
+fn test_off_screen_caret_is_not_an_anchor() {
+    assert_eq!(caret_anchor_if_visible(7, 40, 3, 1500.0, 0.0, 600.0), None);
+    assert_eq!(
+        caret_anchor_if_visible(7, 40, 3, 100.0, -500.0, 600.0),
+        None
     );
 }

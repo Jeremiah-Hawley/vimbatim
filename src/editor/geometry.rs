@@ -36,30 +36,77 @@ pub(crate) fn max_scroll_for_display_rows(
     (display_rows.len() as f32 * slot_px - viewport_h).max(0.0)
 }
 
-// Pixel-only reading-mode page movement.
-/// The scroll arithmetic behind reading mode's Left/Right paging, split out
-/// from `TextEditor::page_scroll` so it is testable without a laid-out view.
-///
-/// `current` and the result are GPUI scroll offsets: `<= 0`, growing more
-/// negative further down the document. `max_y` is the positive maximum scroll
-/// distance. Returns `None` when the page would not move — already at that end.
-pub(crate) fn page_scroll_offset(
-    current: f32,
+// ── Read mode pagination ──────────────────────────────────────────────────
+/// One page's scroll distance in whole rows, with at least one row per page.
+pub(crate) fn page_step(viewport_h: f32, slot_px: f32) -> f32 {
+    (viewport_h / slot_px).floor().max(1.0) * slot_px
+}
+
+/// Pages needed to show content, always at least one.
+pub(crate) fn page_count(content_h: f32, viewport_h: f32, slot_px: f32) -> usize {
+    let step = page_step(viewport_h, slot_px);
+    (((content_h - 0.5).max(0.0) / step).ceil() as usize).max(1)
+}
+
+/// Page whose top is at or just above the given negative scroll offset.
+pub(crate) fn page_index_for_offset(offset_y: f32, viewport_h: f32, slot_px: f32) -> usize {
+    let step = page_step(viewport_h, slot_px);
+    ((-offset_y + 0.5) / step).floor().max(0.0) as usize
+}
+
+// ── Caret anchoring across relayout ───────────────────────────────────────
+
+/// Where the caret sat on screen at the end of the last frame, and which
+/// document position it was at.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct CaretAnchor {
+    pub(crate) tab_id: usize,
+    pub(crate) line: usize,
+    pub(crate) col: usize,
+    /// Caret row top relative to the viewport top, in px.
+    pub(crate) screen_y: f32,
+}
+
+/// Records the caret as an anchor if it's actually on screen. An off-screen
+/// caret (the user scrolled away with the wheel) isn't one: re-pinning it
+/// after the next relayout would yank the view back to it.
+pub(crate) fn caret_anchor_if_visible(
+    tab_id: usize,
+    line: usize,
+    col: usize,
+    cursor_top: f32,
+    offset_y: f32,
     viewport_h: f32,
-    row_height: f32,
+) -> Option<CaretAnchor> {
+    let screen_y = cursor_top + offset_y;
+    (0.0..=viewport_h)
+        .contains(&screen_y)
+        .then_some(CaretAnchor {
+            tab_id,
+            line,
+            col,
+            screen_y,
+        })
+}
+
+/// The scroll offset that keeps the caret where it was on screen after the
+/// row table was rebuilt, or `None` to leave the scroll alone.
+///
+/// The scroll offset is in pixels, so any relayout that changes the height
+/// of what's *above* the caret — Shrink on the text you just read, a card
+/// style, a fold, zoom — used to slide everything below it by that much.
+/// Only applies when the caret is at the same position in the same document:
+/// when the caret itself moved (typing, Enter, a motion), that movement is
+/// the change and ordinary scroll-to-cursor handles it. Clamped to the
+/// document's scroll range.
+pub(crate) fn caret_anchored_offset(
+    prev: Option<CaretAnchor>,
+    tab_id: usize,
+    line: usize,
+    col: usize,
+    cursor_top: f32,
     max_y: f32,
-    forward: bool,
 ) -> Option<f32> {
-    // Whole rows only: a raw pixel jump lands mid-row and slices the line
-    // straddling the fold, scrolling half of it past unread. At least one row
-    // so a viewport shorter than a single line still advances.
-    let rows_per_page = (viewport_h / row_height).floor().max(1.0);
-    let delta = rows_per_page * row_height;
-    let target = if forward {
-        current - delta
-    } else {
-        current + delta
-    };
-    let clamped = target.clamp(-max_y.max(0.0), 0.0);
-    ((clamped - current).abs() >= 0.5).then_some(clamped)
+    let prev = prev.filter(|a| a.tab_id == tab_id && a.line == line && a.col == col)?;
+    Some((prev.screen_y - cursor_top).clamp(-max_y.max(0.0), 0.0))
 }

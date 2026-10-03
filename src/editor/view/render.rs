@@ -78,6 +78,9 @@ impl Render for TextEditor {
             self.scroll_handle.set_offset(restore);
             self.last_seen_active_tab = active_tab_id;
         }
+        if self.state.read(cx).ui().read_mode {
+            self.pin_read_mode_page(cx);
+        }
 
         let idx = pane_idx;
         let state = self.state.read(cx);
@@ -93,17 +96,15 @@ impl Render for TextEditor {
             CursorStyle::Line
         };
         let normal_size_px = state.effective_normal_size_half_points() as f32 / 2.0;
-        // The document's own `<w:docDefaults>` font, when it names one this app
-        // can actually render. `is_curated_font` is the same gate `run.font`
-        // already passes through — it covers the bundled families and any the
-        // user has imported, and everything else keeps falling back to
-        // `FONT_FAMILY` for the reason `apply_run_style` documents (GPUI can't
-        // match bold/italic within a family whose faces aren't all loaded).
-        let body_font: SharedString = state
-            .effective_body_font()
-            .filter(|name| is_curated_font(name))
-            .map(|name| SharedString::from(name.to_string()))
-            .unwrap_or_else(|| SharedString::from(FONT_FAMILY));
+        // The document's own `<w:docDefaults>` font, resolved the same way
+        // `run.font` is (`render_font`): bundled families as themselves, a
+        // Word font like Calibri as its bundled stand-in, imported fonts as
+        // themselves, and anything else falling back to `FONT_FAMILY` for the
+        // reason `apply_run_style` documents (GPUI can't match bold/italic
+        // within a family whose faces aren't all loaded). Wrap and click math
+        // measure unstyled text in this same font.
+        let body_font: SharedString =
+            SharedString::from(body_render_font(state.effective_body_font()).into_owned());
         let line_spacing = state.preferences().line_spacing;
         let viewport_width = self.scroll_handle.bounds().size.width.as_f32();
         let dragging = state.workspace().split_dragging;
@@ -288,6 +289,7 @@ impl Render for TextEditor {
         // `RowCache`'s doc comment) — `state`'s borrow of `cx` has already
         // ended (`let _ = state;` above), so `cx` is free for
         // `visual_rows_for_viewport` again here.
+        let rows_rebuilt = fresh_content_and_paragraphs.is_some();
         if let Some((content, paragraphs)) = fresh_content_and_paragraphs {
             let lines = document_lines(&content);
             let line_chars: Vec<Vec<char>> = lines.iter().map(|l| l.chars().collect()).collect();
@@ -308,13 +310,17 @@ impl Render for TextEditor {
             // rebuild this exact same row table (via the same helper
             // functions) so all three always agree on where each row's
             // boundaries fall.
-            let rows = visual_rows_for_viewport(
+            // Reuses the previous table's rows for every paragraph the edit
+            // didn't touch (`build_visual_rows_reusing`).
+            let (rows, wrap_key) = visual_rows_for_viewport(
                 cx,
                 &lines,
                 viewport_width,
                 zoom,
                 &paragraphs,
                 normal_size_px,
+                self.row_cache.as_ref(),
+                &body_font,
             );
             let folded_paras = AppState::folded_paragraphs(&paragraphs, &folds);
             let hidden =
@@ -343,8 +349,30 @@ impl Render for TextEditor {
                 paragraphs: Rc::new(paragraphs.to_vec()),
                 display_to_wrap: Rc::new(display_to_wrap),
                 wrap_to_display: Rc::new(wrap_to_display),
+                wrap_key,
             });
         }
+        // Bug report: shrinking a large section scrolled the view by the
+        // amount shrunk. A rebuild that changes the height of the text above
+        // the caret (Shrink, a card style, a fold, zoom) left the pixel scroll
+        // offset where it was, so everything below slid. Put the caret back
+        // where it was on screen, then record where it is for next frame.
+        // Read mode pins its own pages, so it's left alone.
+        if let Some((cursor_top, viewport_h, max_y, offset_x, ..)) = self.cursor_scroll_geometry(cx)
+        {
+            let (line, col) = self.state.read(cx).pane_cursor_line_col(self.pane);
+            if rows_rebuilt && !self.state.read(cx).ui().read_mode {
+                if let Some(y) =
+                    caret_anchored_offset(self.caret_anchor, tab_id, line, col, cursor_top, max_y)
+                {
+                    self.scroll_handle.set_offset(point(offset_x, px(y)));
+                }
+            }
+            let offset_y = self.scroll_handle.offset().y.as_f32();
+            self.caret_anchor =
+                caret_anchor_if_visible(tab_id, line, col, cursor_top, offset_y, viewport_h);
+        }
+
         let cache = self.row_cache.as_ref().expect(
             "populated just above on a miss; cache_valid guarantees it already existed on a hit",
         );
@@ -360,9 +388,33 @@ impl Render for TextEditor {
         // `uniform_list` closure below iterates display indices, not raw
         // wrap-row indices, so the cursor-row comparison inside it needs to
         // be in the same space.
-        let cursor_visual_row = is_focused.then(|| {
+        let read_mode = self.state.read(cx).ui().read_mode;
+        let cursor_visual_row = (is_focused && !read_mode).then(|| {
             let wrap_row = visual_row_for_line_col(&rows, cursor_line, cursor_col);
             wrap_to_display[wrap_row]
+        });
+
+        let list_rows = if read_mode {
+            let slot = row_slot_px(normal_size_px, line_spacing, zoom);
+            let pad = if slot > 0.0 {
+                (2.0 * self.scroll_handle.bounds().size.height.as_f32() / slot).ceil() as usize + 1
+            } else {
+                0
+            };
+            let mut padded = (*display_to_wrap).clone();
+            padded.resize(padded.len() + pad, None);
+            Rc::new(padded)
+        } else {
+            display_to_wrap.clone()
+        };
+        let page_label = read_mode.then(|| {
+            let ui = self.state.read(cx).ui();
+            let page = ui.read_page.unwrap_or(0) + usize::from(self.pane == Pane::Secondary);
+            if page < ui.read_page_count {
+                format!("Page {} of {}", page + 1, ui.read_page_count)
+            } else {
+                String::new()
+            }
         });
 
         // Outer wrapper: takes the same slot in main_window's flex row the
@@ -478,6 +530,7 @@ impl Render for TextEditor {
                                 font_size_px,
                                 &paragraphs,
                                 row_height_px,
+                                &body_render_font(this.state.read(cx).effective_body_font()),
                             );
                             let click_count = ev.click_count;
                             let shift_click = ev.modifiers.shift && click_count == 1;
@@ -577,6 +630,7 @@ impl Render for TextEditor {
                                 font_size_px,
                                 &paragraphs,
                                 row_height_px,
+                                &body_render_font(this.state.read(cx).effective_body_font()),
                             );
                             if !has_selection {
                                 this.state.update(cx, |state, _cx| {
@@ -698,6 +752,7 @@ impl Render for TextEditor {
                             font_size_px,
                             &paragraphs,
                             row_height_px,
+                            &body_render_font(this.state.read(cx).effective_body_font()),
                         );
                         this.state.update(cx, |state, cx| {
                             state.extend_selection_to_line_col(line, col);
@@ -767,14 +822,14 @@ impl Render for TextEditor {
                         )
                     })
                     .child(
-                        uniform_list("text-editor-rows", display_to_wrap.len(), {
+                        uniform_list("text-editor-rows", list_rows.len(), {
                             let lines = lines.clone();
                             let selections = selections.clone();
                             let line_chars = line_chars.clone();
                             let line_byte_starts = line_byte_starts.clone();
                             let rows = rows.clone();
                             let paragraphs = paragraphs.clone();
-                            let display_to_wrap = display_to_wrap.clone();
+                            let display_to_wrap = list_rows.clone();
                             // Spellcheck inputs, read once per frame rather than per
                             // row. `user_dictionary` is `Rc` in `AppState` precisely
                             // so this is a refcount bump, not a deep clone.
@@ -1229,7 +1284,9 @@ impl Render for TextEditor {
                 // in-progress command/count buffer (e.g. "3f"), when
                 // present, is appended after the mode label on the same
                 // line, matching real vim's bottom-right pending-keys echo.
-                let mut line = mode_indicator_text.unwrap_or("").to_string();
+                let mut line = page_label
+                    .clone()
+                    .unwrap_or_else(|| mode_indicator_text.unwrap_or("").to_string());
                 if let Some(pending) = &pending_command_text {
                     if !line.is_empty() {
                         line.push(' ');
@@ -1247,6 +1304,21 @@ impl Render for TextEditor {
                     .flex_row()
                     .justify_between()
                     .child(line)
+                    .when(read_mode && self.pane == Pane::Primary, |d| {
+                        d.child(
+                            div()
+                                .id("exit-read-mode")
+                                .cursor_pointer()
+                                .text_color(rgb(p.accent))
+                                .child("Exit Read Mode (Esc)")
+                                .on_click(cx.listener(|this, _ev, _window, cx| {
+                                    this.state.update(cx, |s, cx| {
+                                        s.toggle_read_mode();
+                                        cx.notify();
+                                    });
+                                })),
+                        )
+                    })
                     .child(format!("{}%", (zoom * 100.0).round() as u32))
             })
             .when_some(

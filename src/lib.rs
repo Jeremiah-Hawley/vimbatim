@@ -155,6 +155,17 @@ fn load_bundled_fonts(cx: &mut App) {
         std::borrow::Cow::Borrowed(
             include_bytes!("../assets/DejaVuSerif-BoldItalic.ttf").as_slice(),
         ),
+        // Stand-ins for Word's Calibri and Georgia (`WORD_FONT_STAND_INS`),
+        // same four-face reason as above. SIL Open Font License — see
+        // `assets/Carlito.LICENSE` and `assets/Gelasio.LICENSE`.
+        std::borrow::Cow::Borrowed(include_bytes!("../assets/Carlito-Regular.ttf").as_slice()),
+        std::borrow::Cow::Borrowed(include_bytes!("../assets/Carlito-Bold.ttf").as_slice()),
+        std::borrow::Cow::Borrowed(include_bytes!("../assets/Carlito-Italic.ttf").as_slice()),
+        std::borrow::Cow::Borrowed(include_bytes!("../assets/Carlito-BoldItalic.ttf").as_slice()),
+        std::borrow::Cow::Borrowed(include_bytes!("../assets/Gelasio-Regular.ttf").as_slice()),
+        std::borrow::Cow::Borrowed(include_bytes!("../assets/Gelasio-Bold.ttf").as_slice()),
+        std::borrow::Cow::Borrowed(include_bytes!("../assets/Gelasio-Italic.ttf").as_slice()),
+        std::borrow::Cow::Borrowed(include_bytes!("../assets/Gelasio-BoldItalic.ttf").as_slice()),
     ];
     // Deliberately not `let _ =`: a silently-failing font load is exactly
     // the failure class that produced this bug in the first place, and a
@@ -378,6 +389,37 @@ mod tests {
                 (
                     "BoldItalic",
                     include_bytes!("../assets/DejaVuSerif-BoldItalic.ttf"),
+                ),
+            ],
+        );
+    }
+
+    /// The Word stand-ins (`WORD_FONT_STAND_INS`) must register under the
+    /// exact family names `render_font` asks GPUI for, with four distinct
+    /// faces, or bold/italic silently stop rendering in every Calibri file.
+    #[test]
+    fn test_bundled_word_stand_ins_register_as_one_family_with_four_distinct_faces() {
+        assert_family_has_four_distinct_faces(
+            crate::editor::style::CARLITO,
+            [
+                ("Regular", include_bytes!("../assets/Carlito-Regular.ttf")),
+                ("Bold", include_bytes!("../assets/Carlito-Bold.ttf")),
+                ("Italic", include_bytes!("../assets/Carlito-Italic.ttf")),
+                (
+                    "BoldItalic",
+                    include_bytes!("../assets/Carlito-BoldItalic.ttf"),
+                ),
+            ],
+        );
+        assert_family_has_four_distinct_faces(
+            crate::editor::style::GELASIO,
+            [
+                ("Regular", include_bytes!("../assets/Gelasio-Regular.ttf")),
+                ("Bold", include_bytes!("../assets/Gelasio-Bold.ttf")),
+                ("Italic", include_bytes!("../assets/Gelasio-Italic.ttf")),
+                (
+                    "BoldItalic",
+                    include_bytes!("../assets/Gelasio-BoldItalic.ttf"),
                 ),
             ],
         );

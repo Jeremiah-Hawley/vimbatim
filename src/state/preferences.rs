@@ -196,9 +196,9 @@ impl AppState {
 
     /// The active document's own default body font, if it declares one — the
     /// `<w:rFonts>` half of the same fallback. Returned raw; the caller decides
-    /// whether the app can actually render it (`text_editor`'s
-    /// `is_curated_font`, which also covers imported families, so a Word
-    /// document's Calibri renders once Calibri has been imported).
+    /// whether the app can actually render it (`body_render_font`: a Word
+    /// document's Calibri renders as the bundled Carlito, or as real Calibri
+    /// if the user has imported it).
     pub fn effective_body_font(&self) -> Option<&str> {
         self.workspace
             .tabs

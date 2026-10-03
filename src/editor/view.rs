@@ -8,22 +8,26 @@ use std::rc::Rc;
 use crate::auto_scroll::AutoScroller;
 use crate::document_ops::paragraph_run_char_spans;
 use crate::docx_parser::{Paragraph, Run};
-use crate::editor::geometry::{max_scroll_for_display_rows, page_scroll_offset};
+use crate::editor::geometry::{
+    caret_anchor_if_visible, caret_anchored_offset, max_scroll_for_display_rows, page_count,
+    page_index_for_offset, page_step, CaretAnchor,
+};
 use crate::editor::layout::{
-    build_visual_rows, column_for_x_in_row, display_line, document_lines, expand_rows_for_display,
-    hidden_wrap_rows, line_for_y, line_height_px, list_item_ordinal, list_marker_text_for_level,
-    nearest_wrap_row_for_display_row, paints_run_box, row_cache_is_valid_for, row_edge_target_col,
-    row_slot_px, selection_span_for_line, sub_cursor_for_run, text_line_box_px,
-    visual_row_for_line_col, x_for_col_in_row, RowCache, RowEdge,
+    build_visual_rows_reusing, column_for_x_in_row, display_line, document_lines,
+    expand_rows_for_display, hidden_wrap_rows, line_for_y, line_height_px, list_item_ordinal,
+    list_marker_text_for_level, nearest_wrap_row_for_display_row, paints_run_box,
+    row_cache_is_valid_for, row_edge_target_col, row_slot_px, selection_span_for_line,
+    sub_cursor_for_run, text_line_box_px, visual_row_for_line_col, x_for_col_in_row, RowCache,
+    RowEdge, WrapKey,
 };
 #[cfg(test)]
 use crate::editor::layout::{list_marker_text, slot_count_for_paragraph, to_letter, to_roman};
 #[cfg(test)]
 use crate::editor::layout::{CARD_BOX_EXTRA_PX, EMPHASIS_BOX_EXTRA_PX, ROW_SUBDIVISIONS};
 pub(crate) use crate::editor::style::{
-    all_curated_font_names, effective_char_font, effective_char_size_px, imported_font_names,
-    is_curated_font, register_imported_font, run_is_hidden, unregister_imported_font,
-    CURATED_SERIF_FONT, FONT_FAMILY,
+    all_curated_font_names, body_render_font, effective_char_font, effective_char_size_px,
+    imported_font_names, register_imported_font, render_font, run_is_hidden,
+    unregister_imported_font, CURATED_SERIF_FONT, FONT_FAMILY,
 };
 use crate::editor::style::{heading_font_size_px, line_font_px, line_segments, SegmentStyle};
 #[cfg(test)]
@@ -437,6 +441,9 @@ pub struct TextEditor {
     /// switch at the top of the next `render()` call. `None` only before
     /// the very first render.
     last_seen_active_tab: Option<usize>,
+    /// Where the caret was on screen at the end of the last render, so the
+    /// next row-table rebuild can keep it there (`caret_anchored_offset`).
+    caret_anchor: Option<CaretAnchor>,
     /// Memoized spellcheck results, keyed by the *line's own text* rather
     /// than by tab id + `content_version`.
     ///
@@ -575,6 +582,7 @@ impl TextEditor {
             last_scrollbar_offset_y: None,
             tab_scroll_offsets: std::collections::HashMap::new(),
             last_seen_active_tab: None,
+            caret_anchor: None,
             spell_cache: Rc::new(RefCell::new(SpellCache::default())),
             pane,
         }
@@ -781,14 +789,17 @@ impl TextEditor {
             .unwrap_or_default();
         let normal_size_px = state.effective_normal_size_half_points() as f32 / 2.0;
         let lines = document_lines(&content);
-        let rows = Rc::new(visual_rows_for_viewport(
+        let (rows, _) = visual_rows_for_viewport(
             cx,
             &lines,
             viewport_width,
             zoom,
             &paragraphs,
             normal_size_px,
-        ));
+            self.row_cache.as_ref(),
+            &body_render_font(state.effective_body_font()),
+        );
+        let rows = Rc::new(rows);
         let folded_paras = AppState::folded_paragraphs(&paragraphs, &folds);
         let hidden = hidden_wrap_rows(&rows, &paragraphs, invisibility, cite_size, &folded_paras);
         let (display_to_wrap, wrap_to_display) = expand_rows_for_display(
@@ -810,55 +821,45 @@ impl TextEditor {
     /// an already-visible line with no scroll at all reads as "nothing
     /// happened" even though the cursor did move, which defeats the point
     /// of clicking a heading to jump to it.
-    /// Reading mode's Left/Right paging: moves the viewport by exactly one
-    /// screenful of whole rows.
-    ///
-    /// Advancing by `floor(viewport / row_height)` rows rather than by the raw
-    /// viewport height is what makes the two guarantees hold together. A raw
-    /// pixel jump lands mid-row, so the line straddling the fold would be
-    /// sliced — half of it scrolled past unread. Rounding down to whole rows
-    /// means the next page starts exactly at the first row that wasn't fully
-    /// visible: nothing is skipped, and nothing fully-read is shown twice. A
-    /// row that was only *partially* visible at the bottom reappears whole at
-    /// the top, which is the safe direction to err.
-    ///
-    /// Returns false when there is nothing to scroll (not laid out yet, or
-    /// already at the end in that direction), so the caller can let the key
-    /// fall through to its normal meaning.
-    fn page_scroll(&self, forward: bool, cx: &Context<Self>) -> bool {
-        let state = self.state.read(cx);
-        let zoom = state.zoom();
-        let normal_size_px = state.effective_normal_size_half_points() as f32 / 2.0;
-        let row_height = line_height_px(normal_size_px, state.preferences().line_spacing) * zoom;
-        if row_height <= 0.0 {
-            return false;
-        }
-        let viewport_h =
-            self.scroll_handle.bounds().size.height.as_f32() - 2.0 * CONTENT_PADDING_PX;
-
+    /// Pins this pane to its page in read mode; the two equal panes therefore reflow together.
+    fn pin_read_mode_page(&mut self, cx: &mut Context<Self>) {
+        let (zoom, size, spacing) = {
+            let st = self.state.read(cx);
+            (
+                st.zoom(),
+                st.effective_normal_size_half_points() as f32 / 2.0,
+                st.preferences().line_spacing,
+            )
+        };
+        let bounds = self.scroll_handle.bounds();
+        let viewport_h = bounds.size.height.as_f32() - 2.0 * CONTENT_PADDING_PX;
         if viewport_h <= 0.0 {
-            return false;
+            return;
+        }
+        let (_, rows, _) = self.cached_or_fresh_row_tables(cx, bounds.size.width.as_f32());
+        let slot = real_row_height_px(
+            &self.uniform_list_scroll_handle,
+            rows.len(),
+            size,
+            zoom,
+            spacing,
+        );
+        if slot <= 0.0 {
+            return;
         }
         let offset = self.scroll_handle.offset();
-        let viewport_width = self.scroll_handle.bounds().size.width.as_f32();
-        let (_, display_to_wrap, _) = self.cached_or_fresh_row_tables(cx, viewport_width);
-
-        let item_count = display_to_wrap.len();
-        let slot_px = real_row_height_px(
-            &self.uniform_list_scroll_handle,
-            item_count,
-            normal_size_px,
-            zoom,
-            state.preferences().line_spacing,
-        );
-        let max_y = max_scroll_for_display_rows(&display_to_wrap, slot_px, viewport_h);
-
-        let current = offset.y.as_f32();
-        let Some(next) = page_scroll_offset(current, viewport_h, row_height, max_y, forward) else {
-            return false; // already at that end
+        let left = if self.pane == Pane::Primary {
+            let count = page_count(rows.len() as f32 * slot, viewport_h, slot);
+            let here = page_index_for_offset(offset.y.as_f32(), viewport_h, slot);
+            self.state.update(cx, |s, _| s.sync_read_page(here, count))
+        } else {
+            self.state.read(cx).ui().read_page.unwrap_or(0)
         };
-        self.scroll_handle.set_offset(point(offset.x, px(next)));
-        true
+        let page = left + usize::from(self.pane == Pane::Secondary);
+        self.scroll_handle.set_offset(point(
+            offset.x,
+            px(-(page as f32 * page_step(viewport_h, slot))),
+        ));
     }
 
     fn scroll_to_cursor_centered(&self, cx: &Context<Self>) {
@@ -986,6 +987,7 @@ impl TextEditor {
             paragraphs,
             normal_size_px,
             zoom,
+            &body_render_font(self.state.read(cx).effective_body_font()),
         ) else {
             return; // no-op past the first/last visual row
         };
@@ -1049,26 +1051,6 @@ impl TextEditor {
         }
 
         let ks = &event.keystroke;
-
-        // Reading mode: Left/Right page the viewport instead of moving the
-        // caret. Only for unmodified presses, so Shift-select and any
-        // Ctrl/Cmd combination keep their normal meaning; and only when the
-        // scroll actually moved, so at the end of the document the key still
-        // falls through to ordinary cursor movement.
-        let plain_arrow = !ks.modifiers.shift && !ks.modifiers.control && !ks.modifiers.platform;
-        if self.state.read(cx).ui().read_mode && plain_arrow {
-            let forward = match ks.key.as_str() {
-                "right" => Some(true),
-                "left" => Some(false),
-                _ => None,
-            };
-            if let Some(forward) = forward {
-                if self.page_scroll(forward, cx) {
-                    cx.notify();
-                    return;
-                }
-            }
-        }
 
         self.process_key(
             &ks.key,
@@ -1830,10 +1812,10 @@ fn apply_run_style(el: Div, run: Option<&Run>, zoom: f32, pal: Palette) -> Div {
     // Fonts the app can't vouch for having a full face set (anything not in
     // `CURATED_FONTS`) would hit this identically, so they don't get
     // applied here at all.
-    if let Some(font_name) = run.font.as_deref() {
-        if is_curated_font(font_name) {
-            el = el.font_family(font_name.to_string());
-        }
+    // A Word font (Calibri, Georgia) paints as its bundled stand-in; the run
+    // keeps the Word name, so saving still writes it.
+    if let Some(font_name) = run.font.as_deref().and_then(render_font) {
+        el = el.font_family(font_name.into_owned());
     }
     if let Some(color) = &run.color {
         if let Ok(value) = u32::from_str_radix(color, 16) {
@@ -2017,7 +1999,9 @@ pub(crate) fn visual_rows_for_viewport(
     zoom: f32,
     paragraphs: &[Paragraph],
     normal_size_px: f32,
-) -> Vec<(usize, usize, usize)> {
+    prev: Option<&RowCache>,
+    body_font: &str,
+) -> (Vec<(usize, usize, usize)>, WrapKey) {
     /*
      * Convenience wrapper combining `char_width_fn` + `usable_wrap_width` +
      * `build_visual_rows` — the single entry point every cx-having call
@@ -2028,19 +2012,20 @@ pub(crate) fn visual_rows_for_viewport(
      * re-wraps at the same visual width it renders at.
      */
     let reference_px = FONT_SIZE_PX * zoom;
-    // Mono/serif are pre-seeded (as before this map existed) so the common
-    // case never pays a HashMap lookup to insert; an imported font's
-    // measurement closure is built lazily, the first time a run actually
-    // names it, and reused for the rest of this wrap pass.
-    let mut measures: HashMap<String, Box<dyn FnMut(char) -> f32>> = HashMap::new();
-    measures.insert(
-        FONT_FAMILY.to_string(),
-        Box::new(char_width_fn(cx, font(FONT_FAMILY), reference_px)),
-    );
-    measures.insert(
-        CURATED_SERIF_FONT.to_string(),
-        Box::new(char_width_fn(cx, font(CURATED_SERIF_FONT), reference_px)),
-    );
+    // Mono/serif are pre-seeded. A list, not a HashMap: this is consulted
+    // for every character of the document on every re-wrap, a document uses
+    // two or three fonts, and hashing the font name per character was most
+    // of a large file's re-wrap time. Comparing a handful of names is cheaper.
+    let mut measures: Vec<(String, Box<dyn FnMut(char) -> f32>)> = vec![
+        (
+            FONT_FAMILY.to_string(),
+            Box::new(char_width_fn(cx, font(FONT_FAMILY), reference_px)),
+        ),
+        (
+            CURATED_SERIF_FONT.to_string(),
+            Box::new(char_width_fn(cx, font(CURATED_SERIF_FONT), reference_px)),
+        ),
+    ];
 
     // Wrapping has to measure each character at the size (and, since a run
     // can now pick a curated font — bug report: font selection didn't
@@ -2066,15 +2051,23 @@ pub(crate) fn visual_rows_for_viewport(
             .unwrap_or(&[]);
         let para = paragraphs.get(line_idx);
         let size = effective_char_size_px(para, spans, char_idx, normal_size_px, zoom);
-        let font_name = effective_char_font(para, spans, char_idx);
-        let measure = measures.entry(font_name.to_string()).or_insert_with(|| {
-            Box::new(char_width_fn(
-                cx,
-                font(font_name.into_owned()),
-                reference_px,
-            ))
-        });
-        let measured = measure(ch);
+        let font_name = effective_char_font(para, spans, char_idx, body_font);
+        // An imported font's measurement is built the first time a run
+        // names it, and reused for the rest of this pass.
+        let slot = match measures
+            .iter()
+            .position(|(name, _)| name == font_name.as_ref())
+        {
+            Some(i) => i,
+            None => {
+                measures.push((
+                    font_name.to_string(),
+                    Box::new(char_width_fn(cx, font(font_name.to_string()), reference_px)),
+                ));
+                measures.len() - 1
+            }
+        };
+        let measured = (measures[slot].1)(ch);
         // A glyph's advance scales linearly with font size (true of any
         // font, not just a monospace one — vector outlines scale uniformly
         // with point size), so one real glyph measurement at the reference
@@ -2096,11 +2089,19 @@ pub(crate) fn visual_rows_for_viewport(
         .filter_map(|p| p.list)
         .map(|item| LIST_GUTTER_PX * (item.level as f32 + 1.0) * zoom)
         .fold(0.0, f32::max);
-    build_visual_rows(
-        lines,
-        (usable_wrap_width(viewport_width_px) - list_gutter).max(1.0),
-        &mut width_at,
-    )
+    let key = WrapKey {
+        wrap_width_px: (usable_wrap_width(viewport_width_px) - list_gutter).max(1.0),
+        zoom,
+        normal_size_px,
+        body_font: body_font.to_string(),
+    };
+    // `prev`'s rows are reusable only if they were measured the same way.
+    let reuse = prev
+        .filter(|cache| cache.wrap_key == key)
+        .map(|cache| (cache.paragraphs.as_slice(), cache.rows.as_slice()));
+    let rows =
+        build_visual_rows_reusing(lines, paragraphs, reuse, key.wrap_width_px, &mut width_at);
+    (rows, key)
 }
 
 fn visual_row_step(
@@ -2111,6 +2112,7 @@ fn visual_row_step(
     paragraphs: &[Paragraph],
     normal_size_px: f32,
     zoom: f32,
+    body_font: &str,
 ) -> Option<(usize, usize)> {
     /*
      * Steps `delta` visual rows away from `current_row` (-1/+1 for Up/Down),
@@ -2149,6 +2151,7 @@ fn visual_row_step(
         cur_row_end,
         normal_size_px,
         zoom,
+        body_font,
     );
 
     let (target_line, target_row_start, target_row_end) = rows[target_row as usize];
@@ -2164,6 +2167,7 @@ fn visual_row_step(
         target_row_end,
         normal_size_px,
         zoom,
+        body_font,
     );
     Some((target_line, target_row_start + target_col_in_row))
 }
@@ -2204,6 +2208,7 @@ fn extend_auto_scroll_selection(
     // edge-dragging; thread RowCache through only if this measures as a cost.
     let st = state.read(cx);
     let zoom = st.zoom();
+    let body_font = body_render_font(st.effective_body_font());
     let font_size_px = st.preferences().normal_text_size_half_points as f32 / 2.0;
     let line_spacing = st.preferences().line_spacing;
     let content = st.active_content().to_string();
@@ -2223,13 +2228,15 @@ fn extend_auto_scroll_selection(
         .unwrap_or_default();
 
     let lines = document_lines(&content);
-    let rows = visual_rows_for_viewport(
+    let (rows, _) = visual_rows_for_viewport(
         cx,
         &lines,
         bounds.size.width.as_f32(),
         zoom,
         &paragraphs,
         font_size_px,
+        None,
+        &body_font,
     );
     let folded_paras = AppState::folded_paragraphs(&paragraphs, &folds);
     let hidden = hidden_wrap_rows(&rows, &paragraphs, invisibility, cite_size, &folded_paras);
@@ -2258,6 +2265,7 @@ fn extend_auto_scroll_selection(
         font_size_px,
         &paragraphs,
         row_height_px,
+        &body_font,
     );
     state.update(cx, |state, cx| {
         state.extend_selection_to_line_col(line, col);
@@ -2305,6 +2313,7 @@ pub(crate) fn line_col_from_mouse_position(
     // one. `font_size_px`/`zoom` are still used below for horizontal
     // (per-character) sizing, which is unrelated and unaffected.
     row_height_px: f32,
+    body_font: &str,
 ) -> (usize, usize) {
     /*
      * Converts a window-space mouse position into a (logical_line,
@@ -2371,6 +2380,7 @@ pub(crate) fn line_col_from_mouse_position(
         row_end,
         font_size_px,
         zoom,
+        body_font,
     );
     let avail_width = usable_wrap_width(content_bounds.size.width.as_f32());
     let indent = match para.map(|p| p.alignment) {
@@ -2399,6 +2409,7 @@ pub(crate) fn line_col_from_mouse_position(
         row_end,
         font_size_px,
         zoom,
+        body_font,
     );
     let col = row_start + col_in_row.min(row_end - row_start);
     (logical_line, col)

@@ -360,15 +360,6 @@ pub struct FormattingRibbon {
     tab_search_focus: FocusHandle,
     /// `pub(crate)` so `color_picker::render_picker`'s listeners can reach it.
     pub(crate) picker: crate::color_picker::CustomColorPicker,
-    /// `AppState.ui().read_mode` as of the last render, so the transition into it
-    /// can be acted on once. Same check-and-update-per-frame idiom as
-    /// `TextEditor.last_seen_active_tab`.
-    last_seen_read_mode: bool,
-    /// The per-group collapse state read mode replaced, restored on the way
-    /// out. Collapsing is a one-shot action on entering rather than an
-    /// override held for the duration, so a group can still be expanded while
-    /// reading — but the user's own layout shouldn't be lost to have done so.
-    collapsed_before_read_mode: Option<std::collections::HashMap<&'static str, bool>>,
     /// The Bullets button's last-applied style — starts at the plain solid
     /// bullet (`Lists.docx`'s first example), matching Word's own "first
     /// click uses the default gallery item" behavior. Clicking the main
@@ -401,8 +392,6 @@ impl FormattingRibbon {
             tab_search_buffer: String::new(),
             tab_search_focus: cx.focus_handle(),
             picker: crate::color_picker::CustomColorPicker::new(),
-            last_seen_read_mode: false,
-            collapsed_before_read_mode: None,
             last_bullet_kind: crate::docx_parser::ListKind::BulletSolid,
             last_number_kind: crate::docx_parser::ListKind::NumberDecimalDot,
         }
@@ -1388,7 +1377,12 @@ impl FormattingRibbon {
                                 .rounded(px(radius::SM))
                                 .text_color(rgb(p.text))
                                 .text_sm()
-                                .font_family(name.clone())
+                                // Previewed in what it will actually paint as:
+                                // "Calibri" shows in its stand-in, Carlito.
+                                .font_family(
+                                    crate::text_editor::render_font(&name)
+                                        .map_or_else(|| name.clone(), |f| f.into_owned()),
+                                )
                                 .cursor_pointer()
                                 .hover(|s| s.bg(rgb(p.chrome_hover)))
                                 .on_mouse_down(
@@ -2255,23 +2249,6 @@ impl Render for FormattingRibbon {
         // Valid only for the duration of one mouse-down dispatch (see the
         // field's doc comment) — this is the clear half of that contract.
         self.dismissed = None;
-
-        // Entering read mode collapses every group, so the document gets the
-        // window; leaving puts the previous layout back. Acted on once per
-        // transition rather than held as an override, so a group can still be
-        // expanded by hand while reading.
-        let read_mode = self.state.read(cx).ui().read_mode;
-        if read_mode != self.last_seen_read_mode {
-            self.last_seen_read_mode = read_mode;
-            if read_mode {
-                self.collapsed_before_read_mode = Some(self.collapsed.clone());
-                for name in ["cards", "text", "document", "view", "caselist"] {
-                    self.collapsed.insert(name, true);
-                }
-            } else if let Some(previous) = self.collapsed_before_read_mode.take() {
-                self.collapsed = previous;
-            }
-        }
 
         // The Switch Tab menu is search-first, so its box takes focus for as
         // long as the menu is open — otherwise the first keystroke after

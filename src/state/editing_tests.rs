@@ -12644,3 +12644,72 @@ fn split_drag_updates_are_owned_by_workspace_state() {
     assert!(state.end_split_drag());
     assert!(!state.end_split_drag());
 }
+
+/// Paste must cost about (document + pasted text), not their product. It
+/// used to insert one character at a time, re-finding each one's position
+/// by scanning from the top of the document, so a card pasted near the end
+/// of a long file froze the app for seconds. The bound is loose enough for
+/// a debug build on a slow machine; the quadratic version blew far past it.
+#[test]
+fn paste_into_a_large_document_is_not_quadratic() {
+    let paragraphs: Vec<Paragraph> = (0..5000)
+        .map(|_| Paragraph {
+            runs: vec![Run {
+                text: "lorem ipsum dolor sit amet ".repeat(8),
+                ..Run::default()
+            }],
+            ..Paragraph::default()
+        })
+        .collect();
+    let end = paragraphs_to_plain_text(&paragraphs).len();
+    let mut state = make_state_with_paragraphs(paragraphs, end);
+    let line = "pasted card text, highlighted and underlined. ".repeat(4);
+    let text = format!("{line}\n").repeat(150); // ~28 KB, 150 paragraphs
+    let runs: Vec<Run> = text
+        .split_inclusive('\n')
+        .flat_map(|l| {
+            let (body, nl) = l.split_at(l.len() - 1);
+            [
+                Run {
+                    text: body.to_string(),
+                    bold: true,
+                    highlight: true,
+                    ..Run::default()
+                },
+                Run {
+                    text: nl.to_string(),
+                    ..Run::default()
+                },
+            ]
+        })
+        .collect();
+
+    let started = std::time::Instant::now();
+    state.insert_str_with_runs(&text, &runs);
+    state.workspace.tabs[0].document.last_edit_at = None;
+    state.insert_str_with_runs(&text, &[]);
+    let elapsed = started.elapsed();
+
+    let doc = &state.workspace.tabs[0].document;
+    assert_eq!(doc.paragraphs().len(), 5000 + 300);
+    assert!(doc.content().ends_with(&format!("{line}\n{line}\n")));
+    assert!(
+        elapsed < std::time::Duration::from_secs(2),
+        "two ~28 KB pastes into a ~1 MB document took {elapsed:?}"
+    );
+}
+
+/// The editor keeps the view still across Shrink by anchoring on the caret
+/// (`caret_anchored_offset`), which only applies when the caret's position
+/// didn't change — so Shrink must leave the caret and the text alone.
+#[test]
+fn shrink_leaves_the_caret_and_text_where_they_were() {
+    let text = "Tag line\nlong card text that gets shrunk\nmore text";
+    for selection in [None, Some((9, 30))] {
+        let mut state = make_state(text, 40, selection);
+        state.shrink_text();
+        let tab = &state.workspace.tabs[0];
+        assert_eq!(tab.cursor, 40, "selection {selection:?}");
+        assert_eq!(tab.document.content(), text);
+    }
+}

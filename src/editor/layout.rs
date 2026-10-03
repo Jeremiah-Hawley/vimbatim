@@ -102,13 +102,98 @@ pub(crate) fn build_visual_rows(
      * where each row's boundaries fall.
      */
     let mut rows = Vec::new();
-    for (li, line) in lines.iter().enumerate() {
-        let chars: Vec<char> = line.chars().collect();
-        let mut width_of = |idx: usize, ch: char| width_at(li, idx, ch);
-        for (start, end) in wrap_line_into_rows(&chars, wrap_width_px, &mut width_of) {
-            rows.push((li, start, end));
-        }
+    for li in 0..lines.len() {
+        wrap_line_rows(lines, li, wrap_width_px, width_at, &mut rows);
     }
+    rows
+}
+
+/// Wraps logical line `li` and appends its rows to `rows`.
+fn wrap_line_rows(
+    lines: &[String],
+    li: usize,
+    wrap_width_px: f32,
+    width_at: &mut impl FnMut(usize, usize, char) -> f32,
+    rows: &mut Vec<(usize, usize, usize)>,
+) {
+    let chars: Vec<char> = lines[li].chars().collect();
+    let mut width_of = |idx: usize, ch: char| width_at(li, idx, ch);
+    for (start, end) in wrap_line_into_rows(&chars, wrap_width_px, &mut width_of) {
+        rows.push((li, start, end));
+    }
+}
+
+/// The measurement inputs a row table was wrapped under. A previous table's
+/// rows can only be reused by a wrap pass that agrees on all of them —
+/// `visual_rows_for_viewport` checks this before offering them to
+/// `build_visual_rows_reusing`.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct WrapKey {
+    pub(crate) wrap_width_px: f32,
+    pub(crate) zoom: f32,
+    pub(crate) normal_size_px: f32,
+    /// Unstyled runs are measured in the document's body font, so two
+    /// documents with different body fonts wrap the same paragraph
+    /// differently.
+    pub(crate) body_font: String,
+}
+
+/// `build_visual_rows`, re-wrapping only the paragraphs that changed since
+/// `prev` (the paragraphs and rows of the last wrap, made under the same
+/// `WrapKey`).
+pub(crate) fn build_visual_rows_reusing(
+    lines: &[String],
+    paragraphs: &[Paragraph],
+    prev: Option<(&[Paragraph], &[(usize, usize, usize)])>,
+    wrap_width_px: f32,
+    width_at: &mut impl FnMut(usize, usize, char) -> f32,
+) -> Vec<(usize, usize, usize)> {
+    /*
+     * Every edit used to re-measure every character of the document — tens
+     * of milliseconds per keystroke on a large file. An edit changes a few
+     * paragraphs in one place, so this keeps the rows of the unchanged
+     * paragraphs before and after it and wraps only the ones in between.
+     *
+     * A line's rows depend only on its own paragraph (its text and run
+     * formatting, via `width_at`) and on the `WrapKey`, so an equal
+     * paragraph wraps to equal rows. The unchanged head keeps its rows as
+     * they were; the unchanged tail keeps its rows with their line index
+     * shifted by however many paragraphs the edit added or removed.
+     *
+     * The tail match is capped so it can't overlap the head (`x x x` → `x x`
+     * would otherwise count the same paragraphs as both). Comparing
+     * paragraphs is a byte compare — far cheaper than measuring glyphs.
+     */
+    let Some((old_paras, old_rows)) = prev.filter(|_| lines.len() == paragraphs.len()) else {
+        return build_visual_rows(lines, wrap_width_px, width_at);
+    };
+    let (new_len, old_len) = (paragraphs.len(), old_paras.len());
+    let head = paragraphs
+        .iter()
+        .zip(old_paras)
+        .take_while(|(new, old)| new == old)
+        .count();
+    let tail = paragraphs[head..]
+        .iter()
+        .rev()
+        .zip(old_paras[head..].iter().rev())
+        .take_while(|(new, old)| new == old)
+        .count();
+    let old_tail_start = old_len - tail;
+    let new_tail_start = new_len - tail;
+
+    let mut rows = Vec::with_capacity(old_rows.len());
+    let head_rows = old_rows.partition_point(|&(li, _, _)| li < head);
+    rows.extend_from_slice(&old_rows[..head_rows]);
+    for li in head..new_tail_start {
+        wrap_line_rows(lines, li, wrap_width_px, width_at, &mut rows);
+    }
+    let tail_rows = old_rows.partition_point(|&(li, _, _)| li < old_tail_start);
+    rows.extend(
+        old_rows[tail_rows..]
+            .iter()
+            .map(|&(li, start, end)| (li - old_tail_start + new_tail_start, start, end)),
+    );
     rows
 }
 
@@ -220,6 +305,9 @@ pub(crate) struct RowCache {
     /// already part of this cache's invalidation key.
     pub(crate) display_to_wrap: Rc<Vec<Option<usize>>>,
     pub(crate) wrap_to_display: Rc<Vec<usize>>,
+    /// What `rows` was measured under; the next wrap reuses unchanged
+    /// paragraphs' rows only if its own key matches.
+    pub(crate) wrap_key: WrapKey,
 }
 
 /// Pure cache-validity check, pulled out of `render()` so it's unit-testable
@@ -760,6 +848,7 @@ pub(crate) fn column_for_x_in_row(
     row_end: usize,
     normal_size_px: f32,
     zoom: f32,
+    body_font: &str,
 ) -> usize {
     if x <= 0.0 || row_end <= row_start {
         return 0;
@@ -767,7 +856,7 @@ pub(crate) fn column_for_x_in_row(
     let mut left = 0.0f32;
     for char_idx in row_start..row_end {
         let width = effective_char_size_px(para, spans, char_idx, normal_size_px, zoom)
-            * effective_char_advance_ratio(para, spans, char_idx);
+            * effective_char_advance_ratio(para, spans, char_idx, body_font);
         if x < left + width {
             // Past this character's midpoint means the nearer boundary is the
             // one after it — same round-to-nearest feel as clicking in Word.
@@ -800,12 +889,13 @@ pub(crate) fn x_for_col_in_row(
     row_end: usize,
     normal_size_px: f32,
     zoom: f32,
+    body_font: &str,
 ) -> f32 {
     let end = row_start + col_in_row.min(row_end - row_start);
     let mut x = 0.0f32;
     for char_idx in row_start..end {
         x += effective_char_size_px(para, spans, char_idx, normal_size_px, zoom)
-            * effective_char_advance_ratio(para, spans, char_idx);
+            * effective_char_advance_ratio(para, spans, char_idx, body_font);
     }
     x
 }

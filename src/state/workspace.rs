@@ -96,20 +96,20 @@ impl AppState {
 
     // ── Split view (notes/split_view_plan.md) ───────────────────────────────
 
-    /// Enters or leaves reading mode.
-    ///
-    /// Entering collapses the split (the tab stays open — only the pane goes
-    /// away, same as `close_split`) and hides the sidebar, so the document has
-    /// the whole window. Leaving restores the sidebar to whatever it was.
+    /// Enters or leaves reading mode, resetting transient editor UI on entry.
     pub fn toggle_read_mode(&mut self) {
         self.ui.read_mode = !self.ui.read_mode;
         if self.ui.read_mode {
             self.ui.sidebar_before_read_mode = self.ui.sidebar_visible;
             self.close_split();
             self.ui.sidebar_visible = false;
+            self.ui.read_page = None;
+            self.ui.find_bar = None;
+            self.ui.editor_context_menu = None;
         } else {
             self.ui.sidebar_visible = self.ui.sidebar_before_read_mode;
         }
+        self.workspace.pending_focus_editor = Some(self.workspace.focused_pane);
     }
 
     /// Resolves a pane to a live index into `tabs`.
@@ -173,6 +173,9 @@ impl AppState {
                 }
             }
             Pane::Secondary => {
+                if self.ui.read_mode {
+                    return self.pane_tab_index(Pane::Primary);
+                }
                 if !self.workspace.split_view {
                     return None;
                 }
@@ -189,6 +192,9 @@ impl AppState {
     /// "the focused pane's tab" are the same thing, so every existing method
     /// acts on the right document without knowing panes exist.
     pub fn focus_pane(&mut self, pane: Pane) {
+        if self.ui.read_mode && pane == Pane::Secondary {
+            return;
+        }
         match pane {
             Pane::Secondary => {
                 let Some(idx) = self.pane_tab_index(Pane::Secondary) else {

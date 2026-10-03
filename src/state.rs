@@ -855,6 +855,10 @@ pub struct UiState {
     pub prep_timer: crate::timer::PrepTimerState,
     pub read_mode: bool,
     pub sidebar_before_read_mode: bool,
+    /// Read mode's left-hand page (0-based); the right pane shows the next one.
+    pub read_page: Option<usize>,
+    /// Pages in the document at the current pane size and zoom.
+    pub read_page_count: usize,
     pub invisibility_mode: bool,
     pub print_layout: bool,
     pub notifications: Vec<Notification>,
@@ -879,6 +883,8 @@ impl Default for UiState {
             prep_timer: crate::timer::PrepTimerState::new(5),
             read_mode: false,
             sidebar_before_read_mode: true,
+            read_page: None,
+            read_page_count: 1,
             invisibility_mode: false,
             print_layout: false,
             notifications: Vec::new(),

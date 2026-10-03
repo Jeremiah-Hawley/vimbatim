@@ -165,6 +165,51 @@ impl KeyCombo {
     }
 }
 
+/// Read-mode disposition for a key press.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReadModeKey {
+    NextPage,
+    PrevPage,
+    Exit,
+    PassThrough,
+    Swallow,
+}
+
+/// Classifies paging and harmless bound shortcuts; all other keys are blocked.
+pub fn read_mode_key(keybinds: &Keybinds, modifiers: &Modifiers, key: &str) -> ReadModeKey {
+    use KeybindAction::*;
+    if let Some(combo) = KeyCombo::from_capture(modifiers, key) {
+        if [
+            ToggleReadMode,
+            Copy,
+            SelectAll,
+            Save,
+            ZoomIn,
+            ZoomOut,
+            ZoomReset,
+            NextTab,
+            PrevTab,
+            CloseTab,
+            CommandPalette,
+            OpenStats,
+        ]
+        .iter()
+        .any(|a| keybinds.get_all(*a).contains(&combo))
+        {
+            return ReadModeKey::PassThrough;
+        }
+    }
+    if modifiers.control || modifiers.alt || modifiers.platform {
+        return ReadModeKey::Swallow;
+    }
+    match (key, modifiers.shift) {
+        ("right" | "down" | "pagedown", _) | ("space", false) => ReadModeKey::NextPage,
+        ("left" | "up" | "pageup", _) | ("space", true) => ReadModeKey::PrevPage,
+        ("escape", _) => ReadModeKey::Exit,
+        _ => ReadModeKey::Swallow,
+    }
+}
+
 /// Maps our stored key name to what GPUI's keystroke parser expects. Only
 /// `,` needs no change (GPUI accepts it literally); this exists as the one
 /// seam where a future oddly-named key could need translation.
@@ -269,6 +314,7 @@ pub enum KeybindAction {
     SwitchActivePane,
     NewFile,
     RefreshFileTree,
+    ToggleReadMode,
 }
 
 impl KeybindAction {
@@ -324,6 +370,7 @@ impl KeybindAction {
             SwitchActivePane,
             NewFile,
             RefreshFileTree,
+            ToggleReadMode,
         ]
     }
 
@@ -383,6 +430,7 @@ impl KeybindAction {
             SwitchActivePane => "Switch Active Pane",
             NewFile => "New File",
             RefreshFileTree => "Refresh File Tree",
+            ToggleReadMode => "Toggle Read Mode",
         }
     }
 
@@ -393,7 +441,7 @@ impl KeybindAction {
             ToggleSettings | ToggleSidebar | NewTab | CloseTab | ReopenClosedTab | Save
             | SaveAs | Find | FindReplace | ZoomIn | ZoomOut | ZoomReset | NextTab | PrevTab
             | CommandPalette | OpenFile | OpenFolder | SwitchActivePane | NewFile
-            | RefreshFileTree => C::General,
+            | RefreshFileTree | ToggleReadMode => C::General,
             Copy
             | Cut
             | Paste
@@ -465,6 +513,7 @@ impl KeybindAction {
             SwitchActivePane => "switch_active_pane",
             NewFile => "new_file",
             RefreshFileTree => "refresh_file_tree",
+            ToggleReadMode => "toggle_read_mode",
         }
     }
 
@@ -553,6 +602,7 @@ impl KeybindAction {
             // but different action would be the confusing choice.
             NewFile => KeyCombo::new(false, false, false, ""),
             RefreshFileTree => KeyCombo::new(false, false, false, ""),
+            ToggleReadMode => KeyCombo::new(true, true, false, "r"),
         }
     }
 
@@ -892,6 +942,7 @@ actions!(
         SwitchActivePaneAction,
         NewFileAction,
         RefreshFileTreeAction,
+        ToggleReadModeAction,
     ]
 );
 
@@ -988,6 +1039,7 @@ pub fn rebuild_keymap(cx: &mut App, keybinds: &Keybinds) {
     bindings.extend(bind_all(keybinds, SwitchActivePane, SwitchActivePaneAction));
     bindings.extend(bind_all(keybinds, NewFile, NewFileAction));
     bindings.extend(bind_all(keybinds, RefreshFileTree, RefreshFileTreeAction));
+    bindings.extend(bind_all(keybinds, ToggleReadMode, ToggleReadModeAction));
     bindings.push(KeyBinding::new("f9", UnderlineAction, None));
     // A second, fixed binding for New Document — Ctrl+T is the
     // browser-tab convention, not user-configurable like NewTab's own
@@ -1057,6 +1109,7 @@ pub fn action_for(action: KeybindAction) -> Box<dyn Action> {
         SwitchActivePane => Box::new(SwitchActivePaneAction),
         NewFile => Box::new(NewFileAction),
         RefreshFileTree => Box::new(RefreshFileTreeAction),
+        ToggleReadMode => Box::new(ToggleReadModeAction),
     }
 }
 
