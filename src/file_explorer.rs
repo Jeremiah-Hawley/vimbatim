@@ -29,6 +29,32 @@ impl Render for SidebarResizePayload {
     }
 }
 
+/// What a Nav heading drag carries: the heading's line, and its text and
+/// colours for the label that follows the cursor (GPUI renders the payload
+/// itself as the drag preview).
+#[derive(Clone)]
+struct NavHeadingDrag {
+    line_idx: usize,
+    text: SharedString,
+    palette: Palette,
+}
+
+impl Render for NavHeadingDrag {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let p = self.palette;
+        div()
+            .px(px(space::SM))
+            .py(px(space::XXS))
+            .rounded(px(radius::SM))
+            .bg(rgb(p.editor_bg_raised))
+            .border_1()
+            .border_color(rgb(p.accent))
+            .text_sm()
+            .text_color(rgb(p.text))
+            .child(self.text.clone())
+    }
+}
+
 /// The collapsible file explorer sidebar shown on the left side of the window.
 ///
 /// Has two modes (`AppState.sidebar_mode`), toggled by the Files/Nav button
@@ -1191,6 +1217,19 @@ impl FileExplorer {
             .child(label)
     }
 
+    /// Keeps Nav's collapse state on the same headings after a section
+    /// move. It's keyed by line, like the editor's folds, so without this a
+    /// collapsed heading's arrow would land on whatever slid into its line.
+    fn follow_section_move(&mut self, moved: Option<crate::document_ops::SectionMove>) {
+        if let Some(moved) = moved {
+            self.nav_collapsed = self
+                .nav_collapsed
+                .iter()
+                .map(|&line| moved.new_index(line))
+                .collect();
+        }
+    }
+
     /// Renders the Nav mode's heading outline: every line in the active tab
     /// whose `Paragraph.heading` is 1–4 (Pocket/Hat/Block/Tag — set by
     /// `AppState::apply_card_style`), nested by actual document structure
@@ -1315,6 +1354,32 @@ impl FileExplorer {
                     })
                     .pl(indent + px(space::SM - 2.0))
                     .pr(px(space::SM))
+                    // Drag a heading onto another to move its whole section
+                    // (everything up to the next heading of equal or higher
+                    // rank) directly above that one. The accent line along
+                    // this row's top edge is where it will land.
+                    .on_drag(
+                        NavHeadingDrag {
+                            line_idx,
+                            text: entry.text.clone().into(),
+                            palette: p,
+                        },
+                        |drag, _offset, _window, cx| cx.new(|_| drag.clone()),
+                    )
+                    .drag_over::<NavHeadingDrag>(move |style, _drag, _window, _cx| {
+                        style.border_t_2().border_color(rgb(p.accent))
+                    })
+                    .on_drop(
+                        cx.listener(move |this, drag: &NavHeadingDrag, _window, cx| {
+                            let moved = this.state.update(cx, |s, cx| {
+                                let moved = s.move_heading_section(drag.line_idx, line_idx);
+                                cx.notify();
+                                moved
+                            });
+                            this.follow_section_move(moved);
+                            cx.notify();
+                        }),
+                    )
                     // Right-click a heading: the Select/Copy/Cut/Delete
                     // "Heading and Contents" items, plus the level rows.
                     // stop_propagation so the list's own background
@@ -1386,6 +1451,27 @@ impl FileExplorer {
                             .child(entry.text),
                     )
             }))
+            // Below the last heading: drop a heading here to move its section
+            // to the bottom of the document. Tall enough to hit easily even
+            // when the list fills the panel; the accent line on its top edge
+            // marks the spot, same as dropping onto a heading.
+            .child(
+                div()
+                    .id("nav-drop-end")
+                    .min_h(px(48.0))
+                    .drag_over::<NavHeadingDrag>(move |style, _drag, _window, _cx| {
+                        style.border_t_2().border_color(rgb(p.accent))
+                    })
+                    .on_drop(cx.listener(|this, drag: &NavHeadingDrag, _window, cx| {
+                        let moved = this.state.update(cx, |s, cx| {
+                            let moved = s.move_heading_section_to_end(drag.line_idx);
+                            cx.notify();
+                            moved
+                        });
+                        this.follow_section_move(moved);
+                        cx.notify();
+                    })),
+            )
             .into_any_element()
     }
 }

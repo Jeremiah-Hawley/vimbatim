@@ -4,30 +4,31 @@ use gpui::*;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use crate::auto_scroll::AutoScroller;
 use crate::document_ops::paragraph_run_char_spans;
-use crate::docx_parser::{Paragraph, Run};
+use crate::docx_parser::{Paragraph, Run, OBJECT_CHAR};
 use crate::editor::geometry::{
     caret_anchor_if_visible, caret_anchored_offset, max_scroll_for_display_rows, page_count,
     page_index_for_offset, page_step, CaretAnchor,
 };
 use crate::editor::layout::{
-    build_visual_rows_reusing, column_for_x_in_row, display_line, document_lines,
+    build_visual_rows_reusing, column_for_x_in_row, display_line, document_lines, drawing_size_px,
     expand_rows_for_display, hidden_wrap_rows, line_for_y, line_height_px, list_item_ordinal,
     list_marker_text_for_level, nearest_wrap_row_for_display_row, paints_run_box,
-    row_cache_is_valid_for, row_edge_target_col, row_slot_px, selection_span_for_line,
-    sub_cursor_for_run, text_line_box_px, visual_row_for_line_col, x_for_col_in_row, RowCache,
-    RowEdge, WrapKey,
+    picture_placements, row_cache_is_valid_for, row_edge_target_col, row_slot_px,
+    selection_span_for_line, split_object_spans, sub_cursor_for_run, text_line_box_px,
+    visual_row_for_line_col, x_for_col_in_row, PicturePlacement, RowCache, RowEdge, WrapKey,
 };
 #[cfg(test)]
 use crate::editor::layout::{list_marker_text, slot_count_for_paragraph, to_letter, to_roman};
 #[cfg(test)]
 use crate::editor::layout::{CARD_BOX_EXTRA_PX, EMPHASIS_BOX_EXTRA_PX, ROW_SUBDIVISIONS};
 pub(crate) use crate::editor::style::{
-    all_curated_font_names, body_render_font, effective_char_font, effective_char_size_px,
-    imported_font_names, register_imported_font, render_font, run_is_hidden,
-    unregister_imported_font, CURATED_SERIF_FONT, FONT_FAMILY,
+    all_curated_font_names, body_render_font, char_drawing, effective_char_font,
+    effective_char_size_px, imported_font_names, register_imported_font, render_font,
+    run_is_hidden, unregister_imported_font, CURATED_SERIF_FONT, FONT_FAMILY,
 };
 use crate::editor::style::{heading_font_size_px, line_font_px, line_segments, SegmentStyle};
 #[cfg(test)]
@@ -166,6 +167,126 @@ impl Render for ScrollbarDragPayload {
         // itself is the feedback. Same empty-view trick `SidebarResizePayload`
         // uses in `file_explorer.rs`.
         div()
+    }
+}
+
+/// Draws the document's inline pictures over the rows (`uniform_list`
+/// decoration).
+///
+/// A picture is taller than a row. Its row reserves enough blank slots above
+/// it (`expand_rows_for_display`), the way an oversized heading does, but
+/// `uniform_list` only renders rows inside the viewport — painted from its
+/// own row, a picture would stay blank until its bottom edge scrolled into
+/// view. A decoration is computed every frame with the scroll position
+/// regardless of which rows are rendered, so each picture overlapping the
+/// viewport is drawn whole, bottom-aligned on its row. `render_line` reserves
+/// the matching gap in the row's text.
+struct PictureDecoration {
+    placements: Rc<Vec<PicturePlacement>>,
+    rows: Rc<Vec<(usize, usize, usize)>>,
+    paragraphs: Rc<Vec<Paragraph>>,
+    /// Decoded pictures by relationship id; a missing entry (a format GPUI
+    /// can't draw, or a linked picture) gets a labelled placeholder.
+    decoded: Rc<HashMap<String, Arc<Image>>>,
+    zoom: f32,
+    normal_size_px: f32,
+    body_font: SharedString,
+    palette: Palette,
+}
+
+impl UniformListDecoration for PictureDecoration {
+    fn compute(
+        &self,
+        _visible_range: std::ops::Range<usize>,
+        bounds: Bounds<Pixels>,
+        scroll_offset: Point<Pixels>,
+        item_height: Pixels,
+        _item_count: usize,
+        _window: &mut Window,
+        _cx: &mut App,
+    ) -> AnyElement {
+        /*
+         * Positions are in scrolled-content space: the decoration is
+         * prepainted at `padded_bounds.origin + scroll_offset`, so a child at
+         * a document y needs no scroll correction — the same space
+         * `ScrollbarDecoration`'s comment explains. The root is relative so
+         * the absolute children have a containing block.
+         *
+         * x follows the row's alignment: the row's width is the picture's
+         * shown width plus its text measured the click-math way
+         * (`x_for_col_in_row`), the same row layout `render_line` paints.
+         */
+        let slot = item_height.as_f32();
+        let view_top = -scroll_offset.y.as_f32();
+        let view_bottom = view_top + bounds.size.height.as_f32();
+        let avail = usable_wrap_width(bounds.size.width.as_f32() + 2.0 * CONTENT_PADDING_PX);
+        let mut layer = div().relative().size_full();
+        for placement in self.placements.iter() {
+            let (w, h) = drawing_size_px(&placement.drawing, self.zoom, avail);
+            let bottom = (placement.content_slot + 1) as f32 * slot;
+            let top = bottom - h;
+            if bottom < view_top || top > view_bottom {
+                continue;
+            }
+            let (li, row_start, row_end) = self.rows[placement.wrap_row];
+            let para = self.paragraphs.get(li);
+            let spans = para.map(paragraph_run_char_spans).unwrap_or_default();
+            let x_at = |col: usize| {
+                x_for_col_in_row(
+                    col,
+                    para,
+                    &spans,
+                    row_start,
+                    row_end,
+                    self.normal_size_px,
+                    self.zoom,
+                    &self.body_font,
+                )
+            };
+            // Click math measures the picture at its natural width; a picture
+            // scaled down to the column is narrower than that.
+            let natural_w = drawing_size_px(&placement.drawing, self.zoom, f32::INFINITY).0;
+            let row_w = x_at(row_end - row_start) - natural_w + w;
+            let gutter = match para.and_then(|p| p.list) {
+                Some(item) if row_start == 0 => {
+                    LIST_GUTTER_PX * (item.level as f32 + 1.0) * self.zoom
+                }
+                _ => 0.0,
+            };
+            let indent = match para.map(|p| p.alignment) {
+                Some(crate::docx_parser::Alignment::Center) => ((avail - row_w) / 2.0).max(0.0),
+                Some(crate::docx_parser::Alignment::Right) => (avail - row_w).max(0.0),
+                _ => 0.0,
+            };
+            let left = gutter + indent + x_at(placement.col_in_row);
+            let frame = div()
+                .absolute()
+                .left(px(left))
+                .top(px(top))
+                .w(px(w))
+                .h(px(h));
+            let decoded = placement
+                .drawing
+                .embed
+                .as_ref()
+                .and_then(|id| self.decoded.get(id));
+            layer = layer.child(match decoded {
+                Some(image) => frame
+                    .child(img(image.clone()).size_full())
+                    .into_any_element(),
+                None => frame
+                    .border_1()
+                    .border_color(rgb(self.palette.border))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_xs()
+                    .text_color(rgb(self.palette.text_muted))
+                    .child("Picture")
+                    .into_any_element(),
+            });
+        }
+        layer.into_any_element()
     }
 }
 
@@ -444,6 +565,9 @@ pub struct TextEditor {
     /// Where the caret was on screen at the end of the last render, so the
     /// next row-table rebuild can keep it there (`caret_anchored_offset`).
     caret_anchor: Option<CaretAnchor>,
+    /// Decoded pictures, keyed by (tab id, relationship id); `None` records a
+    /// picture that couldn't be decoded, so it isn't retried every frame.
+    decoded_pictures: HashMap<(usize, String), Option<Arc<Image>>>,
     /// Memoized spellcheck results, keyed by the *line's own text* rather
     /// than by tab id + `content_version`.
     ///
@@ -583,6 +707,7 @@ impl TextEditor {
             tab_scroll_offsets: std::collections::HashMap::new(),
             last_seen_active_tab: None,
             caret_anchor: None,
+            decoded_pictures: HashMap::new(),
             spell_cache: Rc::new(RefCell::new(SpellCache::default())),
             pane,
         }
@@ -789,7 +914,7 @@ impl TextEditor {
             .unwrap_or_default();
         let normal_size_px = state.effective_normal_size_half_points() as f32 / 2.0;
         let lines = document_lines(&content);
-        let (rows, _) = visual_rows_for_viewport(
+        let (rows, wrap_key) = visual_rows_for_viewport(
             cx,
             &lines,
             viewport_width,
@@ -809,6 +934,7 @@ impl TextEditor {
             &hidden,
             normal_size_px,
             line_spacing,
+            wrap_key.wrap_width_px,
         );
         (rows, Rc::new(display_to_wrap), Rc::new(wrap_to_display))
     }
@@ -1289,6 +1415,9 @@ fn render_line(
     // happens to also be boxed (not a realistic combination in practice,
     // but composed correctly regardless rather than assumed away).
     list_marker: Option<AnyElement>,
+    // Pictures wider than this are shown scaled down to it — the gap this row
+    // reserves for one has to match `PictureDecoration`'s drawing of it.
+    max_picture_width_px: f32,
 ) -> Div {
     /*
      * Renders one (visual-row-clipped) line of text. Splits into
@@ -1342,7 +1471,11 @@ fn render_line(
     // return here is a bare div with no room to compose a leading gutter
     // element beside it, which would silently drop the marker on exactly
     // the most common case (a plain, single-run, unformatted list item).
+    // A picture's object character must become a gap (below), which the
+    // whole-row fast paths can't express.
+    let has_pictures = para.is_some_and(|p| p.runs.iter().any(|r| r.drawing.is_some()));
     if !hides_anything
+        && !has_pictures
         && cursor_col.is_none()
         && selections.is_empty()
         && misspelled.is_empty()
@@ -1386,6 +1519,8 @@ fn render_line(
 
     let effective_spans: Vec<(usize, usize, usize)> = if run_spans.is_empty() {
         vec![(0, chars.len(), usize::MAX)]
+    } else if has_pictures {
+        split_object_spans(run_spans, &chars, para)
     } else {
         run_spans.to_vec()
     };
@@ -1466,6 +1601,27 @@ fn render_line(
                 );
             }
             pending_gap = false;
+
+            // A picture: reserve its width so text on the row flows around
+            // it. `PictureDecoration` draws the picture itself over this gap
+            // (see its doc comment for why it can't be drawn from here). A
+            // selected or caret-covered picture gets an accent underline.
+            if start < end && chars[run_start + start] == OBJECT_CHAR {
+                if let Some(drawing) = run.and_then(|r| r.drawing.as_ref()) {
+                    let (width, _) = drawing_size_px(drawing, zoom, max_picture_width_px);
+                    spans.push(
+                        div()
+                            .flex_shrink_0()
+                            .w(px(width))
+                            .when(style != SegmentStyle::Plain, |d| {
+                                d.border_b_2().border_color(rgb(pal.accent))
+                            })
+                            .into_any_element(),
+                    );
+                    emitted_any = true;
+                    continue;
+                }
+            }
 
             // A zero-width segment only ever occurs for the cursor
             // sitting past the last character (end of line) — render
@@ -1976,6 +2132,21 @@ pub(crate) fn char_width_fn(cx: &App, font: Font, font_size_px: f32) -> impl FnM
     }
 }
 
+/// The format of a picture's bytes, from its leading signature rather than
+/// its file name (Word names parts `image1.png` regardless). `None` for
+/// formats GPUI can't draw — Word's EMF/WMF vector pictures above all — which
+/// get a placeholder instead.
+pub(crate) fn picture_format(bytes: &[u8]) -> Option<ImageFormat> {
+    match bytes {
+        [0x89, b'P', b'N', b'G', ..] => Some(ImageFormat::Png),
+        [0xFF, 0xD8, 0xFF, ..] => Some(ImageFormat::Jpeg),
+        [b'G', b'I', b'F', b'8', ..] => Some(ImageFormat::Gif),
+        [b'B', b'M', ..] => Some(ImageFormat::Bmp),
+        [b'R', b'I', b'F', b'F', _, _, _, _, b'W', b'E', b'B', b'P', ..] => Some(ImageFormat::Webp),
+        _ => None,
+    }
+}
+
 /// `SERIF_CHAR_ADVANCE_RATIO`'s automated equivalent for an imported font:
 /// real-measures (via `char_width_fn`, the same glyph shaping GPUI paints
 /// with) the mean advance of a-z/0-9 at `FONT_SIZE_PX`, then expresses it as
@@ -2036,6 +2207,18 @@ pub(crate) fn visual_rows_for_viewport(
     // `build_visual_rows` walks lines in order, so a single-slot cache of the
     // current line's run-span table is enough to avoid rebuilding it per
     // character.
+    // List markers are painted before the row text, so their gutter must be
+    // part of the wrap budget. The layout API currently uses one width for
+    // every logical line; reserving the largest document gutter is conservative
+    // (plain lines may wrap a little early) but prevents nested list text from
+    // escaping the viewport.
+    let list_gutter = paragraphs
+        .iter()
+        .filter_map(|p| p.list)
+        .map(|item| LIST_GUTTER_PX * (item.level as f32 + 1.0) * zoom)
+        .fold(0.0, f32::max);
+    let wrap_width_px = (usable_wrap_width(viewport_width_px) - list_gutter).max(1.0);
+
     let mut cached_spans: Option<(usize, Vec<(usize, usize, usize)>)> = None;
     let mut width_at = |line_idx: usize, char_idx: usize, ch: char| {
         if cached_spans.as_ref().map(|(i, _)| *i) != Some(line_idx) {
@@ -2050,6 +2233,13 @@ pub(crate) fn visual_rows_for_viewport(
             .map(|(_, s)| s.as_slice())
             .unwrap_or(&[]);
         let para = paragraphs.get(line_idx);
+        // A picture is as wide as it's shown, so a wide one gets a row of
+        // its own instead of being measured as one glyph.
+        if ch == OBJECT_CHAR {
+            if let Some(drawing) = char_drawing(para, spans, char_idx) {
+                return drawing_size_px(drawing, zoom, wrap_width_px).0;
+            }
+        }
         let size = effective_char_size_px(para, spans, char_idx, normal_size_px, zoom);
         let font_name = effective_char_font(para, spans, char_idx, body_font);
         // An imported font's measurement is built the first time a run
@@ -2079,18 +2269,8 @@ pub(crate) fn visual_rows_for_viewport(
         }
     };
 
-    // List markers are painted before the row text, so their gutter must be
-    // part of the wrap budget. The layout API currently uses one width for
-    // every logical line; reserving the largest document gutter is conservative
-    // (plain lines may wrap a little early) but prevents nested list text from
-    // escaping the viewport.
-    let list_gutter = paragraphs
-        .iter()
-        .filter_map(|p| p.list)
-        .map(|item| LIST_GUTTER_PX * (item.level as f32 + 1.0) * zoom)
-        .fold(0.0, f32::max);
     let key = WrapKey {
-        wrap_width_px: (usable_wrap_width(viewport_width_px) - list_gutter).max(1.0),
+        wrap_width_px,
         zoom,
         normal_size_px,
         body_font: body_font.to_string(),
@@ -2228,7 +2408,7 @@ fn extend_auto_scroll_selection(
         .unwrap_or_default();
 
     let lines = document_lines(&content);
-    let (rows, _) = visual_rows_for_viewport(
+    let (rows, wrap_key) = visual_rows_for_viewport(
         cx,
         &lines,
         bounds.size.width.as_f32(),
@@ -2247,6 +2427,7 @@ fn extend_auto_scroll_selection(
         &hidden,
         font_size_px,
         line_spacing,
+        wrap_key.wrap_width_px,
     );
     let row_height_px = real_row_height_px(
         list_handle,

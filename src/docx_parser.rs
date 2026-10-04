@@ -9,7 +9,8 @@ use zip::ZipArchive;
 use zip::ZipWriter;
 
 pub use crate::document::{
-    Alignment, CardStyle, DocDefaults, ListItem, ListKind, NewDocStyle, Paragraph, Run,
+    Alignment, CardStyle, DocDefaults, Drawing, ListItem, ListKind, NewDocStyle, Paragraph, Run,
+    OBJECT_CHAR,
 };
 
 /// Elements that represent real content `Paragraph`/`Run` can't model, so a
@@ -607,6 +608,85 @@ fn parse_numbering_xml(xml: &str) -> HashMap<u32, (String, String, Option<String
 /// use proportional to the longest run of text, not the full document size.
 /// Boolean flags (`in_ppr`, `in_rpr`, `in_text`) track the parser's position
 /// in the nesting hierarchy so attribute-reading only fires in the right context.
+/// The bytes of the picture relationship `embed` names (`Drawing::embed`),
+/// read from the original file: `word/_rels/document.xml.rels` maps the id
+/// to a part, relative to `word/` or package-absolute. `None` for a linked
+/// (`TargetMode="External"`) picture, an unknown id, or a missing part —
+/// nothing is ever fetched from outside the file.
+pub fn image_bytes(raw_zip: &[u8], embed: &str) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut archive = ZipArchive::new(std::io::Cursor::new(raw_zip)).ok()?;
+    let mut rels = String::new();
+    archive
+        .by_name("word/_rels/document.xml.rels")
+        .ok()?
+        .read_to_string(&mut rels)
+        .ok()?;
+
+    let mut reader = Reader::from_str(&rels);
+    let target = loop {
+        match reader.read_event().ok()? {
+            Event::Empty(e) | Event::Start(e) if e.name().as_ref() == b"Relationship" => {
+                let attr = |key: &[u8]| {
+                    e.attributes()
+                        .flatten()
+                        .find(|a| a.key.as_ref() == key)
+                        .map(|a| attr_value(&a))
+                };
+                if attr(b"Id").as_deref() == Some(embed) {
+                    if attr(b"TargetMode").as_deref() == Some("External") {
+                        return None;
+                    }
+                    break attr(b"Target")?;
+                }
+            }
+            Event::Eof => return None,
+            _ => {}
+        }
+    };
+    let part = match target.strip_prefix('/') {
+        Some(absolute) => absolute.to_string(),
+        None => format!("word/{target}"),
+    };
+    let mut bytes = Vec::new();
+    archive.by_name(&part).ok()?.read_to_end(&mut bytes).ok()?;
+    Some(bytes)
+}
+
+/// Reads what Vimbatim uses from inside a `<w:drawing>`: its display size
+/// (`<wp:extent>`) and the picture's relationship id (`<a:blip r:embed>`).
+fn read_drawing_attrs(e: &BytesStart, drawing: &mut Drawing) {
+    let attr = |key: &[u8]| {
+        e.attributes()
+            .flatten()
+            .find(|a| a.key.as_ref() == key)
+            .map(|a| attr_value(&a))
+    };
+    match e.name().as_ref() {
+        b"wp:extent" => {
+            drawing.cx = attr(b"cx").and_then(|v| v.parse().ok()).unwrap_or(0);
+            drawing.cy = attr(b"cy").and_then(|v| v.parse().ok()).unwrap_or(0);
+        }
+        b"a:blip" if drawing.embed.is_none() => drawing.embed = attr(b"r:embed"),
+        _ => {}
+    }
+}
+
+/// Adds a finished picture to `para` as its own run: one `OBJECT_CHAR` with
+/// `run`'s formatting. Any text `run` already collected comes first, so a
+/// run holding text and then a picture keeps that order.
+fn push_drawing_run(para: &mut Paragraph, run: &mut Run, drawing: Drawing) {
+    if !run.text.is_empty() {
+        para.runs.push(run.clone());
+        run.text.clear();
+    }
+    para.runs.push(Run {
+        text: OBJECT_CHAR.to_string(),
+        drawing: Some(drawing),
+        ..run.clone()
+    });
+}
+
 fn parse_document_xml(
     xml: &str,
     styles: &HashMap<String, StyleDefaults>,
@@ -677,11 +757,60 @@ fn parse_document_xml(
     // inside the current paragraph (checked in both Event::Start and
     // Event::Empty, since e.g. <w:drawing> commonly appears self-closing).
     let mut para_has_unsupported_content = false;
+    // The `<w:drawing>` being read, if any: where its opening tag starts in
+    // `xml`, and what's been read from inside it so far.
+    let mut open_drawing: Option<(usize, Drawing)> = None;
 
     let mut buf = Vec::new();
 
     loop {
-        match reader.read_event_into(&mut buf)? {
+        // Where the next event starts in `xml` — a drawing's opening tag
+        // position, so the whole element can be sliced out verbatim.
+        let event_start = reader.buffer_position() as usize;
+        let event = reader.read_event_into(&mut buf)?;
+
+        // Inside a picture, nothing is document content: only its size and
+        // image id are read, and the rest is kept as raw XML. This also keeps
+        // a text box's own `<w:p>`s (`<w:txbxContent>`) from being parsed as
+        // paragraphs of the document.
+        if open_drawing.is_some() {
+            match &event {
+                Event::Start(e) | Event::Empty(e) => {
+                    if let Some((_, drawing)) = open_drawing.as_mut() {
+                        read_drawing_attrs(e, drawing);
+                    }
+                }
+                Event::End(e) if e.name().as_ref() == b"w:drawing" => {
+                    let (start, mut drawing) = open_drawing.take().expect("checked is_some above");
+                    drawing.xml = xml[start..reader.buffer_position() as usize].into();
+                    if let (Some(run), Some(para)) = (current_run.as_mut(), current_para.as_mut()) {
+                        push_drawing_run(para, run, drawing);
+                    }
+                }
+                Event::Eof => break,
+                _ => {}
+            }
+            buf.clear();
+            continue;
+        }
+        if let Event::Start(e) = &event {
+            if e.name().as_ref() == b"w:drawing" {
+                para_has_unsupported_content = true;
+                open_drawing = Some((
+                    event_start,
+                    Drawing {
+                        xml: "".into(),
+                        embed: None,
+                        cx: 0,
+                        cy: 0,
+                    },
+                ));
+                buf.clear();
+                continue;
+            }
+        }
+
+        match event {
             Event::Start(ref e) => {
                 match e.name().as_ref() {
                     b"w:p" => {
@@ -1938,24 +2067,27 @@ fn rebuild_document_xml(preamble: &str, sect_pr: &str, paragraphs: &[Paragraph])
                 out.push_str(&run_props_xml(run));
                 out.push_str("</w:rPr>");
             }
-            // Emit xml:space="preserve" whenever the run's own text has
-            // leading/trailing whitespace — derived from the text itself
-            // rather than trusting `run.whitespace_preserve` (a stale
-            // parse-time flag that a later split/edit, e.g. carving a
-            // highlighted word out of a longer run, never recomputes for
-            // the new boundary). Without this, Word silently trims an edge
-            // space that vimbatim's own renderer — which reads `run.text`
-            // directly — still showed.
-            let needs_preserve = run.text.starts_with(char::is_whitespace)
-                || run.text.ends_with(char::is_whitespace);
-            let space_attr = if needs_preserve {
-                " xml:space=\"preserve\""
-            } else {
-                ""
-            };
-            out.push_str(&format!("<w:t{}>", space_attr));
-            out.push_str(&escape_xml_text(&run.text));
-            out.push_str("</w:t></w:r>");
+            match &run.drawing {
+                // A picture writes its original `<w:drawing>` where its
+                // object character sits.
+                Some(drawing) => {
+                    for (i, piece) in run.text.split(OBJECT_CHAR).enumerate() {
+                        if i > 0 {
+                            out.push_str(&drawing.xml);
+                        }
+                        if !piece.is_empty() {
+                            push_run_text(&mut out, piece);
+                        }
+                    }
+                }
+                // An object character with no picture behind it (pasted from
+                // outside) has nothing to write.
+                None if run.text.contains(OBJECT_CHAR) => {
+                    push_run_text(&mut out, &run.text.replace(OBJECT_CHAR, ""));
+                }
+                None => push_run_text(&mut out, &run.text),
+            }
+            out.push_str("</w:r>");
         }
         out.push_str("</w:p>");
     }
@@ -1965,6 +2097,25 @@ fn rebuild_document_xml(preamble: &str, sect_pr: &str, paragraphs: &[Paragraph])
     }
     out.push_str("</w:body></w:document>");
     out
+}
+
+/// Writes `text` as a `<w:t>`, with `xml:space="preserve"` whenever it has
+/// leading/trailing whitespace — derived from the text itself rather than
+/// trusting `run.whitespace_preserve` (a stale parse-time flag that a later
+/// split/edit, e.g. carving a highlighted word out of a longer run, never
+/// recomputes for the new boundary). Without this, Word silently trims an
+/// edge space that Vimbatim's own renderer — which reads `run.text`
+/// directly — still showed.
+fn push_run_text(out: &mut String, text: &str) {
+    let needs_preserve =
+        text.starts_with(char::is_whitespace) || text.ends_with(char::is_whitespace);
+    out.push_str(if needs_preserve {
+        "<w:t xml:space=\"preserve\">"
+    } else {
+        "<w:t>"
+    });
+    out.push_str(&escape_xml_text(text));
+    out.push_str("</w:t>");
 }
 
 /// Returns everything in `xml` before the `<w:body` opening tag.

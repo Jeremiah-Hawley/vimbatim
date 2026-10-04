@@ -145,6 +145,9 @@ pub fn decode(metadata: &str, plain_text: &str) -> Option<(Vec<Run>, Vec<Paragra
             style: CardStyle::from_style_id(fields[11]),
             emphasis: fields[12].parse().ok()?,
             emphasis_boxed: fields[13].parse().ok()?,
+            // Pictures don't travel through the clipboard: a copied one pastes
+            // as a bare `OBJECT_CHAR`, which saving drops.
+            drawing: None,
         });
         offset += len;
     }

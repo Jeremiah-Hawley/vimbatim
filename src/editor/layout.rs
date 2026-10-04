@@ -3,9 +3,9 @@
 use std::rc::Rc;
 
 use crate::document_ops::paragraph_run_char_spans;
-use crate::docx_parser::{ListKind, Paragraph, Run};
+use crate::docx_parser::{Drawing, ListKind, Paragraph, Run, OBJECT_CHAR};
 use crate::editor::style::{
-    effective_char_advance_ratio, effective_char_size_px, line_font_px, run_is_hidden,
+    char_drawing, effective_char_advance_ratio, effective_char_size_px, line_font_px, run_is_hidden,
 };
 
 const LINE_HEIGHT_RATIO: f32 = 20.0 / 14.0;
@@ -308,6 +308,9 @@ pub(crate) struct RowCache {
     /// What `rows` was measured under; the next wrap reuses unchanged
     /// paragraphs' rows only if its own key matches.
     pub(crate) wrap_key: WrapKey,
+    /// Every visible picture's position (`picture_placements`), for the
+    /// picture layer to draw.
+    pub(crate) pictures: Rc<Vec<PicturePlacement>>,
 }
 
 /// Pure cache-validity check, pulled out of `render()` so it's unit-testable
@@ -715,6 +718,132 @@ pub(crate) fn hidden_wrap_rows(
         .collect()
 }
 
+/// EMUs per pixel at 96 DPI — how Word sizes a picture on screen at 100%.
+const EMU_PER_PX: f32 = 9525.0;
+
+/// A picture's on-screen size at `zoom`: its own size from the document,
+/// scaled down (keeping its proportions) to fit `max_width_px`.
+pub(crate) fn drawing_size_px(drawing: &Drawing, zoom: f32, max_width_px: f32) -> (f32, f32) {
+    let width = drawing.cx as f32 / EMU_PER_PX * zoom;
+    let height = drawing.cy as f32 / EMU_PER_PX * zoom;
+    if width > max_width_px && width > 0.0 {
+        (max_width_px, height * max_width_px / width)
+    } else {
+        (width, height)
+    }
+}
+
+/// The tallest picture on row `[row_start, row_end)` of `para`, if any.
+fn row_picture_height_px(
+    para: Option<&Paragraph>,
+    row_start: usize,
+    row_end: usize,
+    zoom: f32,
+    max_width_px: f32,
+) -> Option<f32> {
+    let para = para.filter(|p| p.runs.iter().any(|r| r.drawing.is_some()))?;
+    let mut char_idx = 0;
+    let mut tallest: Option<f32> = None;
+    for run in &para.runs {
+        for ch in run.text.chars() {
+            if ch == OBJECT_CHAR && (row_start..row_end).contains(&char_idx) {
+                if let Some(drawing) = &run.drawing {
+                    let height = drawing_size_px(drawing, zoom, max_width_px).1;
+                    tallest = Some(tallest.map_or(height, |t| t.max(height)));
+                }
+            }
+            char_idx += 1;
+        }
+    }
+    tallest
+}
+
+/// Where one picture sits: the wrap row it's on, its column in that row, and
+/// the display slot holding that row's content (pictures are bottom-aligned
+/// on it, like an oversized heading). Computed once per layout rebuild, so the
+/// picture layer only has to find the ones in view each frame.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct PicturePlacement {
+    pub(crate) content_slot: usize,
+    pub(crate) wrap_row: usize,
+    pub(crate) col_in_row: usize,
+    pub(crate) drawing: Drawing,
+}
+
+/// Every picture on a row that isn't hidden (`hidden` from `hidden_wrap_rows`),
+/// in document order.
+pub(crate) fn picture_placements(
+    rows: &[(usize, usize, usize)],
+    paragraphs: &[Paragraph],
+    wrap_to_display: &[usize],
+    hidden: &[bool],
+) -> Vec<PicturePlacement> {
+    let mut out = Vec::new();
+    for (wrap_row, &(li, row_start, row_end)) in rows.iter().enumerate() {
+        if hidden.get(wrap_row).copied().unwrap_or(false) {
+            continue;
+        }
+        let Some(para) = paragraphs
+            .get(li)
+            .filter(|p| p.runs.iter().any(|r| r.drawing.is_some()))
+        else {
+            continue;
+        };
+        let mut char_idx = 0;
+        for run in &para.runs {
+            for ch in run.text.chars() {
+                if let (OBJECT_CHAR, Some(drawing)) = (ch, &run.drawing) {
+                    if (row_start..row_end).contains(&char_idx) {
+                        out.push(PicturePlacement {
+                            content_slot: wrap_to_display[wrap_row],
+                            wrap_row,
+                            col_in_row: char_idx - row_start,
+                            drawing: drawing.clone(),
+                        });
+                    }
+                }
+                char_idx += 1;
+            }
+        }
+    }
+    out
+}
+
+/// `run_spans` with every picture's object character cut out into a
+/// one-character span of its own, so `render_line` paints it as an image
+/// while any text sharing its run (typed right after it) still paints as
+/// text. Spans are row-relative, indexing `chars`.
+pub(crate) fn split_object_spans(
+    run_spans: &[(usize, usize, usize)],
+    chars: &[char],
+    para: Option<&Paragraph>,
+) -> Vec<(usize, usize, usize)> {
+    let mut out = Vec::with_capacity(run_spans.len());
+    for &(start, end, run_idx) in run_spans {
+        let is_picture_run = para
+            .and_then(|p| p.runs.get(run_idx))
+            .is_some_and(|r| r.drawing.is_some());
+        if !is_picture_run {
+            out.push((start, end, run_idx));
+            continue;
+        }
+        let mut piece_start = start;
+        for i in start..end {
+            if chars.get(i) == Some(&OBJECT_CHAR) {
+                if piece_start < i {
+                    out.push((piece_start, i, run_idx));
+                }
+                out.push((i, i + 1, run_idx));
+                piece_start = i + 1;
+            }
+        }
+        if piece_start < end {
+            out.push((piece_start, end, run_idx));
+        }
+    }
+    out
+}
+
 pub(crate) fn expand_rows_for_display(
     rows: &[(usize, usize, usize)],
     paragraphs: &[Paragraph],
@@ -722,10 +851,15 @@ pub(crate) fn expand_rows_for_display(
     hidden: &[bool],
     normal_size_px: f32,
     line_spacing: f32,
+    // Pictures wider than this are shown scaled down to it
+    // (`drawing_size_px`), so their reserved height shrinks with them.
+    max_image_width_px: f32,
 ) -> (Vec<Option<usize>>, Vec<usize>) {
     let mut display_to_wrap = Vec::with_capacity(rows.len());
     let mut wrap_to_display = Vec::with_capacity(rows.len());
-    for (wrap_idx, (li, _, _)) in rows.iter().enumerate() {
+    let slot_px = row_slot_px(normal_size_px, line_spacing, zoom);
+    for (wrap_idx, &(li, row_start, row_end)) in rows.iter().enumerate() {
+        let li = &li;
         // A fully hidden row gets no display slot, which is what closes up the
         // vertical gap. It still records a `wrap_to_display` entry pointing at
         // wherever the next visible row lands, so cursor scrolling on a hidden
@@ -745,8 +879,19 @@ pub(crate) fn expand_rows_for_display(
         // filler itself just added unused space below. `wrap_to_display`
         // still has to point at the content slot specifically (not the first
         // filler), since cursor/scroll pixel math is keyed off it.
+        // A picture on this row needs its own height, reserved the same
+        // bottom-aligned way as an oversized heading's.
+        let picture_slots = row_picture_height_px(
+            paragraphs.get(*li),
+            row_start,
+            row_end,
+            zoom,
+            max_image_width_px,
+        )
+        .map_or(0, |h| (h / slot_px).ceil() as usize);
         let slots =
-            slot_count_for_paragraph(paragraphs.get(*li), zoom, normal_size_px, line_spacing);
+            slot_count_for_paragraph(paragraphs.get(*li), zoom, normal_size_px, line_spacing)
+                .max(picture_slots);
         for _ in 1..slots {
             display_to_wrap.push(None);
         }
@@ -829,6 +974,25 @@ pub(crate) fn row_edge_target_col(
     }
 }
 
+/// One character's horizontal advance for click/caret math: a picture is
+/// as wide as it's shown (at its natural size — click math has no column
+/// width to scale it to, and a picture wider than the column sits alone on
+/// its row anyway), anything else its size times its font's advance ratio.
+fn char_advance_px(
+    para: Option<&Paragraph>,
+    spans: &[(usize, usize, usize)],
+    char_idx: usize,
+    normal_size_px: f32,
+    zoom: f32,
+    body_font: &str,
+) -> f32 {
+    if let Some(drawing) = char_drawing(para, spans, char_idx) {
+        return drawing_size_px(drawing, zoom, f32::INFINITY).0;
+    }
+    effective_char_size_px(para, spans, char_idx, normal_size_px, zoom)
+        * effective_char_advance_ratio(para, spans, char_idx, body_font)
+}
+
 // Pure horizontal and text-span coordinate transforms.
 /// Converts an x pixel offset (relative to the start of the text, i.e. after
 /// subtracting the container's left padding) into a character column *within
@@ -855,8 +1019,7 @@ pub(crate) fn column_for_x_in_row(
     }
     let mut left = 0.0f32;
     for char_idx in row_start..row_end {
-        let width = effective_char_size_px(para, spans, char_idx, normal_size_px, zoom)
-            * effective_char_advance_ratio(para, spans, char_idx, body_font);
+        let width = char_advance_px(para, spans, char_idx, normal_size_px, zoom, body_font);
         if x < left + width {
             // Past this character's midpoint means the nearer boundary is the
             // one after it — same round-to-nearest feel as clicking in Word.
@@ -894,8 +1057,7 @@ pub(crate) fn x_for_col_in_row(
     let end = row_start + col_in_row.min(row_end - row_start);
     let mut x = 0.0f32;
     for char_idx in row_start..end {
-        x += effective_char_size_px(para, spans, char_idx, normal_size_px, zoom)
-            * effective_char_advance_ratio(para, spans, char_idx, body_font);
+        x += char_advance_px(para, spans, char_idx, normal_size_px, zoom, body_font);
     }
     x
 }

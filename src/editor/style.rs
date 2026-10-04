@@ -408,6 +408,23 @@ pub(crate) fn effective_char_size_px(
     normal_size_px * zoom
 }
 
+/// The picture character `char_idx` stands for, if it's a picture's
+/// `OBJECT_CHAR`.
+pub(crate) fn char_drawing<'p>(
+    para: Option<&'p Paragraph>,
+    spans: &[(usize, usize, usize)],
+    char_idx: usize,
+) -> Option<&'p crate::docx_parser::Drawing> {
+    let i = spans.partition_point(|&(_, end, _)| end <= char_idx);
+    let &(start, _, _) = spans.get(i)?;
+    let run = span_run(para, spans, char_idx)?;
+    // Text typed right after a picture can share its run, so the character
+    // itself has to be the picture's — a picture run is a handful of
+    // characters at most, so this scan is cheap.
+    let is_object = run.text.chars().nth(char_idx - start) == Some(crate::docx_parser::OBJECT_CHAR);
+    run.drawing.as_ref().filter(|_| is_object)
+}
+
 /// The font family one character actually paints at — mirrors
 /// `apply_run_style`'s own rule exactly (a renderable `run.font` wins,
 /// anything else inherits the document's body font, `body_font`, from the

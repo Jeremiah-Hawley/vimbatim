@@ -12713,3 +12713,105 @@ fn shrink_leaves_the_caret_and_text_where_they_were() {
         assert_eq!(tab.document.content(), text);
     }
 }
+
+// ── Nav drag: moving a heading's section ────────────────────────────────
+
+fn outline_state() -> AppState {
+    let p = |heading: u8, text: &str| Paragraph {
+        heading,
+        runs: vec![Run {
+            text: text.to_string(),
+            ..Run::default()
+        }],
+        ..Paragraph::default()
+    };
+    make_state_with_paragraphs(
+        vec![
+            p(3, "Block A"),
+            p(4, "Tag 1"),
+            p(0, "card 1"),
+            p(4, "Tag 2"),
+            p(0, "card 2"),
+            p(3, "Block B"),
+            p(4, "Tag 3"),
+            p(0, "card 3"),
+        ],
+        0,
+    )
+}
+
+/// One undoable step: the move, and undo puts every paragraph back.
+#[test]
+fn moving_a_heading_section_is_one_undoable_edit() {
+    let mut state = outline_state();
+    let before = state.workspace.tabs[0].document.content();
+
+    assert!(state.move_heading_section(1, 6).is_some()); // Tag 1 above Tag 3
+    let tab = &state.workspace.tabs[0];
+    assert_eq!(
+        tab.document.content(),
+        "Block A\nTag 2\ncard 2\nBlock B\nTag 1\ncard 1\nTag 3\ncard 3"
+    );
+    assert!(tab.document.is_modified);
+
+    state.undo();
+    assert_eq!(state.workspace.tabs[0].document.content(), before);
+}
+
+/// Folds are keyed by paragraph index; a move keeps the paragraph count, so
+/// without remapping, every fold would silently land on another heading.
+#[test]
+fn moving_a_heading_section_keeps_folds_on_their_own_headings() {
+    let mut state = outline_state();
+    state.workspace.tabs[0].folded_headings = [1, 5].into_iter().collect(); // Tag 1, Block B
+    let fold_version = state.workspace.tabs[0].fold_version;
+
+    state.move_heading_section(1, 6);
+
+    let tab = &state.workspace.tabs[0];
+    let expected: std::collections::HashSet<usize> = [4, 3].into_iter().collect();
+    assert_eq!(
+        tab.folded_headings, expected,
+        "Tag 1 now at 4, Block B at 3"
+    );
+    assert_ne!(tab.fold_version, fold_version, "row cache must re-layout");
+}
+
+/// The moved heading is where the reader's attention goes: the caret lands
+/// on it and the editor scrolls to it.
+#[test]
+fn moving_a_heading_section_puts_the_caret_on_it() {
+    let mut state = outline_state();
+    state.move_heading_section(5, 0); // Block B above Block A
+    assert_eq!(state.cursor_line_col(), (0, 0));
+    assert!(state.workspace.tabs[0].pending_scroll_to_cursor);
+}
+
+/// A pointless drop (onto itself, inside itself, where it already is) must
+/// not leave an empty undo step or mark the file modified.
+#[test]
+fn a_no_op_section_drop_changes_nothing() {
+    let mut state = outline_state();
+    let undo_depth = state.workspace.tabs[0].document.undo_stack.len();
+    assert!(state.move_heading_section(0, 3).is_none());
+    let tab = &state.workspace.tabs[0];
+    assert_eq!(tab.document.undo_stack.len(), undo_depth);
+    assert!(!tab.document.is_modified);
+}
+
+/// The Nav panel's drop zone below the last heading moves a section to the
+/// bottom of the document.
+#[test]
+fn moving_a_heading_section_to_the_end() {
+    let mut state = outline_state();
+    assert!(state.move_heading_section_to_end(0).is_some()); // Block A
+    assert_eq!(
+        state.workspace.tabs[0].document.content(),
+        "Block B\nTag 3\ncard 3\nBlock A\nTag 1\ncard 1\nTag 2\ncard 2"
+    );
+    assert_eq!(state.cursor_line_col(), (3, 0));
+    assert!(
+        state.move_heading_section_to_end(3).is_none(),
+        "already last"
+    );
+}

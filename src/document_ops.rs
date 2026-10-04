@@ -78,6 +78,93 @@ pub fn buffer_delete_range(buffer: &mut DocumentBuffer, start: usize, end: usize
     buffer.edit_structure(|paragraphs| sync_delete_range(paragraphs, start, end));
 }
 
+/// One past the last paragraph of `heading`'s section: everything up to the
+/// next heading of equal *or higher* rank (Pocket 1 … Tag 4), or the end of
+/// the document — the same "children run to the next equal-or-shallower
+/// heading" rule the Nav tree nests by. `None` when `heading` isn't a
+/// Pocket/Hat/Block/Tag line.
+pub fn section_end(paragraphs: &[Paragraph], heading: usize) -> Option<usize> {
+    let level = paragraphs.get(heading)?.heading;
+    if !(1..=4).contains(&level) {
+        return None;
+    }
+    Some(
+        (heading + 1..paragraphs.len())
+            .find(|&i| (1..=level).contains(&paragraphs[i].heading))
+            .unwrap_or(paragraphs.len()),
+    )
+}
+
+/// What `move_section` did: the `len` paragraphs starting at `from` now
+/// start at `to`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SectionMove {
+    pub from: usize,
+    pub len: usize,
+    pub to: usize,
+}
+
+impl SectionMove {
+    /// Where the paragraph at `old` before the move is now — for remapping
+    /// view state keyed by paragraph index (folds, Nav collapse), which would
+    /// otherwise point at whatever paragraph slid into the old slot.
+    pub fn new_index(&self, old: usize) -> usize {
+        let Self { from, len, to } = *self;
+        if (from..from + len).contains(&old) {
+            return to + (old - from);
+        }
+        // Its index with the section taken out, then shifted past the
+        // section if it now sits after the insertion point.
+        let without = if old >= from + len { old - len } else { old };
+        if without >= to {
+            without + len
+        } else {
+            without
+        }
+    }
+}
+
+/// Whether `move_section(paragraphs, heading, before)` would change anything
+/// — checked before an edit is recorded, so a pointless drop leaves no empty
+/// undo step.
+pub fn can_move_section(paragraphs: &[Paragraph], heading: usize, before: usize) -> bool {
+    section_end(paragraphs, heading)
+        .is_some_and(|end| before <= paragraphs.len() && !(heading..=end).contains(&before))
+}
+
+/// Nav drag: moves `heading`'s whole section (`section_end`) to sit directly
+/// above paragraph `before` — or, with `before == paragraphs.len()`, at the
+/// end of the document. Moves whole paragraphs, so formatting, lists,
+/// pictures and preserved raw XML all travel untouched.
+///
+/// `None`, changing nothing, when `heading` isn't a heading, `before` is out
+/// of range, or `before` is inside the section or the paragraph right after
+/// it — dropping a section into itself, or where it already is (including
+/// "to the end" for a section that already ends the document).
+pub fn move_section(
+    paragraphs: &mut Vec<Paragraph>,
+    heading: usize,
+    before: usize,
+) -> Option<SectionMove> {
+    if !can_move_section(paragraphs, heading, before) {
+        return None;
+    }
+    let end = section_end(paragraphs, heading)?;
+    let len = end - heading;
+    let section: Vec<Paragraph> = paragraphs.drain(heading..end).collect();
+    let to = if before > heading {
+        before - len
+    } else {
+        before
+    };
+    paragraphs.splice(to..to, section);
+    Some(SectionMove {
+        from: heading,
+        len,
+        to,
+    })
+}
+
 /// Keeps `paragraphs` in sync with inserting `ch` at `byte_offset` into the
 /// equivalent `content` string (rich-text formatting plan, Phase 1) — the
 /// choke-point primitive `insert_char` and (via `sync_insert_str` below)
@@ -1920,5 +2007,136 @@ mod tests {
         sync_insert_str_with_runs(&mut with_empty_runs, 2, "!", &[]);
 
         assert_eq!(plain, with_empty_runs);
+    }
+
+    // ── moving a heading's section (Nav drag) ────────────────────────────
+
+    /// `(heading, text)` per paragraph: Pocket 1, Hat 2, Block 3, Tag 4.
+    fn outline(lines: &[(u8, &str)]) -> Vec<Paragraph> {
+        lines
+            .iter()
+            .map(|&(heading, text)| Paragraph {
+                heading,
+                runs: vec![Run {
+                    text: text.to_string(),
+                    ..Run::default()
+                }],
+                ..Paragraph::default()
+            })
+            .collect()
+    }
+
+    fn texts(paragraphs: &[Paragraph]) -> Vec<&str> {
+        paragraphs.iter().map(|p| p.runs[0].text.as_str()).collect()
+    }
+
+    fn sample() -> Vec<Paragraph> {
+        outline(&[
+            (3, "Block A"),
+            (4, "Tag 1"),
+            (0, "card 1"),
+            (4, "Tag 2"),
+            (0, "card 2"),
+            (3, "Block B"),
+            (4, "Tag 3"),
+            (0, "card 3"),
+        ])
+    }
+
+    #[test]
+    fn move_section_up_lands_directly_above_the_target() {
+        let mut p = sample();
+        let moved = move_section(&mut p, 3, 1).unwrap(); // Tag 2 above Tag 1
+        assert_eq!(
+            texts(&p),
+            ["Block A", "Tag 2", "card 2", "Tag 1", "card 1", "Block B", "Tag 3", "card 3"]
+        );
+        assert_eq!(moved.to, 1);
+    }
+
+    #[test]
+    fn move_section_down_lands_directly_above_the_target() {
+        let mut p = sample();
+        let moved = move_section(&mut p, 1, 6).unwrap(); // Tag 1 above Tag 3
+        assert_eq!(
+            texts(&p),
+            ["Block A", "Tag 2", "card 2", "Block B", "Tag 1", "card 1", "Tag 3", "card 3"]
+        );
+        assert_eq!(moved.to, 4);
+    }
+
+    /// A section is the heading plus everything up to the next heading of
+    /// equal *or higher* rank — so Tag 2's ends at Block B, and Block A's
+    /// carries its Tags with it.
+    #[test]
+    fn move_section_carries_nested_headings_and_stops_at_a_higher_one() {
+        let mut p = sample();
+        assert!(move_section(&mut p, 0, 9).is_none(), "out of range");
+        move_section(&mut p, 5, 0).unwrap(); // Block B above Block A
+        assert_eq!(
+            texts(&p),
+            ["Block B", "Tag 3", "card 3", "Block A", "Tag 1", "card 1", "Tag 2", "card 2"]
+        );
+        let mut p = sample();
+        move_section(&mut p, 3, 0).unwrap(); // Tag 2 stops at Block B
+        assert_eq!(
+            texts(&p),
+            ["Tag 2", "card 2", "Block A", "Tag 1", "card 1", "Block B", "Tag 3", "card 3"]
+        );
+    }
+
+    /// Dropping a section onto itself, onto a heading inside it, or directly
+    /// above the heading that already follows it changes nothing.
+    #[test]
+    fn move_section_into_itself_or_its_own_place_is_a_no_op() {
+        let mut p = sample();
+        assert!(move_section(&mut p, 0, 0).is_none(), "itself");
+        assert!(move_section(&mut p, 0, 3).is_none(), "its own Tag 2");
+        assert!(move_section(&mut p, 1, 3).is_none(), "already above Tag 2");
+        assert!(
+            move_section(&mut p, 2, 0).is_none(),
+            "card text isn't a heading"
+        );
+        assert_eq!(texts(&p), texts(&sample()));
+    }
+
+    /// `before == len` is the end of the document: the section moves to the
+    /// bottom. A section that already ends the document stays put.
+    #[test]
+    fn move_section_to_the_end_of_the_document() {
+        let mut p = sample();
+        let moved = move_section(&mut p, 1, 8).unwrap(); // Tag 1 to the bottom
+        assert_eq!(
+            texts(&p),
+            ["Block A", "Tag 2", "card 2", "Block B", "Tag 3", "card 3", "Tag 1", "card 1"]
+        );
+        assert_eq!(moved.to, 6);
+        let original = sample();
+        for (old, para) in original.iter().enumerate() {
+            assert_eq!(p[moved.new_index(old)], *para, "paragraph {old}");
+        }
+        let mut p = sample();
+        assert!(
+            move_section(&mut p, 5, 8).is_none(),
+            "Block B is already last"
+        );
+        assert!(move_section(&mut p, 6, 8).is_none(), "so is Tag 3");
+    }
+
+    /// Per-paragraph view state (folds, Nav collapse) is keyed by index;
+    /// `new_index` says where each paragraph went.
+    #[test]
+    fn section_move_maps_every_old_index_to_its_new_one() {
+        let original = sample();
+        let mut p = original.clone();
+        let moved = move_section(&mut p, 1, 6).unwrap();
+        for (old, para) in original.iter().enumerate() {
+            assert_eq!(p[moved.new_index(old)], *para, "paragraph {old}");
+        }
+        let mut p = original.clone();
+        let moved = move_section(&mut p, 3, 1).unwrap();
+        for (old, para) in original.iter().enumerate() {
+            assert_eq!(p[moved.new_index(old)], *para, "paragraph {old}");
+        }
     }
 }

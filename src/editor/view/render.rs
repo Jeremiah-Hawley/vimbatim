@@ -332,7 +332,9 @@ impl Render for TextEditor {
                 &hidden,
                 normal_size_px,
                 line_spacing,
+                wrap_key.wrap_width_px,
             );
+            let pictures = picture_placements(&rows, &paragraphs, &wrap_to_display, &hidden);
 
             self.row_cache = Some(RowCache {
                 tab_id,
@@ -350,6 +352,7 @@ impl Render for TextEditor {
                 display_to_wrap: Rc::new(display_to_wrap),
                 wrap_to_display: Rc::new(wrap_to_display),
                 wrap_key,
+                pictures: Rc::new(pictures),
             });
         }
         // Bug report: shrinking a large section scrolled the view by the
@@ -383,6 +386,38 @@ impl Render for TextEditor {
         let paragraphs = cache.paragraphs.clone();
         let display_to_wrap = cache.display_to_wrap.clone();
         let wrap_to_display = cache.wrap_to_display.clone();
+        let picture_placements = cache.pictures.clone();
+        let max_picture_width_px = cache.wrap_key.wrap_width_px;
+
+        // Each picture is decoded once per tab (`decoded_pictures`), from the
+        // bytes in the original file. A picture that can't be decoded is
+        // remembered as `None` and drawn as a placeholder.
+        let decoded_pictures = {
+            let origin = idx
+                .and_then(|i| self.state.read(cx).workspace().tabs.get(i))
+                .and_then(|t| t.docx_origin.clone());
+            let mut decoded = HashMap::new();
+            for placement in picture_placements.iter() {
+                let Some(embed) = placement.drawing.embed.clone() else {
+                    continue;
+                };
+                let entry = self
+                    .decoded_pictures
+                    .entry((tab_id, embed.clone()))
+                    .or_insert_with(|| {
+                        let bytes =
+                            crate::docx_parser::image_bytes(&origin.as_ref()?.raw_zip, &embed)?;
+                        let format = picture_format(&bytes)?;
+                        Some(Arc::new(Image::from_bytes(format, bytes)))
+                    });
+                if let Some(image) = entry {
+                    decoded.insert(embed, image.clone());
+                }
+            }
+            Rc::new(decoded)
+        };
+        // The row closure below takes `body_font` by move.
+        let picture_body_font = body_font.clone();
 
         // Display-space cursor row (see `expand_rows_for_display`) — the
         // `uniform_list` closure below iterates display indices, not raw
@@ -1080,6 +1115,7 @@ impl Render for TextEditor {
                                             cite_size_half_points,
                                             fold_toggle,
                                             list_marker,
+                                            max_picture_width_px,
                                         );
                                         // Heading styles (spec 6.5): a paragraph-wide default
                                         // that per-run formatting (bold/size/etc., applied
@@ -1219,6 +1255,17 @@ impl Render for TextEditor {
                         // sets vertical overflow internally); padding/border move
                         // here from the old outer div for the reason explained
                         // above this `.child(...)` block.
+                        // Before the scrollbar, so the bar paints on top.
+                        .with_decoration(PictureDecoration {
+                            placements: picture_placements.clone(),
+                            rows: rows.clone(),
+                            paragraphs: paragraphs.clone(),
+                            decoded: decoded_pictures.clone(),
+                            zoom,
+                            normal_size_px,
+                            body_font: picture_body_font,
+                            palette: p,
+                        })
                         .with_decoration(ScrollbarDecoration {
                             scroll_handle: self.scroll_handle.clone(),
                             grab_offset: self.scrollbar_grab.clone(),

@@ -794,17 +794,9 @@ impl AppState {
     /// paragraphs are kept 1:1, but a range walk is no place to rely on that.
     pub fn heading_contents_range(&self, line: usize) -> Option<(usize, usize)> {
         let tab = self.workspace.tabs.get(self.workspace.active_tab)?;
-        let level = tab.document.paragraphs().get(line)?.heading;
-        if !(1..=4).contains(&level) {
-            return None;
-        }
-        let line_count = tab.document.content().split('\n').count();
-        let end_line = (line + 1..line_count).find(|&i| {
-            tab.document
-                .paragraphs()
-                .get(i)
-                .is_some_and(|p| (1..=level).contains(&p.heading))
-        });
+        // The same section rule the Nav drag moves by (`section_end`).
+        let end = crate::document_ops::section_end(tab.document.paragraphs(), line)?;
+        let end_line = (end < tab.document.paragraphs().len()).then_some(end);
         let start = byte_offset_for_line_col(&tab.document.content(), line, 0);
         let end = match end_line {
             // The next section's first byte — which sits just past the '\n'
@@ -829,6 +821,54 @@ impl AppState {
             tab.cursor = end;
             tab.pending_scroll_to_cursor = true;
         }
+    }
+
+    /// Nav drag: moves heading `line`'s whole section to sit directly above
+    /// the heading at `before` (`document_ops::move_section`), as one
+    /// undoable edit. Folds follow their headings, and the caret lands on the
+    /// moved heading with the editor scrolled to it. Returns what moved, so
+    /// the Nav panel can remap its own per-heading collapse state; `None`,
+    /// recording nothing, for a drop that wouldn't change anything.
+    pub fn move_heading_section(
+        &mut self,
+        line: usize,
+        before: usize,
+    ) -> Option<crate::document_ops::SectionMove> {
+        let tab = self.workspace.tabs.get(self.workspace.active_tab)?;
+        if !crate::document_ops::can_move_section(tab.document.paragraphs(), line, before) {
+            return None;
+        }
+        self.push_undo_snapshot();
+        let tab = self.workspace.tabs.get_mut(self.workspace.active_tab)?;
+        let moved = tab.document.edit_structure(|paragraphs| {
+            crate::document_ops::move_section(paragraphs, line, before)
+        })?;
+        tab.document.is_modified = true;
+        tab.folded_headings = tab
+            .folded_headings
+            .iter()
+            .map(|&folded| moved.new_index(folded))
+            .collect();
+        tab.fold_version += 1;
+        self.jump_to_line(moved.to);
+        Some(moved)
+    }
+
+    /// Nav drag onto the drop zone below the last heading: moves heading
+    /// `line`'s section to the bottom of the document. Same as
+    /// `move_heading_section`, with the end of the document as the target.
+    pub fn move_heading_section_to_end(
+        &mut self,
+        line: usize,
+    ) -> Option<crate::document_ops::SectionMove> {
+        let end = self
+            .workspace
+            .tabs
+            .get(self.workspace.active_tab)?
+            .document
+            .paragraphs()
+            .len();
+        self.move_heading_section(line, end)
     }
 
     pub fn set_cursor_from_line_col(&mut self, line: usize, col: usize) {

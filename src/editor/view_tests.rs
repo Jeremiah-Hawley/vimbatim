@@ -8,14 +8,14 @@ use super::{
     effective_char_font, effective_char_size_px, expand_rows_for_display, heading_font_size_px,
     hidden_wrap_rows, line_col_from_mouse_position, line_font_px, line_for_y, line_height_px,
     line_segments, list_item_ordinal, list_marker_text, list_marker_text_for_level,
-    nearest_wrap_row_for_display_row, paints_run_box, real_row_height_px, row_cache_is_valid_for,
-    row_edge_target_col, row_slot_px, run_is_hidden, scrollbar_fade_opacity,
-    selection_span_for_line, slot_count_for_paragraph, spell_ranges_cached, sub_cursor_for_run,
-    text_line_box_px, to_letter, to_roman, usable_wrap_width, visual_row_for_line_col,
-    visual_row_step, x_for_col_in_row, RowCache, RowEdge, SegmentStyle, SpellCache,
-    CARD_BOX_EXTRA_PX, CHAR_ADVANCE_RATIO, CURATED_SERIF_FONT, EMPHASIS_BOX_EXTRA_PX, FONT_FAMILY,
-    LINE_HEIGHT_PX, LINE_HEIGHT_RATIO, LIST_GUTTER_PX, ROW_SUBDIVISIONS, SCROLLBAR_GUTTER_PX,
-    SCROLLBAR_IDLE_OPACITY, SCROLLBAR_MIN_THUMB_PX, SERIF_CHAR_ADVANCE_RATIO,
+    nearest_wrap_row_for_display_row, paints_run_box, picture_format, real_row_height_px,
+    row_cache_is_valid_for, row_edge_target_col, row_slot_px, run_is_hidden,
+    scrollbar_fade_opacity, selection_span_for_line, slot_count_for_paragraph, spell_ranges_cached,
+    sub_cursor_for_run, text_line_box_px, to_letter, to_roman, usable_wrap_width,
+    visual_row_for_line_col, visual_row_step, x_for_col_in_row, RowCache, RowEdge, SegmentStyle,
+    SpellCache, CARD_BOX_EXTRA_PX, CHAR_ADVANCE_RATIO, CURATED_SERIF_FONT, EMPHASIS_BOX_EXTRA_PX,
+    FONT_FAMILY, LINE_HEIGHT_PX, LINE_HEIGHT_RATIO, LIST_GUTTER_PX, ROW_SUBDIVISIONS,
+    SCROLLBAR_GUTTER_PX, SCROLLBAR_IDLE_OPACITY, SCROLLBAR_MIN_THUMB_PX, SERIF_CHAR_ADVANCE_RATIO,
 };
 use crate::docx_parser::{Alignment, ListItem, ListKind, Paragraph, Run};
 use crate::editor::geometry::{
@@ -66,6 +66,7 @@ fn rendered_lines_keep_their_height_without_a_cursor() {
                     16,
                     None,
                     marker.then(|| gpui::div().child("•").into_any_element()),
+                    f32::INFINITY,
                 );
                 assert_eq!(
                     line.style().flex_shrink,
@@ -1677,6 +1678,7 @@ fn test_row_cache(tab_id: usize, content_version: u64, viewport_width: f32, zoom
             normal_size_px: 14.0,
             body_font: FONT_FAMILY.to_string(),
         },
+        pictures: Rc::new(Vec::new()),
     }
 }
 
@@ -1867,8 +1869,15 @@ fn test_hidden_rows_get_no_display_slot() {
     let paragraphs = vec![para_plain("a"), para_plain("b"), para_plain("c")];
     let rows = vec![(0usize, 0usize, 1usize), (1, 0, 1), (2, 0, 1)];
 
-    let (display_to_wrap, wrap_to_display) =
-        expand_rows_for_display(&rows, &paragraphs, 1.0, &[false, true, false], 14.0, 1.0);
+    let (display_to_wrap, wrap_to_display) = expand_rows_for_display(
+        &rows,
+        &paragraphs,
+        1.0,
+        &[false, true, false],
+        14.0,
+        1.0,
+        f32::INFINITY,
+    );
 
     // The middle row is gone from the paint list entirely — that is the
     // vertical gap closing. Each surviving row occupies ROW_SUBDIVISIONS
@@ -2304,8 +2313,15 @@ fn test_slot_count_emphasis_size_bump_does_not_inflate_paragraph_slots() {
 fn test_expand_rows_for_display_plain_rows_are_untouched() {
     let rows = vec![(0, 0, 5), (1, 0, 5)];
     let paragraphs = vec![plain_paragraph(), plain_paragraph()];
-    let (display_to_wrap, wrap_to_display) =
-        expand_rows_for_display(&rows, &paragraphs, 1.0, &vec![false; rows.len()], 14.0, 1.0);
+    let (display_to_wrap, wrap_to_display) = expand_rows_for_display(
+        &rows,
+        &paragraphs,
+        1.0,
+        &vec![false; rows.len()],
+        14.0,
+        1.0,
+        f32::INFINITY,
+    );
     // Two ordinary lines, each one line tall — ROW_SUBDIVISIONS slots
     // apiece, content in the last slot of its own group.
     let n = ROW_SUBDIVISIONS;
@@ -2337,6 +2353,7 @@ fn scroll_extent_reaches_last_display_slot() {
                 &[false, false, true, false],
                 14.0,
                 spacing,
+                f32::INFINITY,
             );
             let slot = row_slot_px(14.0, spacing, zoom);
             let line = line_height_px(14.0, spacing) * zoom;
@@ -2359,8 +2376,15 @@ fn test_expand_rows_for_display_inserts_spacers_before_oversized_row() {
     let paragraphs = vec![pocket_paragraph(), plain_paragraph()];
     let slots = slot_count_for_paragraph(Some(&pocket_paragraph()), 1.0, 14.0, 1.0);
     let plain = slot_count_for_paragraph(Some(&plain_paragraph()), 1.0, 14.0, 1.0);
-    let (display_to_wrap, wrap_to_display) =
-        expand_rows_for_display(&rows, &paragraphs, 1.0, &vec![false; rows.len()], 14.0, 1.0);
+    let (display_to_wrap, wrap_to_display) = expand_rows_for_display(
+        &rows,
+        &paragraphs,
+        1.0,
+        &vec![false; rows.len()],
+        14.0,
+        1.0,
+        f32::INFINITY,
+    );
 
     // Row 0 (Pocket) occupies `slots` display rows: blanks first, so the
     // box's real overflow direction (upward, out of a bottom-aligned
@@ -3362,5 +3386,159 @@ fn test_off_screen_caret_is_not_an_anchor() {
     assert_eq!(
         caret_anchor_if_visible(7, 40, 3, 100.0, -500.0, 600.0),
         None
+    );
+}
+
+// ── inline pictures ──────────────────────────────────────────────────────
+
+fn picture(cx_px: u64, cy_px: u64) -> crate::docx_parser::Drawing {
+    crate::docx_parser::Drawing {
+        xml: "<w:drawing/>".into(),
+        embed: Some("rId5".into()),
+        cx: cx_px * 9525,
+        cy: cy_px * 9525,
+    }
+}
+
+fn picture_paragraph(before: &str, after: &str) -> Paragraph {
+    let text = |t: &str| Run {
+        text: t.to_string(),
+        ..Run::default()
+    };
+    Paragraph {
+        runs: vec![
+            text(before),
+            Run {
+                text: crate::docx_parser::OBJECT_CHAR.to_string(),
+                drawing: Some(picture(200, 100)),
+                ..Run::default()
+            },
+            text(after),
+        ],
+        ..Paragraph::default()
+    }
+}
+
+/// Shown at its own size (96 DPI) times zoom, and scaled down — keeping its
+/// proportions — when that's wider than the text column.
+#[test]
+fn test_picture_size_is_natural_size_scaled_to_fit() {
+    use crate::editor::layout::drawing_size_px;
+    assert_eq!(
+        drawing_size_px(&picture(200, 100), 1.0, 600.0),
+        (200.0, 100.0)
+    );
+    assert_eq!(
+        drawing_size_px(&picture(200, 100), 2.0, 600.0),
+        (400.0, 200.0)
+    );
+    assert_eq!(
+        drawing_size_px(&picture(1200, 600), 1.0, 600.0),
+        (600.0, 300.0)
+    );
+}
+
+/// Each picture's object character gets a span of its own, so `render_line`
+/// can paint it as an image while text typed into the same run (right after
+/// the picture) still paints as text with that run's formatting.
+#[test]
+fn test_object_spans_are_split_out_of_their_run() {
+    use crate::editor::layout::split_object_spans;
+    let mut para = picture_paragraph("ab", "cd");
+    para.runs[1].text.push_str("xy"); // typed right after the picture
+    let chars: Vec<char> = crate::docx_parser::paragraphs_to_plain_text(&[para.clone()])
+        .chars()
+        .collect();
+    let spans = crate::document_ops::paragraph_run_char_spans(&para);
+    assert_eq!(
+        split_object_spans(&spans, &chars, Some(&para)),
+        vec![(0, 2, 0), (2, 3, 1), (3, 5, 1), (5, 7, 2)]
+    );
+    // A paragraph without pictures is untouched.
+    let plain = plain_paragraph();
+    assert_eq!(
+        split_object_spans(&[(0, 3, 0)], &['a', 'b', 'c'], Some(&plain)),
+        vec![(0, 3, 0)]
+    );
+}
+
+/// A picture's row reserves enough fixed-height slots for the picture, the
+/// same bottom-aligned way an oversized heading reserves them.
+#[test]
+fn test_picture_row_reserves_slots_for_its_height() {
+    let paragraphs = vec![picture_paragraph("a", "b"), plain_paragraph()];
+    let rows = vec![(0, 0, 3), (1, 0, 0)];
+    let slot = row_slot_px(14.0, 1.0, 1.0);
+    let (display_to_wrap, wrap_to_display) =
+        expand_rows_for_display(&rows, &paragraphs, 1.0, &[false, false], 14.0, 1.0, 600.0);
+    let picture_slots = (100.0 / slot).ceil() as usize;
+    assert_eq!(wrap_to_display[0], picture_slots - 1, "100px picture row");
+    let plain = slot_count_for_paragraph(Some(&plain_paragraph()), 1.0, 14.0, 1.0);
+    assert_eq!(display_to_wrap.len(), picture_slots + plain);
+    // A wrapped row of the same paragraph without the picture stays normal.
+    let rows = vec![(0, 0, 1), (0, 1, 3)];
+    let (_, wrap_to_display) =
+        expand_rows_for_display(&rows, &paragraphs, 1.0, &[false, false], 14.0, 1.0, 600.0);
+    let normal = slot_count_for_paragraph(Some(&paragraphs[0]), 1.0, 14.0, 1.0);
+    assert_eq!(
+        wrap_to_display[0],
+        normal - 1,
+        "text-only row before the picture"
+    );
+}
+
+/// Word stores pictures as PNG/JPEG/GIF/BMP mostly; the format comes from
+/// the bytes, not the file name. Formats GPUI can't draw (EMF/WMF) get a
+/// placeholder instead.
+#[test]
+fn test_picture_format_is_detected_from_its_bytes() {
+    use gpui::ImageFormat;
+    assert_eq!(
+        picture_format(b"\x89PNG\r\n\x1a\nrest"),
+        Some(ImageFormat::Png)
+    );
+    assert_eq!(
+        picture_format(b"\xff\xd8\xff\xe0rest"),
+        Some(ImageFormat::Jpeg)
+    );
+    assert_eq!(picture_format(b"GIF89arest"), Some(ImageFormat::Gif));
+    assert_eq!(picture_format(b"BMrest"), Some(ImageFormat::Bmp));
+    assert_eq!(
+        picture_format(b"RIFF\0\0\0\0WEBPrest"),
+        Some(ImageFormat::Webp)
+    );
+    assert_eq!(picture_format(b"\x01\0\0\0emf"), None);
+}
+
+/// Each picture on a visible row, with the display slot its row's content
+/// sits in — what the picture layer needs to find and position it. Rows
+/// hidden by invisibility mode or a fold have no picture to draw.
+#[test]
+fn test_picture_placements_find_each_visible_picture() {
+    use crate::editor::layout::picture_placements;
+    let paragraphs = vec![plain_paragraph(), picture_paragraph("ab", "")];
+    let rows = vec![(0, 0, 0), (1, 0, 3)];
+    let (_, wrap_to_display) =
+        expand_rows_for_display(&rows, &paragraphs, 1.0, &[false, false], 14.0, 1.0, 600.0);
+    let placements = picture_placements(&rows, &paragraphs, &wrap_to_display, &[false, false]);
+    assert_eq!(placements.len(), 1);
+    assert_eq!(placements[0].content_slot, wrap_to_display[1]);
+    assert_eq!((placements[0].wrap_row, placements[0].col_in_row), (1, 2));
+    assert_eq!(placements[0].drawing.embed.as_deref(), Some("rId5"));
+
+    assert!(picture_placements(&rows, &paragraphs, &wrap_to_display, &[false, true]).is_empty());
+}
+
+/// Click and caret math measure a picture as its own width, not as one
+/// glyph, so clicking after a picture lands after it.
+#[test]
+fn test_click_math_measures_a_picture_at_its_width() {
+    let para = picture_paragraph("", "x");
+    let spans = crate::document_ops::paragraph_run_char_spans(&para);
+    let x = x_for_col_in_row(1, Some(&para), &spans, 0, 2, 14.0, 1.0, FONT_FAMILY);
+    assert_eq!(x, 200.0);
+    assert_eq!(
+        column_for_x_in_row(203.0, Some(&para), &spans, 0, 2, 14.0, 1.0, FONT_FAMILY),
+        1
     );
 }

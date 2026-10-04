@@ -396,6 +396,33 @@ pub struct Run {
     /// run's span — see `text_editor::apply_run_style`), distinct from
     /// `box_format`'s paragraph-wide Pocket box.
     pub emphasis_boxed: bool,
+    /// An inline picture this run holds. Its place in the text is one
+    /// `OBJECT_CHAR` in `text`; see `Drawing`.
+    pub drawing: Option<Drawing>,
+}
+
+/// Stands in for an inline picture in a paragraph's text — U+FFFC, Unicode's
+/// own "object replacement character". Giving the picture one real character
+/// is what lets it be laid out, selected, deleted and undone like any other
+/// text, and keeps it attached to its run when the paragraph around it is
+/// edited.
+pub const OBJECT_CHAR: char = '\u{FFFC}';
+
+/// An inline picture (`<w:drawing>`) read from a .docx.
+///
+/// The original element is kept verbatim and written back unchanged on save,
+/// so everything Vimbatim doesn't model about it (cropping, effects, alt
+/// text) survives. The image bytes stay in the original file's
+/// `word/media/`, found through `embed` (`docx_parser::image_bytes`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Drawing {
+    /// The whole `<w:drawing>…</w:drawing>` element.
+    pub xml: std::sync::Arc<str>,
+    /// The picture's `<a:blip r:embed>` relationship id, if it has one.
+    pub embed: Option<String>,
+    /// Display size from `<wp:extent>`, in EMUs (914,400 per inch).
+    pub cx: u64,
+    pub cy: u64,
 }
 
 /// One paragraph of the document, composed of zero or more runs.
@@ -550,7 +577,11 @@ pub mod normalize {
             && runs[i].emphasis_boxed == runs[i + 1].emphasis_boxed
             // Two runs that look identical but carry different markers are
             // different things — fusing them would erase one.
-            && runs[i].style == runs[i + 1].style;
+            && runs[i].style == runs[i + 1].style
+            // A picture's run is never fused with anything: the merged run
+            // would keep only one side's `drawing`.
+            && runs[i].drawing.is_none()
+            && runs[i + 1].drawing.is_none();
             if same_format {
                 let next_text = runs[i + 1].text.clone();
                 runs[i].text.push_str(&next_text);

@@ -2926,3 +2926,159 @@ fn test_multilevel_list_round_trips_through_parse_and_rebuild() {
         })
     );
 }
+
+// ── inline images ────────────────────────────────────────────────────────
+
+const PICTURE_XML: &str = "<w:drawing><wp:inline distT=\"0\" distB=\"0\"><wp:extent cx=\"914400\" cy=\"457200\"/><wp:docPr id=\"1\" name=\"Picture 1\"/><a:graphic><a:graphicData uri=\"http://schemas.openxmlformats.org/drawingml/2006/picture\"><pic:pic><pic:blipFill><a:blip r:embed=\"rId5\"/></pic:blipFill></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing>";
+
+fn picture_paragraph_xml() -> String {
+    format!(
+        "<w:document><w:body><w:p><w:r><w:t xml:space=\"preserve\">before </w:t></w:r>\
+         <w:r>{PICTURE_XML}</w:r><w:r><w:t xml:space=\"preserve\"> after</w:t></w:r></w:p>\
+         </w:body></w:document>"
+    )
+}
+
+/// An inline picture becomes one object character in a run of its own, so
+/// it has a place in the text the editor can lay out, select and delete.
+#[test]
+fn test_inline_picture_parses_as_an_object_run() {
+    let paragraphs =
+        parse_document_xml(&picture_paragraph_xml(), &no_styles(), &no_numbering()).unwrap();
+    assert_eq!(
+        paragraphs_to_plain_text(&paragraphs),
+        format!("before {OBJECT_CHAR} after")
+    );
+    let image = paragraphs[0]
+        .runs
+        .iter()
+        .find_map(|r| r.drawing.as_ref())
+        .expect("a run carries the picture");
+    assert_eq!(&*image.xml, PICTURE_XML, "kept verbatim for saving");
+    assert_eq!(image.embed.as_deref(), Some("rId5"));
+    assert_eq!((image.cx, image.cy), (914400, 457200));
+}
+
+/// Bug: editing a paragraph that held a picture deleted the picture on the
+/// next save — the paragraph was only preserved as raw XML, which is
+/// dropped once the paragraph is edited.
+#[test]
+fn test_picture_survives_editing_its_paragraph() {
+    let mut paragraphs =
+        parse_document_xml(&picture_paragraph_xml(), &no_styles(), &no_numbering()).unwrap();
+    // What any edit to the paragraph does: drop the raw copy, change runs.
+    paragraphs[0].unsupported_xml = None;
+    paragraphs[0].runs[0].text = "edited ".to_string();
+
+    let saved = rebuild_document_xml(&fallback_preamble(), "", &paragraphs);
+    assert!(saved.contains(PICTURE_XML), "picture written back: {saved}");
+
+    let reparsed = parse_document_xml(&saved, &no_styles(), &no_numbering()).unwrap();
+    assert_eq!(
+        paragraphs_to_plain_text(&reparsed),
+        format!("edited {OBJECT_CHAR} after")
+    );
+}
+
+/// A text box's paragraphs live *inside* the drawing; they must not be
+/// mistaken for document paragraphs.
+#[test]
+fn test_text_box_inside_a_drawing_is_not_a_document_paragraph() {
+    let xml = "<w:document><w:body><w:p><w:r><w:drawing><wp:anchor><wp:extent cx=\"10\" cy=\"10\"/>\
+               <wps:txbx><w:txbxContent><w:p><w:r><w:t>box text</w:t></w:r></w:p></w:txbxContent></wps:txbx>\
+               </wp:anchor></w:drawing></w:r><w:r><w:t>body</w:t></w:r></w:p></w:body></w:document>";
+    let paragraphs = parse_document_xml(xml, &no_styles(), &no_numbering()).unwrap();
+    assert_eq!(paragraphs.len(), 1);
+    assert_eq!(
+        paragraphs_to_plain_text(&paragraphs),
+        format!("{OBJECT_CHAR}body")
+    );
+}
+
+/// Merging same-format neighbours must never fold a picture's run into
+/// text, or the picture is lost.
+#[test]
+fn test_merging_runs_keeps_the_picture_run_separate() {
+    let mut paragraphs =
+        parse_document_xml(&picture_paragraph_xml(), &no_styles(), &no_numbering()).unwrap();
+    crate::document::normalize::merge_adjacent_same_format_runs(&mut paragraphs[0].runs);
+    assert_eq!(
+        paragraphs[0]
+            .runs
+            .iter()
+            .filter(|r| r.drawing.is_some())
+            .count(),
+        1
+    );
+    assert_eq!(
+        paragraphs_to_plain_text(&paragraphs),
+        format!("before {OBJECT_CHAR} after")
+    );
+}
+
+/// An object character with no picture behind it (pasted from outside the
+/// app) has nothing to write, and is dropped rather than saved as a literal.
+#[test]
+fn test_orphan_object_char_is_not_saved_as_text() {
+    let paragraphs = vec![Paragraph {
+        runs: vec![Run {
+            text: format!("a{OBJECT_CHAR}b"),
+            ..Run::default()
+        }],
+        ..Paragraph::default()
+    }];
+    let saved = rebuild_document_xml(&fallback_preamble(), "", &paragraphs);
+    assert!(!saved.contains(OBJECT_CHAR), "{saved}");
+    assert!(saved.contains(">ab<"), "{saved}");
+}
+
+fn zip_with(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    use std::io::Write;
+    let mut out = std::io::Cursor::new(Vec::new());
+    let mut zip = zip::ZipWriter::new(&mut out);
+    for (name, bytes) in entries {
+        zip.start_file(*name, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(bytes).unwrap();
+    }
+    zip.finish().unwrap();
+    out.into_inner()
+}
+
+const RELS: &str = r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
+<Relationship Target="media/image1.png" Id="rId5" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image"/>
+<Relationship Id="rId6" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="/word/media/image2.jpeg"/>
+<Relationship Id="rId7" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="https://example.com/x.png" TargetMode="External"/>
+</Relationships>"#;
+
+/// A picture's bytes live in the original file under `word/`, found by its
+/// relationship id — whichever order the attributes come in, relative or
+/// package-absolute.
+#[test]
+fn test_image_bytes_resolves_relationship_ids() {
+    let zip = zip_with(&[
+        ("word/_rels/document.xml.rels", RELS.as_bytes()),
+        ("word/media/image1.png", b"png bytes"),
+        ("word/media/image2.jpeg", b"jpeg bytes"),
+    ]);
+    assert_eq!(
+        image_bytes(&zip, "rId5").as_deref(),
+        Some(&b"png bytes"[..])
+    );
+    assert_eq!(
+        image_bytes(&zip, "rId6").as_deref(),
+        Some(&b"jpeg bytes"[..])
+    );
+}
+
+/// Linked (not embedded) pictures and unknown ids have nothing to show;
+/// they must not panic or fetch anything.
+#[test]
+fn test_image_bytes_is_none_for_external_or_missing_pictures() {
+    let zip = zip_with(&[("word/_rels/document.xml.rels", RELS.as_bytes())]);
+    assert_eq!(image_bytes(&zip, "rId7"), None, "external link");
+    assert_eq!(image_bytes(&zip, "rId99"), None, "unknown id");
+    assert_eq!(image_bytes(&zip, "rId5"), None, "media part missing");
+    assert_eq!(image_bytes(b"not a zip", "rId5"), None);
+}
