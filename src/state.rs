@@ -1023,6 +1023,21 @@ impl AppState {
     }
 }
 
+#[cfg(test)]
+impl AppState {
+    pub(crate) fn ai_test_state(lines: &[&str]) -> Self {
+        crate::state::editing::tests::make_state(&lines.join("\n"), 0, None)
+    }
+    pub(crate) fn ai_test_set_workdir(&mut self, dir: PathBuf) {
+        self.workspace.working_directory = dir;
+    }
+    pub(crate) fn ai_test_set_path(&mut self, id: TabId, path: PathBuf) {
+        if let Some(tab) = self.workspace.tabs.iter_mut().find(|tab| tab.id == id) {
+            tab.file_path = Some(path);
+        }
+    }
+}
+
 /// The last repeatable change (spec 5.5's `.`) — see `AppState.last_change`.
 #[derive(Clone, Debug, PartialEq)]
 pub enum VimChange {
@@ -1615,6 +1630,8 @@ fn load_user_dictionary(path: &std::path::Path) -> HashSet<String> {
         .unwrap_or_default()
 }
 
+mod ai_bridge;
+pub(crate) use ai_bridge::{AiSelection, AiStyle};
 mod editing;
 mod preferences;
 mod ui;

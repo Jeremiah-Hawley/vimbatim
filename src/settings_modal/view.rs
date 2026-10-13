@@ -1520,6 +1520,11 @@ impl Render for SettingsModal {
                                             ))
                                         },
                                     )
+                                    .when(!theme_preview && section == SettingsSection::Ai, |d| {
+                                        d.when_some(self.ai_settings.clone(), |d, view| {
+                                            d.child(view)
+                                        })
+                                    })
                                     .when(
                                         !theme_preview
                                             && section == SettingsSection::ToggleFeatures,

@@ -14,6 +14,7 @@ pub mod testing {
     pub use crate::state::{AppState, Pane, Tab, UiState};
 }
 
+mod ai;
 mod app_toolbar;
 mod auto_scroll;
 mod case_converter;

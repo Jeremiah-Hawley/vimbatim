@@ -1,0 +1,533 @@
+use super::{str_arg, usize_arg, AiTool, EditPreview};
+use crate::{
+    ai::doc_text::{self, DocRef},
+    document::{Paragraph, TabId},
+    state::{AiStyle, AppState},
+};
+use serde_json::{json, Value};
+struct Target {
+    name: String,
+    paragraphs: Vec<Paragraph>,
+    tab: Option<(TabId, u64)>,
+}
+fn target(s: &AppState, a: &Value) -> Result<Target, String> {
+    let d = doc_text::resolve(s, str_arg(a, "document")?)?;
+    let tab = if let DocRef::Open(id) = d {
+        s.ai_content_version(id).map(|v| (id, v))
+    } else {
+        None
+    };
+    Ok(Target {
+        name: doc_text::display_name(s, &d),
+        paragraphs: doc_text::load(s, &d)?,
+        tab,
+    })
+}
+fn open(s: &mut AppState, a: &Value) -> Result<TabId, String> {
+    match doc_text::resolve(s, str_arg(a, "document")?)? {
+        DocRef::Open(id) => Ok(id),
+        DocRef::Closed(p) => {
+            s.open_file(p.clone());
+            s.ai_tab_for_path(&p)
+                .ok_or_else(|| format!("Could not open {}", p.display()))
+        }
+    }
+}
+fn texts(a: &Value) -> Result<Vec<String>, String> {
+    let a = a
+        .get("paragraphs")
+        .and_then(Value::as_array)
+        .ok_or("Missing paragraphs array")?;
+    let v: Option<Vec<_>> = a.iter().map(|x| x.as_str().map(str::to_owned)).collect();
+    let v = v.ok_or("Paragraphs must all be text")?;
+    if v.is_empty() {
+        return Err("Paragraphs must not be empty".into());
+    }
+    Ok(v)
+}
+fn preview(target: Target, before: String, after: String) -> EditPreview {
+    EditPreview {
+        document: target.name,
+        before,
+        after,
+        tab: target.tab,
+    }
+}
+pub struct InsertParagraphs;
+impl AiTool for InsertParagraphs {
+    fn name(&self) -> &'static str {
+        "insert_paragraphs"
+    }
+    fn description(&self) -> &'static str {
+        "Insert plain-text paragraphs after a paragraph number; zero inserts at the top."
+    }
+    fn input_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "document": {"type": "string"},
+                "after_paragraph": {"type": "integer", "minimum": 0},
+                "paragraphs": {"type": "array", "items": {"type": "string"}, "minItems": 1}
+            },
+            "required": ["document", "after_paragraph", "paragraphs"]
+        })
+    }
+    fn is_edit(&self) -> bool {
+        true
+    }
+    fn preview(&self, s: &AppState, a: &Value) -> Result<EditPreview, String> {
+        let t = target(s, a)?;
+        let after = usize_arg(a, "after_paragraph")?;
+        if after > t.paragraphs.len() {
+            return Err("Insertion position out of range".into());
+        }
+        Ok(preview(
+            t,
+            format!("(insert after paragraph {after})"),
+            texts(a)?.join("\n"),
+        ))
+    }
+    fn run(&self, s: &mut AppState, a: &Value) -> Result<String, String> {
+        let n = usize_arg(a, "after_paragraph")?;
+        let p = texts(a)?;
+        let id = open(s, a)?;
+        s.ai_insert_paragraphs(id, n, &p)?;
+        Ok(format!("Inserted {} paragraph(s).", p.len()))
+    }
+}
+/// What the app's own copy and paste carries (`rich_clipboard`): run
+/// formatting, heading level and alignment. Pictures, list markers and
+/// unmodelled XML belong to the source file and stay behind.
+fn copied(source: &[Paragraph]) -> Vec<Paragraph> {
+    source
+        .iter()
+        .map(|p| Paragraph {
+            runs: p
+                .runs
+                .iter()
+                .filter(|r| r.drawing.is_none())
+                .cloned()
+                .collect(),
+            heading: p.heading,
+            alignment: p.alignment,
+            ..Paragraph::default()
+        })
+        .collect()
+}
+/// The source paragraphs a copy names, read from the live tab if it is open.
+fn copy_source(s: &AppState, a: &Value) -> Result<Vec<Paragraph>, String> {
+    let d = doc_text::resolve(s, str_arg(a, "from_document")?)?;
+    let all = doc_text::load(s, &d)?;
+    let first = usize_arg(a, "first_paragraph")?;
+    let last = usize_arg(a, "last_paragraph")?;
+    if first == 0 || first > last || last > all.len() {
+        return Err("Source paragraph range out of bounds".into());
+    }
+    Ok(copied(&all[first - 1..last]))
+}
+pub struct CopyParagraphs;
+impl AiTool for CopyParagraphs {
+    fn name(&self) -> &'static str {
+        "copy_paragraphs"
+    }
+    fn description(&self) -> &'static str {
+        "Copy a paragraph range, keeping its formatting, and paste it after a paragraph number in the same or another document; zero pastes at the top. Use this instead of insert_paragraphs to move or duplicate formatted text such as cards."
+    }
+    fn input_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "from_document": {"type": "string"},
+                "first_paragraph": {"type": "integer", "minimum": 1},
+                "last_paragraph": {"type": "integer", "minimum": 1},
+                "document": {"type": "string", "description": "Document to paste into"},
+                "after_paragraph": {"type": "integer", "minimum": 0}
+            },
+            "required": ["from_document", "first_paragraph", "last_paragraph", "document", "after_paragraph"]
+        })
+    }
+    fn is_edit(&self) -> bool {
+        true
+    }
+    fn preview(&self, s: &AppState, a: &Value) -> Result<EditPreview, String> {
+        let t = target(s, a)?;
+        let after = usize_arg(a, "after_paragraph")?;
+        if after > t.paragraphs.len() {
+            return Err("Insertion position out of range".into());
+        }
+        let source = copy_source(s, a)?;
+        Ok(preview(
+            t,
+            format!("(paste after paragraph {after})"),
+            doc_text::format_paragraphs(&source, 1, source.len()),
+        ))
+    }
+    fn run(&self, s: &mut AppState, a: &Value) -> Result<String, String> {
+        let n = usize_arg(a, "after_paragraph")?;
+        // Read the source before `open` can change which tabs exist.
+        let source = copy_source(s, a)?;
+        let count = source.len();
+        let id = open(s, a)?;
+        s.ai_insert_formatted(id, n, source)?;
+        Ok(format!("Copied {count} paragraph(s) with formatting."))
+    }
+}
+pub struct ReplaceText;
+impl AiTool for ReplaceText {
+    fn name(&self) -> &'static str {
+        "replace_text"
+    }
+    fn description(&self) -> &'static str {
+        "Replace an exact unique text match within one paragraph."
+    }
+    fn input_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "document": {"type": "string"},
+                "paragraph": {"type": "integer", "minimum": 1},
+                "old_text": {"type": "string"},
+                "new_text": {"type": "string"}
+            },
+            "required": ["document", "paragraph", "old_text", "new_text"]
+        })
+    }
+    fn is_edit(&self) -> bool {
+        true
+    }
+    fn preview(&self, s: &AppState, a: &Value) -> Result<EditPreview, String> {
+        let t = target(s, a)?;
+        let n = usize_arg(a, "paragraph")?;
+        let p = t
+            .paragraphs
+            .get(n.checked_sub(1).ok_or("Paragraph starts at 1")?)
+            .ok_or("Paragraph out of range")?;
+        let old = str_arg(a, "old_text")?;
+        let new = str_arg(a, "new_text")?;
+        let text = doc_text::plain(p);
+        if old.is_empty() {
+            return Err("old_text must not be empty".into());
+        }
+        match text.matches(old).count() {
+            0 => return Err("Text not found".into()),
+            1 => (),
+            _ => return Err("Text occurs more than once".into()),
+        }
+        if new.contains('\n') {
+            return Err("new_text must not contain line breaks".into());
+        }
+        Ok(preview(t, old.into(), new.into()))
+    }
+    fn run(&self, s: &mut AppState, a: &Value) -> Result<String, String> {
+        let n = usize_arg(a, "paragraph")?;
+        let old = str_arg(a, "old_text")?.to_owned();
+        let new = str_arg(a, "new_text")?.to_owned();
+        let id = open(s, a)?;
+        s.ai_replace_text(id, n, &old, &new)?;
+        Ok(format!("Replaced text in paragraph {n}."))
+    }
+}
+pub struct DeleteParagraphs;
+impl AiTool for DeleteParagraphs {
+    fn name(&self) -> &'static str {
+        "delete_paragraphs"
+    }
+    fn description(&self) -> &'static str {
+        "Delete an inclusive paragraph range."
+    }
+    fn input_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "document": {"type": "string"},
+                "first_paragraph": {"type": "integer", "minimum": 1},
+                "last_paragraph": {"type": "integer", "minimum": 1}
+            },
+            "required": ["document", "first_paragraph", "last_paragraph"]
+        })
+    }
+    fn is_edit(&self) -> bool {
+        true
+    }
+    fn preview(&self, s: &AppState, a: &Value) -> Result<EditPreview, String> {
+        let t = target(s, a)?;
+        let first = usize_arg(a, "first_paragraph")?;
+        let last = usize_arg(a, "last_paragraph")?;
+        if first == 0 || first > last || last > t.paragraphs.len() {
+            return Err("Paragraph range out of bounds".into());
+        }
+        let before = doc_text::format_paragraphs(&t.paragraphs, first, last);
+        Ok(preview(t, before, "(deleted)".into()))
+    }
+    fn run(&self, s: &mut AppState, a: &Value) -> Result<String, String> {
+        let f = usize_arg(a, "first_paragraph")?;
+        let l = usize_arg(a, "last_paragraph")?;
+        let id = open(s, a)?;
+        s.ai_delete_paragraphs(id, f, l)?;
+        Ok(format!("Deleted paragraphs {f}–{l}."))
+    }
+}
+pub struct ApplyStyle;
+impl AiTool for ApplyStyle {
+    fn name(&self) -> &'static str {
+        "apply_style"
+    }
+    fn description(&self) -> &'static str {
+        "Apply a debate paragraph style or emphasis, underline, or highlight to an exact text match."
+    }
+    fn input_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "document": {"type": "string"},
+                "paragraph": {"type": "integer", "minimum": 1},
+                "style": {"type": "string", "enum": ["pocket", "hat", "block", "tag", "cite", "analytic", "emphasis", "underline", "highlight"]},
+                "text": {"type": "string"}
+            },
+            "required": ["document", "paragraph", "style"]
+        })
+    }
+    fn is_edit(&self) -> bool {
+        true
+    }
+    fn preview(&self, s: &AppState, a: &Value) -> Result<EditPreview, String> {
+        let t = target(s, a)?;
+        let n = usize_arg(a, "paragraph")?;
+        let p = t
+            .paragraphs
+            .get(n.checked_sub(1).ok_or("Paragraph starts at 1")?)
+            .ok_or("Paragraph out of range")?;
+        let style = AiStyle::parse(str_arg(a, "style")?).ok_or("Unknown style")?;
+        let text = a.get("text").and_then(Value::as_str);
+        if matches!(
+            style,
+            AiStyle::Emphasis | AiStyle::Underline | AiStyle::Highlight
+        ) {
+            let wanted = text.ok_or("Inline style requires text")?;
+            if wanted.is_empty() || doc_text::plain(p).matches(wanted).count() != 1 {
+                return Err("Text must match exactly once".into());
+            }
+        } else if text.is_some() {
+            return Err("Paragraph styles do not take text".into());
+        }
+        let before = format!("{n} {}", doc_text::plain(p));
+        let after = format!("{} ({})", doc_text::plain(p), str_arg(a, "style")?);
+        Ok(preview(t, before, after))
+    }
+    fn run(&self, s: &mut AppState, a: &Value) -> Result<String, String> {
+        let n = usize_arg(a, "paragraph")?;
+        let style = AiStyle::parse(str_arg(a, "style")?).ok_or("Unknown style")?;
+        let text = a.get("text").and_then(Value::as_str);
+        let id = open(s, a)?;
+        s.ai_apply_style(id, n, style, text)?;
+        Ok(format!("Applied {style:?} style to paragraph {n}."))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ai::tools::{check_fresh, tests::workspace, ToolRegistry};
+    use serde_json::json;
+
+    fn tab_text(s: &AppState) -> String {
+        let id = s.ai_tabs()[0].id;
+        s.ai_paragraphs(id)
+            .unwrap()
+            .iter()
+            .map(doc_text::plain)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn edit_tools_are_listed_only_when_enabled() {
+        let r = ToolRegistry::standard();
+        let names = |yes| {
+            r.list_json(yes)
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|t| t["name"].as_str().unwrap().to_string())
+                .collect::<Vec<_>>()
+        };
+        for name in [
+            "insert_paragraphs",
+            "replace_text",
+            "delete_paragraphs",
+            "apply_style",
+        ] {
+            assert!(names(true).contains(&name.to_string()));
+            assert!(!names(false).contains(&name.to_string()));
+            assert!(r.get(name).unwrap().is_edit());
+        }
+        assert_eq!(names(true).len(), 8);
+        assert_eq!(names(false).len(), 3);
+    }
+    #[test]
+    fn insert_preview_is_pure_then_inserts_at_requested_position() {
+        let (mut s, _) = workspace("edit-insert");
+        let title = s.ai_tabs()[0].title.clone();
+        let r = ToolRegistry::standard();
+        let t = r.get("insert_paragraphs").unwrap();
+        let args =
+            json!({"document":title,"after_paragraph":1,"paragraphs":["New tag","New cite"]});
+        let p = t.preview(&s, &args).unwrap();
+        assert_eq!(p.after, "New tag\nNew cite");
+        assert!(p.tab.is_some());
+        assert_eq!(tab_text(&s), "Warming is real\nsecond line");
+        t.run(&mut s, &args).unwrap();
+        assert_eq!(
+            tab_text(&s),
+            "Warming is real\nNew tag\nNew cite\nsecond line"
+        );
+    }
+    #[test]
+    fn insert_preview_rejects_invalid_positions_payloads_and_missing_fields() {
+        let (s, _) = workspace("edit-insert-invalid");
+        let title = s.ai_tabs()[0].title.clone();
+        let t = ToolRegistry::standard();
+        let tool = t.get("insert_paragraphs").unwrap();
+        for a in [
+            json!({"document":title,"after_paragraph":9,"paragraphs":["x"]}),
+            json!({"document":title,"after_paragraph":0,"paragraphs":[]}),
+            json!({"document":title,"after_paragraph":0,"paragraphs":[1]}),
+            json!({"document":title,"paragraphs":["x"]}),
+        ] {
+            assert!(tool.preview(&s, &a).is_err(), "{a}");
+        }
+    }
+    #[test]
+    fn replace_preview_validates_unique_unicode_matches_and_applies() {
+        let (mut s, _) = workspace("edit-replace");
+        let title = s.ai_tabs()[0].title.clone();
+        let t = ToolRegistry::standard();
+        let tool = t.get("replace_text").unwrap();
+        let args = json!({"document":title,"paragraph":1,"old_text":"real","new_text":"réel"});
+        let p = tool.preview(&s, &args).unwrap();
+        assert_eq!((p.before.as_str(), p.after.as_str()), ("real", "réel"));
+        tool.run(&mut s, &args).unwrap();
+        assert_eq!(tab_text(&s), "Warming is réel\nsecond line");
+        let bad = json!({"document":title,"paragraph":1,"old_text":"absent","new_text":"x"});
+        assert!(tool.preview(&s, &bad).is_err());
+    }
+    #[test]
+    fn delete_preview_shows_exact_range_and_rejects_bad_ranges() {
+        let (mut s, _) = workspace("edit-delete");
+        let title = s.ai_tabs()[0].title.clone();
+        let t = ToolRegistry::standard();
+        let tool = t.get("delete_paragraphs").unwrap();
+        let args = json!({"document":title,"first_paragraph":2,"last_paragraph":2});
+        assert_eq!(tool.preview(&s, &args).unwrap().before, "2 second line");
+        tool.run(&mut s, &args).unwrap();
+        assert_eq!(tab_text(&s), "Warming is real");
+        assert!(tool
+            .preview(
+                &s,
+                &json!({"document":title,"first_paragraph":3,"last_paragraph":2})
+            )
+            .is_err());
+    }
+    #[test]
+    fn apply_style_validates_and_applies_card_and_inline_styles() {
+        let (mut s, _) = workspace("edit-style");
+        let title = s.ai_tabs()[0].title.clone();
+        let id = s.ai_tabs()[0].id;
+        let t = ToolRegistry::standard();
+        let tool = t.get("apply_style").unwrap();
+        let bad = json!({"document":title,"paragraph":1,"style":"comic-sans"});
+        assert!(tool.preview(&s, &bad).unwrap_err().contains("style"));
+        let good = json!({"document":title,"paragraph":1,"style":"tag"});
+        assert_eq!(
+            tool.preview(&s, &good).unwrap().after,
+            "Warming is real (tag)"
+        );
+        tool.run(&mut s, &good).unwrap();
+        assert_eq!(s.ai_paragraphs(id).unwrap()[0].heading, 4);
+    }
+    #[test]
+    fn edit_preview_becomes_stale_after_user_change() {
+        let (mut s, _) = workspace("edit-stale");
+        let title = s.ai_tabs()[0].title.clone();
+        let id = s.ai_tabs()[0].id;
+        let tool = ToolRegistry::standard();
+        let t = tool.get("delete_paragraphs").unwrap();
+        let args = json!({"document":title,"first_paragraph":2,"last_paragraph":2});
+        let p = t.preview(&s, &args).unwrap();
+        s.ai_insert_paragraphs(id, 0, &["user text".into()])
+            .unwrap();
+        assert!(check_fresh(&s, &p).unwrap_err().contains("changed"));
+    }
+    #[test]
+    fn editing_a_closed_docx_opens_a_tab_without_saving() {
+        let (mut s, dir) = workspace("edit-closed");
+        let file = dir.join("lists_reference.docx");
+        let original = std::fs::read(&file).unwrap();
+        let count = s.ai_tabs().len();
+        let t = ToolRegistry::standard();
+        let edit = t.get("insert_paragraphs").unwrap();
+        let args = json!({"document":"lists_reference.docx","after_paragraph":0,"paragraphs":["Agent line"]});
+        assert!(edit.preview(&s, &args).unwrap().tab.is_none());
+        edit.run(&mut s, &args).unwrap();
+        let opened = s
+            .ai_tabs()
+            .into_iter()
+            .find(|t| {
+                t.path
+                    .as_ref()
+                    .is_some_and(|p| p.canonicalize().ok() == file.canonicalize().ok())
+            })
+            .unwrap();
+        assert_eq!(s.ai_tabs().len(), count + 1);
+        assert!(opened.modified);
+        assert_eq!(
+            doc_text::plain(&s.ai_paragraphs(opened.id).unwrap()[0]),
+            "Agent line"
+        );
+        assert_eq!(std::fs::read(file).unwrap(), original);
+    }
+    #[test]
+    fn edit_tools_refuse_paths_outside_the_workspace() {
+        let (mut s, _) = workspace("edit-outside");
+        let file = crate::ai::test_dir("edit-outside-file")
+            .canonicalize()
+            .unwrap()
+            .join("secret.docx");
+        std::fs::write(&file, b"x").unwrap();
+        let args =
+            json!({"document":file.to_str().unwrap(),"after_paragraph":0,"paragraphs":["x"]});
+        let t = ToolRegistry::standard();
+        let tool = t.get("insert_paragraphs").unwrap();
+        assert!(tool.preview(&s, &args).is_err());
+        assert!(tool.run(&mut s, &args).is_err());
+    }
+    #[test]
+    fn copy_keeps_formatting_and_checks_both_ranges() {
+        let mut s = AppState::ai_test_state(&["Tag line", "body", "end"]);
+        let id = s.ai_tabs()[0].id;
+        s.ai_apply_style(id, 1, AiStyle::Tag, None).unwrap();
+        s.ai_apply_style(id, 2, AiStyle::Underline, Some("body"))
+            .unwrap();
+        let args = json!({"from_document": "test", "first_paragraph": 1, "last_paragraph": 2,
+            "document": "test", "after_paragraph": 3});
+        let preview = CopyParagraphs.preview(&s, &args).unwrap();
+        assert!(preview.after.contains("[tag] Tag line"));
+        CopyParagraphs.run(&mut s, &args).unwrap();
+        let p = s.ai_paragraphs(id).unwrap();
+        assert_eq!(p.len(), 5);
+        assert_eq!((p[3].heading, &p[3].runs), (p[0].heading, &p[0].runs));
+        assert!(p[4].runs.iter().all(|r| r.underline));
+        s.undo();
+        assert_eq!(s.ai_paragraphs(id).unwrap().len(), 3);
+        for bad in [
+            json!({"from_document": "test", "first_paragraph": 2, "last_paragraph": 9,
+                "document": "test", "after_paragraph": 0}),
+            json!({"from_document": "test", "first_paragraph": 1, "last_paragraph": 1,
+                "document": "test", "after_paragraph": 9}),
+        ] {
+            assert!(CopyParagraphs.preview(&s, &bad).is_err());
+            assert!(CopyParagraphs.run(&mut s, &bad).is_err());
+        }
+        assert_eq!(s.ai_paragraphs(id).unwrap().len(), 3);
+    }
+}

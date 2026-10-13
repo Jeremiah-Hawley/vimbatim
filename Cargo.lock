@@ -6004,6 +6004,8 @@ dependencies = [
  "gpui_platform",
  "quick-xml",
  "regex",
+ "serde",
+ "serde_json",
  "spellbook",
  "ttf-parser",
  "zip",

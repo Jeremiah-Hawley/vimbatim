@@ -91,6 +91,8 @@ pub struct MainWindow {
     recovery_prompt: Entity<RecoveryPrompt>,
     word_count: Entity<WordCount>,
     timer: Entity<Timer>,
+    ai_store: Entity<crate::ai::AiStore>,
+    ai_sidebar: Entity<crate::ai::sidebar::AiSidebar>,
 }
 
 impl MainWindow {
@@ -143,6 +145,8 @@ impl MainWindow {
             .detach();
         }
         let timer = cx.new(|cx| Timer::new(state.clone(), cx));
+        let (ai_store, ai_sidebar) = crate::ai::install(state.clone(), cx);
+        cx.observe(&ai_store, |_, _, cx| cx.notify()).detach();
         let file_explorer = cx.new(|cx| FileExplorer::new(state.clone(), timer.clone(), cx));
         let find_bar = cx.new(|cx| FindBarView::new(state.clone(), cx));
         let command_palette = cx.new(|cx| CommandPaletteView::new(state.clone(), cx));
@@ -283,6 +287,8 @@ impl MainWindow {
             recovery_prompt,
             word_count,
             timer,
+            ai_store,
+            ai_sidebar,
         }
     }
 
@@ -1109,6 +1115,11 @@ impl Render for MainWindow {
         for action in pending_keybinds {
             _window.dispatch_action(crate::keybinds::action_for(action), cx);
         }
+        let ai_visible = {
+            let ai = self.ai_store.read(cx);
+            ai.settings.enabled && ai.visible
+        };
+        let ai_resize_store = self.ai_store.clone();
         let sidebar_visible = self.state.read(cx).ui().sidebar_visible;
         let read_mode = self.state.read(cx).ui().read_mode;
         let settings_visible = self.state.read(cx).ui().settings_visible;
@@ -1138,6 +1149,7 @@ impl Render for MainWindow {
         let ctx_menu_state = self.state.clone();
         let resize_state = self.state.clone();
         let split_state = self.state.clone();
+        let ai_split_store = self.ai_store.clone();
         let drag_end_state = self.state.clone();
         // The divider drag reports a window-absolute X; converting it to a
         // ratio needs the window's own width, sampled here rather than inside
@@ -1154,12 +1166,14 @@ impl Render for MainWindow {
             // wrapped at a stale width indefinitely.
             .on_mouse_up(MouseButton::Left, {
                 let s = drag_end_state.clone();
+                let ai = ai_resize_store.clone();
                 move |_ev, _window, cx| {
                     s.update(cx, |st, cx| {
                         if st.end_split_drag() {
                             cx.notify();
                         }
                     });
+                    ai.update(cx, |store, cx| store.finish_sidebar_resize(cx));
                 }
             })
             .on_mouse_down(MouseButton::Left, move |_, window, cx| {
@@ -1201,7 +1215,13 @@ impl Render for MainWindow {
                     } else {
                         0.0
                     };
-                    let width = (window_width - left).max(1.0);
+                    let ai = ai_split_store.read(cx);
+                    let right = if ai.settings.enabled && ai.visible {
+                        ai.settings.sidebar_width
+                    } else {
+                        0.0
+                    };
+                    let width = (window_width - left - right).max(1.0);
                     let next = clamp_split_ratio((x - left) / width);
                     // Suspends the editors' full-document re-wrap for the
                     // duration of the drag — see `AppState.split_dragging`.
@@ -1210,6 +1230,12 @@ impl Render for MainWindow {
                     }
                 });
             })
+            .on_drag_move(
+                move |e: &DragMoveEvent<crate::ai::sidebar::AiResizePayload>, _window, cx| {
+                    let new_width = window_width - e.event.position.x.as_f32();
+                    ai_resize_store.update(cx, |store, cx| store.resize_sidebar(new_width, cx));
+                },
+            )
             .on_drag_move(
                 move |e: &DragMoveEvent<SidebarResizePayload>, _window, cx| {
                     let new_width = clamp_sidebar_width(e.event.position.x.as_f32());
@@ -1371,7 +1397,10 @@ impl Render for MainWindow {
                                         .child(self.find_bar.clone()),
                                 )
                             }),
-                    ),
+                    )
+                    .when(!read_mode && ai_visible, |d| {
+                        d.child(self.ai_sidebar.clone())
+                    }),
             )
             // ── Settings modal overlay ─────────────────────────────────────
             // Added last so it paints on top of all other children

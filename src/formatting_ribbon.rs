@@ -300,11 +300,8 @@ enum RibbonIcon {
     /// `AppState.highlight_color` to tint against, so this paints in the
     /// button's own icon color rather than a specific tracked color.
     FontColor,
-    /// The app's actual current font (`text_editor::FONT_FAMILY`) — real
-    /// text, shown small enough to fit the fixed button width. Per-selection
-    /// font tracking and the "+" upload button are a separate, bigger
-    /// feature (no font picker/upload exists yet); this shows the one font
-    /// the app actually renders in today.
+    /// The font under the cursor, as real text small enough to fit the
+    /// fixed button width — see `render_font_family_label`.
     FontFamily,
     /// An embedded SVG icon asset replacing a generated mark.
     Svg(crate::icons::Icon),
@@ -404,6 +401,38 @@ impl FormattingRibbon {
         cx.notify();
     }
 
+    /// The Font Family button's face: the font under the cursor (or shared
+    /// by the selection), named as the document names it and drawn in what
+    /// it actually paints as. Blank when the selection mixes fonts, like the
+    /// Font Size box.
+    fn render_font_family_label(
+        state: &Entity<AppState>,
+        color: u32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let state = state.read(cx);
+        let body = state
+            .effective_body_font()
+            .unwrap_or(crate::text_editor::FONT_FAMILY);
+        let name = match state.selection_font() {
+            Some(Some(font)) => font,
+            Some(None) => body.to_string(),
+            None => String::new(),
+        };
+        let painted = crate::text_editor::render_font(&name)
+            .unwrap_or_else(|| crate::text_editor::body_render_font(Some(body)));
+        div()
+            .w_full()
+            .px(px(space::XXS))
+            .text_size(px(9.0))
+            .text_color(rgb(color))
+            .text_center()
+            .truncate()
+            .font_family(painted.into_owned())
+            .child(name)
+            .into_any_element()
+    }
+
     /// Paints a `RibbonIcon` at roughly 14x16px — the size Word uses for the
     /// same marks at this button height.
     fn render_icon(icon: RibbonIcon, color: u32) -> AnyElement {
@@ -473,17 +502,8 @@ impl FormattingRibbon {
                 )
                 .child(div().text_size(px(8.0)).text_color(rgb(color)).child("▾"))
                 .into_any_element(),
-            RibbonIcon::FontFamily => div()
-                .text_size(px(9.0))
-                .text_color(rgb(color))
-                .font_family(crate::text_editor::FONT_FAMILY)
-                .child(
-                    crate::text_editor::FONT_FAMILY
-                        .split_whitespace()
-                        .next()
-                        .unwrap_or(crate::text_editor::FONT_FAMILY),
-                )
-                .into_any_element(),
+            // Needs app state; drawn by `render_font_family_label` instead.
+            RibbonIcon::FontFamily => div().into_any_element(),
             RibbonIcon::HighlightBucket => {
                 crate::icons::icon(crate::icons::Icon::Highlight, color, 14.0).into_any_element()
             }
@@ -890,6 +910,9 @@ impl FormattingRibbon {
                 })
             })
             .map(|d| match icon {
+                Some(RibbonIcon::FontFamily) => {
+                    d.child(Self::render_font_family_label(&state, text, cx))
+                }
                 Some(icon) => d.child(Self::render_icon(icon, text)),
                 None => d.child(label),
             });

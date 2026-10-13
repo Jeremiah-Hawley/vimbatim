@@ -39,6 +39,7 @@ impl Render for AppToolbar {
         let sidebar_visible = state.ui().sidebar_visible;
         let search_from_list_enabled = state.preferences().search_from_list_enabled;
         let _ = state;
+        let ai_enabled = crate::ai::store(cx).is_some_and(|s| s.read(cx).settings.enabled);
 
         let sidebar_label = if sidebar_visible {
             "Hide Files"
@@ -104,6 +105,39 @@ impl Render for AppToolbar {
                             .child(sidebar_label),
                     ),
             )
+            .when(ai_enabled, |d| {
+                d.child(
+                    div()
+                        .id("toolbar-ai-toggle")
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .h(px(24.0))
+                        .px(px(10.0))
+                        .rounded(px(radius::MD))
+                        .text_xs()
+                        .text_color(rgb(p.text))
+                        .cursor_pointer()
+                        .bg(rgb(p.accent_muted))
+                        .border_1()
+                        .border_color(rgb(p.accent))
+                        .hover(move |s| s.bg(rgb(p.accent_strong)))
+                        .on_click(cx.listener(|_this, _, window, cx| {
+                            window.dispatch_action(
+                                Box::new(crate::keybinds::ToggleAiSidebarAction),
+                                cx,
+                            )
+                        }))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.0))
+                                .child(crate::icons::icon(crate::icons::Icon::Ai, p.text, 14.0))
+                                .child("AI"),
+                        ),
+                )
+            })
             // ── Open folder ───────────────────────────────────────────────────
             .child(
                 div()

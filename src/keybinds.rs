@@ -283,6 +283,7 @@ pub enum KeybindAction {
     SelectAll,
     SelectSimilarFormatting,
     ToggleSidebarMode,
+    ToggleAiSidebar,
     Bold,
     Italic,
     Underline,
@@ -339,6 +340,7 @@ impl KeybindAction {
             SelectAll,
             SelectSimilarFormatting,
             ToggleSidebarMode,
+            ToggleAiSidebar,
             Bold,
             Italic,
             Underline,
@@ -395,6 +397,7 @@ impl KeybindAction {
             SelectAll => "Select All",
             SelectSimilarFormatting => "Select Similar Formatting",
             ToggleSidebarMode => "Toggle Files/Nav",
+            ToggleAiSidebar => "Toggle AI Sidebar",
             Bold => "Bold",
             Italic => "Italic",
             Underline => "Underline",
@@ -450,7 +453,7 @@ impl KeybindAction {
             | Redo
             | SelectAll
             | SelectSimilarFormatting => C::Editing,
-            ToggleSidebarMode => C::General,
+            ToggleSidebarMode | ToggleAiSidebar => C::General,
             Bold | Italic | Underline | Shrink | ClearFormatting => C::TextFormatting,
             PasteSmart | Condense | Pocket | Hat | Block | Tag | Cite | Analytic | Emphasis => {
                 C::CardStyles
@@ -482,6 +485,7 @@ impl KeybindAction {
             SelectAll => "select_all",
             SelectSimilarFormatting => "select_similar_formatting",
             ToggleSidebarMode => "toggle_files_nav",
+            ToggleAiSidebar => "toggle_ai_sidebar",
             Bold => "bold",
             Italic => "italic",
             Underline => "underline",
@@ -549,7 +553,7 @@ impl KeybindAction {
             // action and its settings row, not a default chord. Rebindable
             // like any other; `defaults()` maps an unbound default to no
             // combos at all.
-            ToggleSidebarMode => KeyCombo::new(false, false, false, ""),
+            ToggleSidebarMode | ToggleAiSidebar => KeyCombo::new(false, false, false, ""),
             Bold => KeyCombo::new(true, false, false, "b"),
             Italic => KeyCombo::new(true, false, false, "i"),
             Underline => KeyCombo::new(true, false, false, "u"),
@@ -911,6 +915,7 @@ actions!(
         SelectAllAction,
         SelectSimilarFormattingAction,
         ToggleSidebarModeAction,
+        ToggleAiSidebarAction,
         BoldAction,
         ItalicAction,
         UnderlineAction,
@@ -1008,6 +1013,7 @@ pub fn rebuild_keymap(cx: &mut App, keybinds: &Keybinds) {
         ToggleSidebarMode,
         ToggleSidebarModeAction,
     ));
+    bindings.extend(bind_all(keybinds, ToggleAiSidebar, ToggleAiSidebarAction));
     bindings.extend(bind_all(keybinds, Bold, BoldAction));
     bindings.extend(bind_all(keybinds, Italic, ItalicAction));
     bindings.extend(bind_all(keybinds, Underline, UnderlineAction));
@@ -1078,6 +1084,7 @@ pub fn action_for(action: KeybindAction) -> Box<dyn Action> {
         SelectAll => Box::new(SelectAllAction),
         SelectSimilarFormatting => Box::new(SelectSimilarFormattingAction),
         ToggleSidebarMode => Box::new(ToggleSidebarModeAction),
+        ToggleAiSidebar => Box::new(ToggleAiSidebarAction),
         Bold => Box::new(BoldAction),
         Italic => Box::new(ItalicAction),
         Underline => Box::new(UnderlineAction),
@@ -1139,6 +1146,13 @@ mod tests {
 
     /// A duplicated conf key would make two actions overwrite each other in
     /// settings.conf — the loaders there are a flat, section-agnostic scan.
+    #[test]
+    fn toggle_ai_sidebar_is_unbound_and_rebindable() {
+        assert!(KeybindAction::ToggleAiSidebar.default_combo().is_unbound());
+        assert!(!KeybindAction::ToggleAiSidebar.is_stub());
+        assert_eq!(KeybindAction::ToggleAiSidebar.label(), "Toggle AI Sidebar");
+    }
+
     #[test]
     fn conf_keys_are_unique() {
         let mut seen = std::collections::HashSet::new();

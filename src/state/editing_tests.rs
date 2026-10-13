@@ -415,7 +415,11 @@ fn plain_paragraphs(content: &str) -> Vec<Paragraph> {
 /// Build a minimal AppState with one tab whose content, cursor, and
 /// selection are set to the given values. Avoids touching the filesystem
 /// or GPUI context.
-fn make_state(content: &str, cursor: usize, selection: Option<(usize, usize)>) -> AppState {
+pub(crate) fn make_state(
+    content: &str,
+    cursor: usize,
+    selection: Option<(usize, usize)>,
+) -> AppState {
     AppState {
         workspace: WorkspaceState {
             tabs: vec![Tab {
@@ -3654,6 +3658,28 @@ fn test_selection_font_size_reads_the_run_under_the_cursor_with_no_selection() {
     );
     state.workspace.tabs[0].selection = None;
     assert_eq!(state.selection_font_size_half_points(), Some(20));
+}
+
+#[test]
+fn test_selection_font_follows_the_cursor_and_blanks_when_mixed() {
+    let font_run = |text: &str, font: Option<&str>| Run {
+        text: text.into(),
+        font: font.map(str::to_string),
+        ..Run::default()
+    };
+    let mut state = make_state_with_paragraphs(
+        vec![sized_para(vec![
+            font_run("abc", None),
+            font_run("defgh", Some("Georgia")),
+        ])],
+        5,
+    );
+    state.workspace.tabs[0].selection = None;
+    assert_eq!(state.selection_font(), Some(Some("Georgia".to_string())));
+    state.workspace.tabs[0].cursor = 2;
+    assert_eq!(state.selection_font(), Some(None));
+    state.workspace.tabs[0].selection = Some((0, 8));
+    assert_eq!(state.selection_font(), None);
 }
 
 /// The old inline detector in `cycle_font_size` restarted its byte offset
@@ -12814,4 +12840,118 @@ fn moving_a_heading_section_to_the_end() {
         state.move_heading_section_to_end(3).is_none(),
         "already last"
     );
+}
+
+#[test]
+fn ai_edits_clamp_cursor_and_apply_configured_inline_formats() {
+    let mut state = make_state("one\ntwo\nthree", 13, Some((0, 13)));
+    state.ai_delete_paragraphs(TabId(0), 2, 3).unwrap();
+    let tab = &state.workspace.tabs[0];
+    assert_eq!(tab.document.content(), "one");
+    assert_eq!(tab.cursor, 3);
+    assert_eq!(tab.selection, Some((0, 3)));
+
+    state
+        .ai_apply_style(TabId(0), 1, AiStyle::Emphasis, Some("one"))
+        .unwrap();
+    let run = &state.workspace.tabs[0].document.paragraphs()[0].runs[0];
+    assert!(run.emphasis && run.bold);
+
+    state.preferences.highlight_color.clear();
+    state
+        .ai_apply_style(TabId(0), 1, AiStyle::Highlight, Some("one"))
+        .unwrap();
+    let run = &state.workspace.tabs[0].document.paragraphs()[0].runs[0];
+    assert!(run.highlight);
+    assert_eq!(run.highlight_color, "yellow");
+}
+
+#[cfg(unix)]
+#[test]
+fn ai_path_lookup_matches_a_symlinked_open_tab() {
+    use std::os::unix::fs::symlink;
+    let dir = std::env::temp_dir().join(format!("vimbatim-ai-path-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("sub")).unwrap();
+    let real = dir.join("real.docx");
+    let link = dir.join("sub/link.docx");
+    std::fs::write(&real, b"test").unwrap();
+    symlink(&real, &link).unwrap();
+    let mut state = make_state("unsaved", 0, None);
+    state.workspace.tabs[0].file_path = Some(link);
+    assert_eq!(state.ai_tab_for_path(&real), Some(TabId(0)));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn ai_tools_read_unsaved_text_and_validate_edit_previews() {
+    use crate::ai::tools::{
+        edit::ReplaceText,
+        read::{ReadDocument, SearchDocuments},
+        AiTool,
+    };
+    let mut state = make_state("unsaved argument", 0, None);
+    let args = serde_json::json!({"document":"test"});
+    assert!(ReadDocument
+        .run(&mut state, &args)
+        .unwrap()
+        .contains("unsaved argument"));
+    assert!(SearchDocuments
+        .run(&mut state, &serde_json::json!({"query":"ARGUMENT"}))
+        .unwrap()
+        .contains("test:1"));
+    let edit = serde_json::json!({"document":"test","paragraph":1,"old_text":"argument","new_text":"claim"});
+    assert!(ReplaceText.preview(&state, &edit).is_ok());
+    assert!(ReplaceText
+        .run(&mut state, &edit)
+        .unwrap()
+        .contains("Replaced"));
+    assert_eq!(state.workspace.tabs[0].document.content(), "unsaved claim");
+    let duplicate_state = make_state("unsaved unsaved", 0, None);
+    let duplicate =
+        serde_json::json!({"document":"test","paragraph":1,"old_text":"unsaved","new_text":"x"});
+    assert!(ReplaceText.preview(&duplicate_state, &duplicate).is_err());
+
+    use crate::ai::tools::edit::{ApplyStyle, DeleteParagraphs, InsertParagraphs};
+    let mut state = make_state("alpha", 0, None);
+    InsertParagraphs
+        .run(
+            &mut state,
+            &serde_json::json!({"document":"test","after_paragraph":0,"paragraphs":["first"]}),
+        )
+        .unwrap();
+    assert_eq!(state.workspace.tabs[0].document.content(), "first\nalpha");
+    DeleteParagraphs
+        .run(
+            &mut state,
+            &serde_json::json!({"document":"test","first_paragraph":1,"last_paragraph":1}),
+        )
+        .unwrap();
+    assert_eq!(state.workspace.tabs[0].document.content(), "alpha");
+    ApplyStyle
+        .run(
+            &mut state,
+            &serde_json::json!({"document":"test","paragraph":1,"style":"pocket"}),
+        )
+        .unwrap();
+    let paragraph = &state.workspace.tabs[0].document.paragraphs()[0];
+    assert_eq!(paragraph.heading, 1);
+    assert!(paragraph.runs[0].box_format && paragraph.runs[0].bold);
+    ApplyStyle.run(&mut state,&serde_json::json!({"document":"test","paragraph":1,"style":"underline","text":"alpha"})).unwrap();
+    assert!(state.workspace.tabs[0].document.paragraphs()[0].runs[0].underline);
+}
+
+#[test]
+fn ai_undo_snapshots_respect_the_size_aware_cap_and_clear_redo() {
+    let mut state = make_state("x", 0, None);
+    let tab = &mut state.workspace.tabs[0];
+    tab.document.undo_stack = vec![tab.document.paragraphs().to_vec(); 205];
+    tab.document
+        .redo_stack
+        .push(tab.document.paragraphs().to_vec());
+    state
+        .ai_insert_paragraphs(TabId(0), 1, &["y".into()])
+        .unwrap();
+    assert!(state.workspace.tabs[0].document.undo_stack.len() <= 200);
+    assert!(state.workspace.tabs[0].document.redo_stack.is_empty());
 }

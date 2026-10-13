@@ -1334,6 +1334,20 @@ impl AppState {
     /// `cycle_font_size` did neither, so on any multi-paragraph document it
     /// read the size off the wrong runs.)
     pub fn selection_font_size_half_points(&self) -> Option<u16> {
+        self.selection_uniform(|run| run.size)
+    }
+
+    /// `selection_font_size_half_points`'s counterpart for `Run.font`: the
+    /// font name shared by the selection (or the run before the caret),
+    /// `Some(None)` when it carries no override (paints in the body font),
+    /// `None` when the range mixes fonts.
+    pub fn selection_font(&self) -> Option<Option<String>> {
+        self.selection_uniform(|run| run.font.clone())
+    }
+
+    /// The value `f` reads off every run the selection touches, `None` if
+    /// they disagree. See `selection_font_size_half_points` for the range.
+    fn selection_uniform<T: PartialEq>(&self, f: impl Fn(&Run) -> T) -> Option<T> {
         let tab = self.workspace.tabs.get(self.workspace.active_tab)?;
         let (start, end) = match tab.selection {
             Some((a, f)) if a != f => (a.min(f), a.max(f)),
@@ -1350,7 +1364,7 @@ impl AppState {
         };
 
         let mut cumulative = 0usize;
-        let mut uniform: Option<u16> = None;
+        let mut uniform: Option<T> = None;
         for para in tab.document.paragraphs() {
             for run in &para.runs {
                 let run_start = cumulative;
@@ -1359,9 +1373,10 @@ impl AppState {
                 if run_start.max(start) >= run_end.min(end) {
                     continue;
                 }
-                match uniform {
-                    None => uniform = Some(run.size),
-                    Some(size) if size != run.size => return None,
+                let value = f(run);
+                match &uniform {
+                    None => uniform = Some(value),
+                    Some(seen) if *seen != value => return None,
                     _ => {}
                 }
             }
@@ -2696,4 +2711,4 @@ impl AppState {
 
 #[cfg(test)]
 #[path = "editing_tests.rs"]
-mod tests;
+pub(crate) mod tests;

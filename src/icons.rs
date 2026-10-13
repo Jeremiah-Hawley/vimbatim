@@ -3,6 +3,7 @@ use std::borrow::Cow;
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum Icon {
+    Ai,
     AlignCenter,
     AlignLeft,
     AlignRight,
@@ -55,6 +56,7 @@ pub enum Icon {
 impl Icon {
     pub fn path(&self) -> &'static str {
         match self {
+            Icon::Ai => "icons/ai.svg",
             Icon::AlignCenter => "icons/align-center.svg",
             Icon::AlignLeft => "icons/align-left.svg",
             Icon::AlignRight => "icons/align-right.svg",
@@ -107,6 +109,7 @@ impl Icon {
 
     pub fn all() -> &'static [Icon] {
         &[
+            Icon::Ai,
             Icon::AlignCenter,
             Icon::AlignLeft,
             Icon::AlignRight,
@@ -163,6 +166,7 @@ pub struct VimbatimAssets;
 impl AssetSource for VimbatimAssets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
         match path {
+            "icons/ai.svg" => Ok(Some(Cow::Borrowed(include_bytes!("../icons/ai.svg")))),
             "icons/align-center.svg" => Ok(Some(Cow::Borrowed(include_bytes!(
                 "../icons/align-center.svg"
             )))),

@@ -59,12 +59,13 @@ pub enum SettingsSection {
     Keybindings,
     ToggleFeatures,
     Timer,
+    Ai,
 }
 
 impl SettingsSection {
     /// Sidebar order, top to bottom. `ToggleFeatures` is deliberately last —
     /// the toggles belong at the bottom of the settings list.
-    fn all() -> [SettingsSection; 6] {
+    fn all() -> [SettingsSection; 7] {
         [
             SettingsSection::Appearance,
             SettingsSection::TextSettings,
@@ -72,6 +73,7 @@ impl SettingsSection {
             SettingsSection::Keybindings,
             SettingsSection::ToggleFeatures,
             SettingsSection::Timer,
+            SettingsSection::Ai,
         ]
     }
 
@@ -83,6 +85,7 @@ impl SettingsSection {
             SettingsSection::Keybindings => "Keybindings",
             SettingsSection::ToggleFeatures => "Toggle Features",
             SettingsSection::Timer => "Timer",
+            SettingsSection::Ai => "AI",
         }
     }
 
@@ -94,6 +97,7 @@ impl SettingsSection {
             SettingsSection::Keybindings => crate::icons::Icon::SettingsKeybindings,
             SettingsSection::ToggleFeatures => crate::icons::Icon::SettingsToggles,
             SettingsSection::Timer => crate::icons::Icon::Timer,
+            SettingsSection::Ai => crate::icons::Icon::Ai,
         }
     }
 }
@@ -170,6 +174,7 @@ pub struct SettingsModal {
     word_list_buffer: String,
     /// Which sidebar pane is showing. See `SettingsSection`.
     section: SettingsSection,
+    ai_settings: Option<Entity<crate::ai::settings_view::AiSettingsView>>,
 }
 
 impl SettingsModal {
@@ -194,6 +199,8 @@ impl SettingsModal {
             editing_word_list: false,
             word_list_buffer: String::new(),
             section: SettingsSection::Appearance,
+            ai_settings: crate::ai::store(cx)
+                .map(|store| cx.new(|cx| crate::ai::settings_view::AiSettingsView::new(store, cx))),
         }
     }
 
