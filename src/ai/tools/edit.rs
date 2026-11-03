@@ -267,13 +267,19 @@ impl AiTool for DeleteParagraphs {
         Ok(format!("Deleted paragraphs {f}–{l}."))
     }
 }
+fn remove(a: &Value) -> bool {
+    a.get("remove").and_then(Value::as_bool).unwrap_or(false)
+}
+fn occurrence(a: &Value) -> Result<Option<usize>, String> {
+    super::opt_usize_arg(a, "occurrence")
+}
 pub struct ApplyStyle;
 impl AiTool for ApplyStyle {
     fn name(&self) -> &'static str {
         "apply_style"
     }
     fn description(&self) -> &'static str {
-        "Apply a debate paragraph style or emphasis, underline, or highlight to an exact text match."
+        "Apply a debate paragraph style, or emphasis, underline or highlight to an exact text match (part of a word is fine). Cite may also take text to style only part of the line."
     }
     fn input_schema(&self) -> Value {
         json!({
@@ -282,7 +288,9 @@ impl AiTool for ApplyStyle {
                 "document": {"type": "string"},
                 "paragraph": {"type": "integer", "minimum": 1},
                 "style": {"type": "string", "enum": ["pocket", "hat", "block", "tag", "cite", "analytic", "emphasis", "underline", "highlight"]},
-                "text": {"type": "string"}
+                "text": {"type": "string", "description": "Exact text to style; required for emphasis, underline and highlight, optional for cite (styles only that part of the line)"},
+                "occurrence": {"type": "integer", "minimum": 1, "description": "Which match of text to style when it appears more than once in the paragraph"},
+                "remove": {"type": "boolean", "description": "Take underline, highlight or emphasis off the text instead of adding it"}
             },
             "required": ["document", "paragraph", "style"]
         })
@@ -304,23 +312,35 @@ impl AiTool for ApplyStyle {
             AiStyle::Emphasis | AiStyle::Underline | AiStyle::Highlight
         ) {
             let wanted = text.ok_or("Inline style requires text")?;
-            if wanted.is_empty() || doc_text::plain(p).matches(wanted).count() != 1 {
-                return Err("Text must match exactly once".into());
-            }
+            crate::state::ai_match(&doc_text::plain(p), wanted, occurrence(a)?)?;
+        } else if let (AiStyle::Cite, Some(wanted)) = (style, text) {
+            crate::state::ai_match(&doc_text::plain(p), wanted, occurrence(a)?)?;
         } else if text.is_some() {
-            return Err("Paragraph styles do not take text".into());
+            return Err("Paragraph styles other than cite do not take text".into());
+        }
+        if remove(a) && style.card().is_some() {
+            return Err("Only underline, highlight and emphasis can be removed".into());
         }
         let before = format!("{n} {}", doc_text::plain(p));
-        let after = format!("{} ({})", doc_text::plain(p), str_arg(a, "style")?);
+        let what = if remove(a) { "remove" } else { "add" };
+        let after = format!(
+            "{} ({what} {}{})",
+            doc_text::plain(p),
+            str_arg(a, "style")?,
+            text.map(|t| format!(": \"{t}\"")).unwrap_or_default()
+        );
         Ok(preview(t, before, after))
     }
     fn run(&self, s: &mut AppState, a: &Value) -> Result<String, String> {
         let n = usize_arg(a, "paragraph")?;
         let style = AiStyle::parse(str_arg(a, "style")?).ok_or("Unknown style")?;
         let text = a.get("text").and_then(Value::as_str);
+        let occurrence = occurrence(a)?;
+        let remove = remove(a);
         let id = open(s, a)?;
-        s.ai_apply_style(id, n, style, text)?;
-        Ok(format!("Applied {style:?} style to paragraph {n}."))
+        s.ai_apply_style_at(id, n, style, text, occurrence, remove)?;
+        let done = if remove { "Removed" } else { "Applied" };
+        Ok(format!("{done} {style:?} style in paragraph {n}."))
     }
 }
 
@@ -361,8 +381,8 @@ mod tests {
             assert!(!names(false).contains(&name.to_string()));
             assert!(r.get(name).unwrap().is_edit());
         }
-        assert_eq!(names(true).len(), 8);
-        assert_eq!(names(false).len(), 3);
+        assert_eq!(names(true).len(), 13);
+        assert_eq!(names(false).len(), 8);
     }
     #[test]
     fn insert_preview_is_pure_then_inserts_at_requested_position() {
@@ -440,7 +460,7 @@ mod tests {
         let good = json!({"document":title,"paragraph":1,"style":"tag"});
         assert_eq!(
             tool.preview(&s, &good).unwrap().after,
-            "Warming is real (tag)"
+            "Warming is real (add tag)"
         );
         tool.run(&mut s, &good).unwrap();
         assert_eq!(s.ai_paragraphs(id).unwrap()[0].heading, 4);

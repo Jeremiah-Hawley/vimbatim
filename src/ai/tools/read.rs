@@ -1,5 +1,8 @@
 use super::{str_arg, AiTool};
-use crate::ai::doc_text::{self, DocRef};
+use crate::ai::{
+    doc_text::{self, DocRef},
+    skills,
+};
 use crate::state::AppState;
 use serde_json::{json, Value};
 const MAX_PARAGRAPHS: usize = 400;
@@ -92,6 +95,155 @@ impl AiTool for ReadDocument {
         Ok(out)
     }
 }
+/// Pocket, Hat, Block and Tag are heading levels 1–4 (`apply_card_style`).
+const LEVELS: [&str; 4] = ["pocket", "hat", "block", "tag"];
+pub struct OutlineDocument;
+impl AiTool for OutlineDocument {
+    fn name(&self) -> &'static str {
+        "outline_document"
+    }
+    fn description(&self) -> &'static str {
+        "List a document's headings down to a level (pocket, hat, block or tag; each includes the levels above it). Each line starts with the heading's ID, its paragraph number; pass it to read_section to read the text under that heading."
+    }
+    fn input_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "document": {"type": "string"},
+                "level": {"type": "string", "enum": LEVELS}
+            },
+            "required": ["document", "level"]
+        })
+    }
+    fn run(&self, s: &mut AppState, a: &Value) -> Result<String, String> {
+        let wanted = str_arg(a, "level")?.to_ascii_lowercase();
+        let depth = LEVELS
+            .iter()
+            .position(|l| *l == wanted)
+            .ok_or("Level must be pocket, hat, block or tag")?
+            + 1;
+        let d = doc_text::resolve(s, str_arg(a, "document")?)?;
+        let p = doc_text::load(s, &d)?;
+        let mut out = format!(
+            "Outline of {} to {wanted} level (ID = paragraph number; IDs shift after edits, so outline again after changing the document):\n",
+            doc_text::display_name(s, &d)
+        );
+        let mut found = false;
+        for (i, para) in p.iter().enumerate() {
+            let level = para.heading as usize;
+            let Some(end) = (level <= depth)
+                .then(|| crate::document_ops::section_end(&p, i))
+                .flatten()
+            else {
+                continue;
+            };
+            found = true;
+            out.push_str(&format!(
+                "{}{} [{}] {} (paragraphs {}-{end})\n",
+                "  ".repeat(level - 1),
+                i + 1,
+                LEVELS[level - 1],
+                doc_text::plain(para).trim(),
+                i + 1,
+            ));
+        }
+        if !found {
+            out.push_str("(no headings at this level)\n");
+        }
+        Ok(out)
+    }
+}
+pub struct ReadSection;
+impl AiTool for ReadSection {
+    fn name(&self) -> &'static str {
+        "read_section"
+    }
+    fn description(&self) -> &'static str {
+        "Read a heading and all the text under it, up to the next heading of the same or a higher level. The ID is the paragraph number from outline_document."
+    }
+    fn input_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "document": {"type": "string"},
+                "id": {"type": "integer", "minimum": 1},
+                "first_paragraph": {"type": "integer", "minimum": 1, "description": "Continue a long section from here"}
+            },
+            "required": ["document", "id"]
+        })
+    }
+    fn run(&self, s: &mut AppState, a: &Value) -> Result<String, String> {
+        let id = super::usize_arg(a, "id")?;
+        let d = doc_text::resolve(s, str_arg(a, "document")?)?;
+        let p = doc_text::load(s, &d)?;
+        let end = id
+            .checked_sub(1)
+            .and_then(|i| crate::document_ops::section_end(&p, i))
+            .ok_or_else(|| {
+                format!("Paragraph {id} is not a pocket, hat, block or tag heading. Call outline_document for current IDs.")
+            })?;
+        let first = super::opt_usize_arg(a, "first_paragraph")?
+            .unwrap_or(id)
+            .clamp(id, end);
+        // Same paging and output as read_document, limited to the section.
+        let range = json!({
+            "document": a["document"],
+            "first_paragraph": first,
+            "last_paragraph": end
+        });
+        ReadDocument.run(s, &range)
+    }
+}
+pub struct ListSkills;
+impl AiTool for ListSkills {
+    fn name(&self) -> &'static str {
+        "list_skills"
+    }
+    fn description(&self) -> &'static str {
+        "List the skills: saved instructions for debate tasks such as cutting cards. Check this before starting a task a skill might cover, then load one with read_skill."
+    }
+    fn input_schema(&self) -> Value {
+        json!({"type": "object", "properties": {}})
+    }
+    fn run(&self, _: &mut AppState, _: &Value) -> Result<String, String> {
+        let dir = skills::skills_dir();
+        let lines: Vec<String> = skills::list(&dir)
+            .into_iter()
+            .map(|name| {
+                let first = skills::load(&dir, &name)
+                    .and_then(|t| t.lines().find(|l| !l.trim().is_empty()).map(clip))
+                    .unwrap_or_default();
+                format!("- {name}: {first}")
+            })
+            .collect();
+        Ok(if lines.is_empty() {
+            "No skills.".into()
+        } else {
+            lines.join("\n")
+        })
+    }
+}
+pub struct ReadSkill;
+impl AiTool for ReadSkill {
+    fn name(&self) -> &'static str {
+        "read_skill"
+    }
+    fn description(&self) -> &'static str {
+        "Load a skill's full instructions by name (from list_skills) and follow them for the task."
+    }
+    fn input_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {"name": {"type": "string"}},
+            "required": ["name"]
+        })
+    }
+    fn run(&self, _: &mut AppState, a: &Value) -> Result<String, String> {
+        let name = str_arg(a, "name")?.trim().trim_start_matches('/');
+        skills::load(&skills::skills_dir(), name)
+            .ok_or_else(|| format!("No skill named \"{name}\". Call list_skills for the names."))
+    }
+}
 pub struct SearchDocuments;
 fn clip(s: &str) -> String {
     let mut chars = s.chars();
@@ -152,6 +304,102 @@ impl AiTool for SearchDocuments {
             Ok("No matches.".into())
         } else {
             Ok(hits.join("\n"))
+        }
+    }
+}
+
+#[cfg(test)]
+mod section_tests {
+    use super::*;
+
+    fn outlined() -> AppState {
+        let mut s = AppState::ai_test_state(&[
+            "Aff",
+            "Advantage",
+            "Warming",
+            "Tag one",
+            "card one",
+            "Tag two",
+            "card two",
+            "Solvency",
+            "Tag three",
+            "card three",
+        ]);
+        let id = s.ai_tabs()[0].id;
+        for (n, style) in [
+            (1, crate::state::AiStyle::Pocket),
+            (2, crate::state::AiStyle::Hat),
+            (3, crate::state::AiStyle::Block),
+            (4, crate::state::AiStyle::Tag),
+            (6, crate::state::AiStyle::Tag),
+            (8, crate::state::AiStyle::Block),
+            (9, crate::state::AiStyle::Tag),
+        ] {
+            s.ai_apply_style(id, n, style, None).unwrap();
+        }
+        s
+    }
+
+    #[test]
+    fn outline_stops_at_the_requested_level_and_ids_are_paragraph_numbers() {
+        let mut s = outlined();
+        let out = OutlineDocument
+            .run(&mut s, &json!({"document": "test", "level": "block"}))
+            .unwrap();
+        assert!(out.contains("\n1 [pocket] Aff (paragraphs 1-10)"));
+        assert!(out.contains("\n    3 [block] Warming (paragraphs 3-7)"));
+        assert!(out.contains("\n    8 [block] Solvency (paragraphs 8-10)"));
+        assert!(!out.contains("[tag]"));
+        let tags = OutlineDocument
+            .run(&mut s, &json!({"document": "test", "level": "Tag"}))
+            .unwrap();
+        assert!(tags.contains("4 [tag] Tag one (paragraphs 4-5)"));
+        assert!(OutlineDocument
+            .run(&mut s, &json!({"document": "test", "level": "card"}))
+            .is_err());
+    }
+
+    #[test]
+    fn read_section_returns_only_the_text_under_that_heading() {
+        let mut s = outlined();
+        let out = ReadSection
+            .run(&mut s, &json!({"document": "test", "id": 3}))
+            .unwrap();
+        assert!(out.contains("3 [block] Warming"));
+        assert!(out.contains("7 card two"));
+        assert!(!out.contains("Solvency"));
+        let rest = ReadSection
+            .run(
+                &mut s,
+                &json!({"document": "test", "id": 3, "first_paragraph": 6}),
+            )
+            .unwrap();
+        assert!(!rest.contains("Warming") && rest.contains("6 [tag] Tag two"));
+        for bad in [5, 0, 99] {
+            assert!(ReadSection
+                .run(&mut s, &json!({"document": "test", "id": bad}))
+                .is_err());
+        }
+    }
+}
+
+#[cfg(test)]
+mod skill_tests {
+    use super::*;
+
+    #[test]
+    fn skills_are_listed_with_their_first_line_and_load_by_name() {
+        let mut s = AppState::ai_test_state(&["x"]);
+        let list = ListSkills.run(&mut s, &json!({})).unwrap();
+        // Reads the real skills folder, where a user's own cut.md may
+        // replace the bundled text, so only the name is certain.
+        assert!(list.contains("- cut: "));
+        assert!(!ReadSkill
+            .run(&mut s, &json!({"name": "/cut"}))
+            .unwrap()
+            .is_empty());
+        for bad in ["nope", "../cut", ""] {
+            assert!(ReadSkill.run(&mut s, &json!({"name": bad})).is_err());
         }
     }
 }

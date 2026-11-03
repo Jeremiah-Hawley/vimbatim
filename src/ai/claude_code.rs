@@ -1,14 +1,13 @@
 //! Claude Code CLI provider.
 use crate::ai::{
-    provider::{AgentEvent, AgentProvider, TurnHandle, TurnRequest},
+    provider::{spawn_streaming, AgentEvent, AgentProvider, TurnHandle, TurnRequest},
     settings::{parse_kv_lines, AiSettings},
 };
 use serde_json::{json, Map, Value};
 use std::{
-    io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
-    sync::{mpsc::Sender, Arc, Mutex},
+    process::Command,
+    sync::mpsc::Sender,
 };
 
 pub struct ClaudeCodeProvider;
@@ -25,6 +24,11 @@ pub fn search_dirs() -> Vec<PathBuf> {
     {
         dirs.push(home.join(".local/bin"));
         dirs.push(home.join(".claude/local"));
+        // npm's global bin, where `npm install -g` puts both CLIs.
+        dirs.push(home.join(".npm-global/bin"));
+    }
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        dirs.push(PathBuf::from(appdata).join("npm"));
     }
     if !cfg!(windows) {
         dirs.extend([
@@ -35,6 +39,15 @@ pub fn search_dirs() -> Vec<PathBuf> {
     dirs
 }
 pub fn locate_in(override_path: Option<&Path>, dirs: &[PathBuf]) -> Result<PathBuf, String> {
+    locate_named(CLI_NAMES, "Claude Code", override_path, dirs)
+}
+/// The CLI at `override_path`, else the first of `names` found in `dirs`.
+pub fn locate_named(
+    names: &[&str],
+    label: &str,
+    override_path: Option<&Path>,
+    dirs: &[PathBuf],
+) -> Result<PathBuf, String> {
     if let Some(p) = override_path {
         return if p.is_file() {
             Ok(p.to_path_buf())
@@ -43,10 +56,10 @@ pub fn locate_in(override_path: Option<&Path>, dirs: &[PathBuf]) -> Result<PathB
         };
     }
     dirs.iter()
-        .flat_map(|d| CLI_NAMES.iter().map(move |n| d.join(n)))
+        .flat_map(|d| names.iter().map(move |n| d.join(n)))
         .find(|p| p.is_file())
         .ok_or_else(|| {
-            "Claude Code CLI not found. Install it, or set its path in Settings → AI.".into()
+            format!("{label} CLI not found. Install it, or set its path in Settings → AI.")
         })
 }
 pub fn build_args(r: &TurnRequest) -> Vec<String> {
@@ -78,6 +91,7 @@ pub fn build_args(r: &TurnRequest) -> Vec<String> {
     for (flag, value) in [
         ("--model", r.model.as_ref()),
         ("--resume", r.session_id.as_ref()),
+        ("--permission-prompt-tool", r.permission_tool.as_ref()),
     ] {
         if let Some(v) = value {
             a.extend([flag.into(), v.clone()])
@@ -194,19 +208,6 @@ pub fn parse_line(line: &str) -> Vec<AgentEvent> {
         _ => vec![],
     }
 }
-struct Handle(Arc<Mutex<Child>>);
-impl TurnHandle for Handle {
-    fn cancel(&mut self) {
-        if let Ok(mut c) = self.0.lock() {
-            let _ = c.kill();
-        }
-    }
-}
-impl Drop for Handle {
-    fn drop(&mut self) {
-        self.cancel()
-    }
-}
 impl AgentProvider for ClaudeCodeProvider {
     fn id(&self) -> &'static str {
         "claude-code"
@@ -230,79 +231,9 @@ impl AgentProvider for ClaudeCodeProvider {
         cmd.args(build_args(&r))
             .current_dir(&r.cwd)
             .envs(r.env.iter().cloned())
-            .env("MCP_TOOL_TIMEOUT", "3600000")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x08000000);
-        }
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| format!("Could not start {}: {e}", cli.display()))?;
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(r.prompt.as_bytes());
-        }
-        let stdout = child.stdout.take().ok_or("CLI stdout unavailable")?;
-        let stderr = child.stderr.take().ok_or("CLI stderr unavailable")?;
-        let child = Arc::new(Mutex::new(child));
-        let wait = child.clone();
-        // Drain both pipes concurrently to avoid deadlock; stderr is retained for failed exits.
-        let child2 = child.clone();
-        let (err_tx, err_rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let mut reader = BufReader::new(stderr);
-            let mut tail = std::collections::VecDeque::with_capacity(2000);
-            let mut buf = [0u8; 1024];
-            while let Ok(n) = reader.read(&mut buf) {
-                if n == 0 {
-                    break;
-                }
-                tail.extend(&buf[..n]);
-                while tail.len() > 2000 {
-                    tail.pop_front();
-                }
-            }
-            let _ = err_tx
-                .send(String::from_utf8_lossy(&tail.into_iter().collect::<Vec<_>>()).into_owned());
-        });
-        std::thread::spawn(move || {
-            let mut terminal = false;
-            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                for e in parse_line(&line) {
-                    terminal |= matches!(e, AgentEvent::Done | AgentEvent::Error(_));
-                    if tx.send(e).is_err() {
-                        return;
-                    }
-                }
-            }
-            if let Ok(mut c) = child2.lock() {
-                let _ = c.wait();
-            }
-            if !terminal {
-                let e = err_rx.recv().unwrap_or_default();
-                let e = e.trim();
-                let msg = if e.is_empty() {
-                    "The agent stopped without a response.".into()
-                } else {
-                    truncate_tail(e, 2000)
-                };
-                let _ = tx.send(AgentEvent::Error(msg));
-            }
-        });
-        drop(wait);
-        Ok(Box::new(Handle(child)))
+            .env("MCP_TOOL_TIMEOUT", "3600000");
+        spawn_streaming(cmd, cli, &r.prompt, tx, parse_line)
     }
-}
-fn truncate_tail(s: &str, max: usize) -> String {
-    let start = s
-        .char_indices()
-        .find(|(i, _)| s.len() - i <= max)
-        .map(|(i, _)| i)
-        .unwrap_or(0);
-    s[start..].to_string()
 }
 
 #[cfg(test)]
@@ -410,6 +341,18 @@ mod tests {
             Some("/run/system.txt")
         );
         assert!(!a.contains(&"hello".into()));
+    }
+    #[test]
+    fn permission_prompts_go_to_vimbatim_only_when_its_server_runs() {
+        assert!(!build_args(&request()).contains(&"--permission-prompt-tool".into()));
+        let a = build_args(&TurnRequest {
+            permission_tool: Some("mcp__vimbatim__permission_prompt".into()),
+            ..request()
+        });
+        assert_eq!(
+            value_after(&a, "--permission-prompt-tool"),
+            Some("mcp__vimbatim__permission_prompt")
+        );
     }
     #[test]
     fn tool_lists_are_comma_joined_and_empty_is_explicit() {

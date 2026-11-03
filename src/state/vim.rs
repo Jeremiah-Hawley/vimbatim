@@ -513,8 +513,8 @@ impl AppState {
         })
     }
 
-    /// Doc Menu → Remove emphasis: clears bold/underline/box (and the
-    /// emphasis markers themselves) from any run carrying `Run.emphasis` —
+    /// Doc Menu → Remove emphasis: clears bold/box (and the emphasis markers
+    /// themselves) from any run carrying `Run.emphasis` —
     /// the marker `apply_emphasis_style` sets, not a guess from formatting.
     /// Scope is the active selection, or the whole document with none, same
     /// as its three siblings below.
@@ -525,6 +525,10 @@ impl AppState {
     /// silently strip the former. The tradeoff is that text emphasized before
     /// this marker existed has none, and won't be caught here until
     /// re-emphasized once.
+    ///
+    /// Underline is left alone: emphasis usually sits inside an underlined
+    /// sentence of a card, so clearing it left gaps in the underlining.
+    /// "Remove non highlighted underlining" below is the underline cleanup.
     ///
     /// Font size is left untouched — nothing here tracks what a run's size
     /// was before emphasis touched it, so there's nothing correct to revert
@@ -575,7 +579,6 @@ impl AppState {
                     let run_end = cumulative + run.text.len();
                     if run_start >= start && run_end <= end && matches(run) {
                         run.bold = false;
-                        run.underline = false;
                         run.box_format = false;
                         run.emphasis = false;
                         run.emphasis_boxed = false;

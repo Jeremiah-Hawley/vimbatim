@@ -9695,6 +9695,7 @@ fn remove_emphasis_strips_only_marked_runs() {
             runs: vec![Run {
                 text: "emphasized".into(),
                 bold: true,
+                underline: true,
                 emphasis: true,
                 ..Run::default()
             }],
@@ -9716,6 +9717,10 @@ fn remove_emphasis_strips_only_marked_runs() {
         "the marked emphasis run should be cleared"
     );
     assert!(!state.workspace.tabs[0].document.paragraphs()[2].runs[0].emphasis);
+    assert!(
+        state.workspace.tabs[0].document.paragraphs()[2].runs[0].underline,
+        "the sentence's underline must survive"
+    );
     assert!(
         state.workspace.tabs[0].document.paragraphs()[3].runs[0].bold,
         "a Tag's own bold must survive"

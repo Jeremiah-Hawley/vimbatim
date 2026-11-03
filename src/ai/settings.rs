@@ -32,6 +32,8 @@ pub struct AiSettings {
     pub enabled: bool,
     pub provider: String,
     pub cli_path: Option<PathBuf>,
+    /// Pi's path override; `cli_path` is Claude Code's.
+    pub pi_cli_path: Option<PathBuf>,
     pub model: Option<String>,
     pub allow_edits: bool,
     pub edit_mode: EditMode,
@@ -49,6 +51,7 @@ impl Default for AiSettings {
             enabled: false,
             provider: "claude-code".into(),
             cli_path: None,
+            pi_cli_path: None,
             model: None,
             allow_edits: true,
             edit_mode: EditMode::Ask,
@@ -66,6 +69,14 @@ pub fn settings_path() -> PathBuf {
     crate::recovery::app_data_dir().join("ai.json")
 }
 impl AiSettings {
+    /// The path override for the selected CLI.
+    pub fn cli_override(&self) -> Option<&Path> {
+        if self.provider == crate::ai::pi::ID {
+            self.pi_cli_path.as_deref()
+        } else {
+            self.cli_path.as_deref()
+        }
+    }
     pub fn load_from(path: &Path) -> Self {
         let Ok(text) = std::fs::read_to_string(path) else {
             return Self::default();

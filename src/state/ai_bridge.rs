@@ -36,7 +36,7 @@ impl AiStyle {
             _ => return None,
         })
     }
-    fn card(self) -> Option<CardStyle> {
+    pub(crate) fn card(self) -> Option<CardStyle> {
         Some(match self {
             Self::Pocket => CardStyle::Pocket,
             Self::Hat => CardStyle::Hat,
@@ -54,6 +54,30 @@ pub(crate) struct AiSelection {
     pub text: String,
     pub first_paragraph: usize,
     pub last_paragraph: usize,
+}
+/// Byte range of `want` in `text`: the `occurrence`-th match (1-based), or
+/// the only one when `occurrence` is `None`.
+pub(crate) fn ai_match(
+    text: &str,
+    want: &str,
+    occurrence: Option<usize>,
+) -> Result<(usize, usize), String> {
+    if want.is_empty() {
+        return Err("Text match must not be empty".into());
+    }
+    let starts: Vec<usize> = text.match_indices(want).map(|(i, _)| i).collect();
+    let start = match occurrence {
+        None if starts.len() > 1 => {
+            return Err(format!(
+                "Text occurs {} times; pass occurrence to pick one",
+                starts.len()
+            ))
+        }
+        None => starts.first(),
+        Some(n) => n.checked_sub(1).and_then(|i| starts.get(i)),
+    }
+    .ok_or("Text not found")?;
+    Ok((*start, start + want.len()))
 }
 impl AppState {
     pub(crate) fn ai_tabs(&self) -> Vec<AiTabInfo> {
@@ -281,6 +305,7 @@ impl AppState {
         Self::ai_clamp_position(tab);
         Ok(())
     }
+    #[cfg(test)]
     pub(crate) fn ai_apply_style(
         &mut self,
         id: TabId,
@@ -288,6 +313,23 @@ impl AppState {
         style: AiStyle,
         text: Option<&str>,
     ) -> Result<(), String> {
+        self.ai_apply_style_at(id, paragraph, style, text, None, false)
+    }
+    /// `ai_apply_style` where `occurrence` (1-based) picks one of several
+    /// matches of `text`; without it the match must be unique. `remove`
+    /// takes underline, highlight or emphasis off the match instead.
+    pub(crate) fn ai_apply_style_at(
+        &mut self,
+        id: TabId,
+        paragraph: usize,
+        style: AiStyle,
+        text: Option<&str>,
+        occurrence: Option<usize>,
+        remove: bool,
+    ) -> Result<(), String> {
+        if remove && style.card().is_some() {
+            return Err("Only underline, highlight and emphasis can be removed".into());
+        }
         let highlight_color = if self.preferences.highlight_color.is_empty() {
             "yellow".to_string()
         } else {
@@ -302,18 +344,9 @@ impl AppState {
         }
         let p = &tab.document.paragraphs()[paragraph - 1];
         let full: String = p.runs.iter().map(|r| r.text.as_str()).collect();
-        let range = if let Some(want) = text {
-            let mut m = full.match_indices(want);
-            let Some((s, _)) = m.next() else {
-                return Err("Text not found".into());
-            };
-            if m.next().is_some() {
-                return Err("Text occurs more than once".into());
-            }
-            Some((s, s + want.len()))
-        } else {
-            None
-        };
+        let range = text
+            .map(|want| ai_match(&full, want, occurrence))
+            .transpose()?;
         if style.card().is_none() && range.is_none() {
             return Err("Inline style requires an exact text match".into());
         }
@@ -342,11 +375,18 @@ impl AppState {
                     std::mem::take(&mut tab.similar_ranges),
                 );
                 tab.selection = Some((paragraph_start + start, paragraph_start + end));
+                // Its own undo step: don't coalesce with the user's typing.
+                tab.document.last_edit_at = None;
                 old
             };
             self.workspace.active_tab = index;
-            self.apply_emphasis_style();
+            if remove {
+                self.remove_emphasis();
+            } else {
+                self.apply_emphasis_style();
+            }
             let tab = &mut self.workspace.tabs[index];
+            tab.document.last_edit_at = None;
             tab.cursor = cursor;
             tab.selection = selection;
             tab.similar_ranges = similar;
@@ -378,7 +418,10 @@ impl AppState {
                     std::mem::take(&mut tab.similar_ranges),
                 );
                 tab.cursor = start;
-                tab.selection = (style == AiStyle::Cite).then_some((start, end));
+                // A cite may cover only part of its line (`Smith 24` before
+                // the bracketed details); other card styles take the line.
+                tab.selection = (style == AiStyle::Cite)
+                    .then(|| range.map_or((start, end), |(a, b)| (start + a, start + b)));
                 old
             };
             self.workspace.active_tab = index;
@@ -427,10 +470,14 @@ impl AppState {
             selected.text = r.text[a..b].into();
             match style {
                 AiStyle::Emphasis => unreachable!(),
-                AiStyle::Underline => selected.underline = true,
+                AiStyle::Underline => selected.underline = !remove,
                 AiStyle::Highlight => {
-                    selected.highlight = true;
-                    selected.highlight_color = highlight_color.clone();
+                    selected.highlight = !remove;
+                    selected.highlight_color = if remove {
+                        String::new()
+                    } else {
+                        highlight_color.clone()
+                    };
                 }
                 _ => (),
             }
@@ -669,6 +716,85 @@ mod tests {
             .iter()
             .all(|r| r.style == Some(CardStyle::Analytic) && r.bold));
         assert!(p[0].runs.iter().all(|r| r.style.is_none()));
+    }
+
+    #[test]
+    fn occurrence_picks_a_repeated_match_and_cite_can_cover_part_of_a_line() {
+        let mut s = state(&["Smith 24 [John Smith, prof]", "the cat saw the dog"]);
+        let id = id(&s);
+        assert!(s
+            .ai_apply_style(id, 2, AiStyle::Highlight, Some("the"))
+            .is_err());
+        s.ai_apply_style_at(id, 2, AiStyle::Highlight, Some("the"), Some(2), false)
+            .unwrap();
+        let lit: String = s.ai_paragraphs(id).unwrap()[1]
+            .runs
+            .iter()
+            .map(|r| {
+                if r.highlight {
+                    r.text.to_uppercase()
+                } else {
+                    r.text.clone()
+                }
+            })
+            .collect();
+        assert_eq!(lit, "the cat saw THE dog");
+        assert!(s
+            .ai_apply_style_at(id, 2, AiStyle::Underline, Some("the"), Some(3), false)
+            .is_err());
+        s.ai_apply_style_at(id, 2, AiStyle::Highlight, Some("HE"), None, true)
+            .unwrap_err();
+        s.ai_apply_style_at(id, 2, AiStyle::Highlight, Some("he d"), None, true)
+            .unwrap();
+        let lit: String = s.ai_paragraphs(id).unwrap()[1]
+            .runs
+            .iter()
+            .map(|r| {
+                if r.highlight {
+                    r.text.to_uppercase()
+                } else {
+                    r.text.clone()
+                }
+            })
+            .collect();
+        // Only the "T" of the second "the" is still lit.
+        assert_eq!(lit, "the cat saw The dog");
+        assert!(s
+            .ai_apply_style_at(id, 2, AiStyle::Tag, None, None, true)
+            .is_err());
+        s.ai_apply_style(id, 1, AiStyle::Cite, Some("Smith 24"))
+            .unwrap();
+        let cited: String = s.ai_paragraphs(id).unwrap()[0]
+            .runs
+            .iter()
+            .filter(|r| r.style == Some(CardStyle::Cite))
+            .map(|r| r.text.as_str())
+            .collect();
+        assert_eq!(cited, "Smith 24");
+    }
+
+    #[test]
+    fn removing_emphasis_reuses_the_doc_menu_and_keeps_underline() {
+        let mut s = state(&["warming causes extinction"]);
+        let id = id(&s);
+        s.preferences.emphasis_bold = true;
+        s.ai_apply_style(id, 1, AiStyle::Underline, Some("warming causes extinction"))
+            .unwrap();
+        s.ai_apply_style(id, 1, AiStyle::Emphasis, Some("causes extinction"))
+            .unwrap();
+        s.workspace.tabs[0].document.paragraphs_mut_slice()[0].runs[0].bold = true;
+        s.ai_apply_style_at(id, 1, AiStyle::Emphasis, Some("causes"), None, true)
+            .unwrap();
+        let runs = &s.ai_paragraphs(id).unwrap()[0].runs;
+        let at = |t: &str| runs.iter().find(|r| r.text.contains(t)).unwrap();
+        assert!(!at("causes").emphasis && !at("causes").bold && at("causes").underline);
+        assert!(at("extinction").emphasis && at("extinction").bold);
+        assert!(at("warming").bold, "bold the user added stays");
+        s.undo();
+        assert!(s.ai_paragraphs(id).unwrap()[0]
+            .runs
+            .iter()
+            .any(|r| r.text.contains("causes") && r.emphasis));
     }
 
     #[test]

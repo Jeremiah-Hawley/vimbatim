@@ -1631,7 +1631,7 @@ fn load_user_dictionary(path: &std::path::Path) -> HashSet<String> {
 }
 
 mod ai_bridge;
-pub(crate) use ai_bridge::{AiSelection, AiStyle};
+pub(crate) use ai_bridge::{ai_match, AiSelection, AiStyle};
 mod editing;
 mod preferences;
 mod ui;

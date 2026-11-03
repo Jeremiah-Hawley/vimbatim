@@ -1,4 +1,5 @@
 pub mod edit;
+pub mod permission;
 pub mod read;
 use crate::{document::TabId, state::AppState};
 use serde_json::{json, Value};
@@ -18,6 +19,14 @@ pub trait AiTool: Send + Sync {
     fn is_edit(&self) -> bool {
         false
     }
+    /// Shows an approval card on every call, whatever the edit mode.
+    fn always_ask(&self) -> bool {
+        false
+    }
+    /// The reply sent when the user rejects the card.
+    fn declined(&self) -> Result<String, String> {
+        Err(crate::ai::approval::DECLINED.into())
+    }
     fn preview(&self, _: &AppState, _: &Value) -> Result<EditPreview, String> {
         Err("This tool does not edit documents.".into())
     }
@@ -36,6 +45,11 @@ impl ToolRegistry {
             Box::new(read::ListDocuments),
             Box::new(read::ReadDocument),
             Box::new(read::SearchDocuments),
+            Box::new(read::OutlineDocument),
+            Box::new(read::ReadSection),
+            Box::new(read::ListSkills),
+            Box::new(read::ReadSkill),
+            Box::new(permission::PermissionPrompt),
             Box::new(edit::InsertParagraphs),
             Box::new(edit::CopyParagraphs),
             Box::new(edit::ReplaceText),

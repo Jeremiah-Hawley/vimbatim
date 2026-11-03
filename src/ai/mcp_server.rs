@@ -50,6 +50,12 @@ impl McpServer {
             while !st.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((s, _)) => {
+                        // Windows hands out accepted sockets that inherit the
+                        // listener's non-blocking mode, so a request still in
+                        // flight would read as WouldBlock and get dropped.
+                        if s.set_nonblocking(false).is_err() {
+                            continue;
+                        }
                         let registry = registry.clone();
                         let calls = calls.clone();
                         let allow = al.clone();
@@ -470,9 +476,9 @@ mod tests {
                 .unwrap()
                 .len()
         };
-        assert_eq!(count(), 8);
+        assert_eq!(count(), 13);
         s.set_allow_edits(false);
-        assert_eq!(count(), 3);
+        assert_eq!(count(), 8);
     }
     #[test]
     fn tool_calls_forward_args_and_return_ui_reply() {

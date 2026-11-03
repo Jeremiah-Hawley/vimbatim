@@ -2,10 +2,11 @@ use crate::{
     ai::{
         input::{apply_key, filter, PromptInput},
         markdown::{self, Block, Span},
+        selection::{self, TextSelection},
         session::ChatItem,
         AiStore,
     },
-    keybinds::PasteAction,
+    keybinds::{CopyAction, PasteAction},
     theme::{radius, space, Palette},
 };
 use gpui::prelude::*;
@@ -31,6 +32,12 @@ pub struct AiSidebar {
     model_menu_dismissed: bool,
     /// Layout of the prompt as last drawn, for mapping a click to a cursor.
     input_layout: TextLayout,
+    /// Focus for the chat list, so Ctrl+C there copies the chat selection.
+    messages_focus: FocusHandle,
+    selection: TextSelection,
+    /// Every selectable text block in the last render, in draw order, with
+    /// its layout for mapping the mouse to a byte offset.
+    blocks: Vec<(String, TextLayout)>,
 }
 impl AiSidebar {
     pub fn new(store: Entity<AiStore>, cx: &mut Context<Self>) -> Self {
@@ -46,6 +53,9 @@ impl AiSidebar {
             model_menu_open: false,
             model_menu_dismissed: false,
             input_layout: TextLayout::default(),
+            messages_focus: cx.focus_handle(),
+            selection: TextSelection::default(),
+            blocks: Vec::new(),
         }
     }
     fn submit(&mut self, cx: &mut Context<Self>) {
@@ -58,6 +68,42 @@ impl AiSidebar {
         }
         cx.stop_propagation();
         cx.notify();
+    }
+    fn copy(&mut self, _: &CopyAction, _: &mut Window, cx: &mut Context<Self>) {
+        let texts: Vec<String> = self.blocks.iter().map(|(t, _)| t.clone()).collect();
+        let text = self.selection.text(&texts);
+        if !text.is_empty() {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        }
+        cx.stop_propagation();
+    }
+    /// The block and byte under `pos`. Blocks are stacked in draw order, so
+    /// it's the last one starting above the mouse; a point beside or below
+    /// its text lands on the nearest end of a line.
+    fn hit(&self, pos: Point<Pixels>) -> Option<selection::Pos> {
+        let k = self
+            .blocks
+            .iter()
+            .rposition(|(_, layout)| layout.bounds().top() <= pos.y)
+            .or((!self.blocks.is_empty()).then_some(0))?;
+        let (Ok(i) | Err(i)) = self.blocks[k].1.index_for_position(pos);
+        Some((k, i))
+    }
+    /// Draws `text` as a selectable block.
+    fn selectable(
+        &mut self,
+        text: String,
+        highlights: Vec<(std::ops::Range<usize>, HighlightStyle)>,
+        p: Palette,
+    ) -> StyledText {
+        let selected = self.selection.in_block(self.blocks.len(), &text);
+        let styled = StyledText::new(text.clone()).with_highlights(selection::with_selection(
+            highlights,
+            selected,
+            rgb(p.selection).into(),
+        ));
+        self.blocks.push((text, styled.layout().clone()));
+        styled
     }
     fn key(&mut self, e: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(completion) = self.input.completion() {
@@ -130,9 +176,7 @@ impl AiSidebar {
             .cursor_pointer()
             .child(label.into())
     }
-    // ponytail: GPUI has no selectable text, so each message gets a Copy
-    // button instead; build drag-selection only if whole-message copy isn't
-    // enough.
+    /// Copies a whole message, alongside mouse selection.
     fn copy_button(i: usize, text: &str, p: Palette, cx: &Context<Self>) -> AnyElement {
         let text = text.to_string();
         div()
@@ -146,7 +190,7 @@ impl AiSidebar {
             )
             .into_any_element()
     }
-    fn spans(spans: &[Span], p: Palette) -> StyledText {
+    fn spans(&mut self, spans: &[Span], p: Palette) -> StyledText {
         let mut text = String::new();
         let mut highlights = Vec::new();
         for span in spans {
@@ -164,28 +208,28 @@ impl AiSidebar {
                 ));
             }
         }
-        StyledText::new(text).with_highlights(highlights)
+        self.selectable(text, highlights, p)
     }
-    fn render_markdown(text: &str, p: Palette) -> Vec<AnyElement> {
+    fn render_markdown(&mut self, text: &str, p: Palette) -> Vec<AnyElement> {
         markdown::parse(text)
             .into_iter()
             .map(|b| match b {
-                Block::Paragraph(s) => div().child(Self::spans(&s, p)).into_any_element(),
+                Block::Paragraph(s) => div().child(self.spans(&s, p)).into_any_element(),
                 Block::Heading(_, s) => div()
                     .font_weight(FontWeight::BOLD)
-                    .child(Self::spans(&s, p))
+                    .child(self.spans(&s, p))
                     .into_any_element(),
                 Block::Bullet(s) => div()
                     .flex()
                     .flex_row()
                     .gap(px(space::XS))
                     .child("•")
-                    .child(Self::spans(&s, p))
+                    .child(self.spans(&s, p))
                     .into_any_element(),
                 Block::Code(s) => div()
                     .p(px(space::XS))
                     .bg(rgb(p.editor_bg))
-                    .child(s)
+                    .child(self.selectable(s, Vec::new(), p))
                     .into_any_element(),
             })
             .collect()
@@ -246,6 +290,76 @@ impl Render for AiSidebar {
             self.input_scroll.scroll_to_bottom();
         }
         self.last_input_len = self.input.text.len();
+        self.blocks.clear();
+        let mut chat: Vec<AnyElement> = Vec::new();
+        for (i, item) in items.iter().enumerate() {
+            match item {
+                ChatItem::User { text } => {
+                    chat.push(
+                        div()
+                            .p(px(space::SM))
+                            .bg(rgb(palette.accent_wash))
+                            .child(self.selectable(text.clone(), Vec::new(), palette))
+                            .into_any_element(),
+                    );
+                    chat.push(Self::copy_button(i, text, palette, cx));
+                }
+                ChatItem::Assistant { text } => {
+                    chat.extend(self.render_markdown(text, palette));
+                    chat.push(Self::copy_button(i, text, palette, cx));
+                }
+                ChatItem::Tool {
+                    name,
+                    summary,
+                    status,
+                    ..
+                } => {
+                    let mark = match status {
+                        crate::ai::session::ToolStatus::Running => "…",
+                        crate::ai::session::ToolStatus::Done => "✓",
+                        crate::ai::session::ToolStatus::Failed => "✗",
+                    };
+                    let line =
+                        self.selectable(format!("{mark} {name} {summary}"), Vec::new(), palette);
+                    chat.push(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(palette.text_muted))
+                            .child(line)
+                            .into_any_element(),
+                    );
+                }
+                ChatItem::Error { text } => {
+                    let line = self.selectable(text.clone(), Vec::new(), palette);
+                    chat.push(
+                        div()
+                            .text_color(rgb(palette.accent_alt))
+                            .child(line)
+                            .into_any_element(),
+                    );
+                }
+            }
+        }
+        let card_texts: Vec<StyledText> = pending
+            .iter()
+            .map(|(_, tool, preview)| {
+                self.selectable(
+                    if tool == crate::ai::tools::permission::NAME {
+                        format!(
+                            "Allow {}?\n{}\n{}",
+                            preview.document, preview.before, preview.after
+                        )
+                    } else {
+                        format!(
+                            "Approve {tool} — {}\n{}\n→ {}",
+                            preview.document, preview.before, preview.after
+                        )
+                    },
+                    Vec::new(),
+                    palette,
+                )
+            })
+            .collect();
         // Read before clearing: the button's mouse-down handler below runs in
         // the same dispatch as the menu's `on_mouse_down_out`.
         self.model_menu_dismissed = false;
@@ -275,6 +389,8 @@ impl Render for AiSidebar {
                     .flex()
                     .flex_col()
                     .min_w(px(120.))
+                    .max_h(px(320.))
+                    .overflow_y_scroll()
                     .p(px(space::XS))
                     .rounded(px(radius::MD))
                     .bg(rgb(palette.chrome_elevated))
@@ -354,46 +470,49 @@ impl Render for AiSidebar {
                     .min_h_0()
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll)
+                    .track_focus(&self.messages_focus)
+                    .on_action(cx.listener(Self::copy))
+                    .cursor_text()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, e: &MouseDownEvent, window, cx| {
+                            match this.hit(e.position) {
+                                Some(at) => this.selection.start(at),
+                                None => this.selection = TextSelection::default(),
+                            }
+                            this.messages_focus.clone().focus(window, cx);
+                            cx.notify()
+                        }),
+                    )
+                    .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, _, cx| {
+                        if !this.selection.dragging {
+                            return;
+                        }
+                        if e.pressed_button != Some(MouseButton::Left) {
+                            this.selection.dragging = false;
+                            return;
+                        }
+                        let at = this.hit(e.position);
+                        if at.is_some() && at != this.selection.head {
+                            this.selection.head = at;
+                            cx.notify()
+                        }
+                    }))
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, _| this.selection.dragging = false),
+                    )
+                    // Mouse moves only reach this list while over it, so a drag
+                    // that leaves stops extending; releasing outside ends it.
+                    .on_mouse_up_out(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, _| this.selection.dragging = false),
+                    )
                     .flex()
                     .flex_col()
                     .gap(px(space::SM))
                     .p(px(space::SM))
-                    .children(items.iter().enumerate().flat_map(|(i, item)| match item {
-                        ChatItem::User { text } => vec![
-                            div()
-                                .p(px(space::SM))
-                                .bg(rgb(palette.accent_wash))
-                                .child(text.clone())
-                                .into_any_element(),
-                            Self::copy_button(i, text, palette, cx),
-                        ],
-                        ChatItem::Assistant { text } => {
-                            let mut blocks = Self::render_markdown(text, palette);
-                            blocks.push(Self::copy_button(i, text, palette, cx));
-                            blocks
-                        }
-                        ChatItem::Tool {
-                            name,
-                            summary,
-                            status,
-                            ..
-                        } => vec![div()
-                                .text_xs()
-                                .text_color(rgb(palette.text_muted))
-                                .child(format!(
-                                    "{} {name} {summary}",
-                                    match status {
-                                        crate::ai::session::ToolStatus::Running => "…",
-                                        crate::ai::session::ToolStatus::Done => "✓",
-                                        crate::ai::session::ToolStatus::Failed => "✗",
-                                    }
-                                ))
-                                .into_any_element()],
-                        ChatItem::Error { text } => vec![div()
-                                .text_color(rgb(palette.accent_alt))
-                                .child(text.clone())
-                                .into_any_element()],
-                    }))
+                    .children(chat)
                     .children(history.iter().flatten().map(|entry| {
                         let id = entry.id.clone();
                         div()
@@ -410,16 +529,13 @@ impl Render for AiSidebar {
                             }))
                             .into_any_element()
                     }))
-                    .children(pending.iter().map(|(id, tool, preview)| {
+                    .children(pending.iter().zip(card_texts).map(|((id, _, _), text)| {
                         let id = *id;
                         div()
                             .p(px(space::SM))
                             .border_1()
                             .border_color(rgb(palette.accent))
-                            .child(format!(
-                                "Approve {tool} — {}\n{}\n→ {}",
-                                preview.document, preview.before, preview.after
-                            ))
+                            .child(text)
                             .child(
                                 div()
                                     .flex()

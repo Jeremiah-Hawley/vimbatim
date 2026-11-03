@@ -5,7 +5,9 @@ pub mod doc_text;
 pub mod input;
 pub mod markdown;
 pub mod mcp_server;
+pub mod pi;
 pub mod provider;
+pub mod selection;
 pub mod session;
 pub mod settings;
 pub mod settings_view;
@@ -27,11 +29,22 @@ use std::{
     time::Duration,
 };
 
+/// Claude Code's own tools the agent gets. `Task` runs subagents, so an
+/// expensive model can hand menial work (the `/cut` skill's underlining and
+/// highlighting) to a cheaper one; they share the same Vimbatim tools.
 pub fn builtin_tools(s: &AiSettings) -> Vec<String> {
+    let mut tools = vec!["Task".to_string()];
     if s.web_access {
-        vec!["WebSearch".into(), "WebFetch".into()]
+        tools.extend(["WebSearch".into(), "WebFetch".into()]);
+    }
+    tools
+}
+/// The agent CLI named by `settings.provider`; Claude Code unless it's Pi.
+pub fn make_provider(settings: &AiSettings) -> Arc<dyn AgentProvider> {
+    if settings.provider == pi::ID {
+        Arc::new(pi::PiProvider::new(settings.cli_override()))
     } else {
-        vec![]
+        Arc::new(claude_code::ClaudeCodeProvider)
     }
 }
 const MAX_SELECTION_CHARS: usize = 4000;
@@ -73,7 +86,7 @@ pub fn parse_command(typed: &str) -> Option<(&'static str, &str)> {
         .map(|(n, _)| (*n, arg.trim()))
 }
 pub fn build_system_prompt(custom: &str) -> String {
-    let base = "You are an assistant in Vimbatim, a .docx debate editor. Use list_documents, read_document, and search_documents to inspect documents; use Vimbatim edit tools to make changes. Paragraphs are numbered; styles include pocket, hat, block, tag, cite and analytic (the debater's own argument, not a heading). Inline **bold**, __underline__ and ==highlight== markers describe formatting; do not type markers into edits. To move or duplicate formatted text use copy_paragraphs, which keeps formatting; insert_paragraphs is plain text only. Read before editing and re-read after each edit because paragraph numbers shift. A name beginning with @ refers to a document.";
+    let base = "You are an assistant in Vimbatim, a .docx debate editor. Use list_documents, read_document, and search_documents to inspect documents; use Vimbatim edit tools to make changes. Paragraphs are numbered; to find a section, call outline_document, then read_section with a heading's ID instead of reading the whole file. styles include pocket, hat, block, tag, cite and analytic (the debater's own argument, not a heading). Inline **bold**, __underline__ and ==highlight== markers describe formatting; do not type markers into edits. To move or duplicate formatted text use copy_paragraphs, which keeps formatting; insert_paragraphs is plain text only. Read before editing and re-read after each edit because paragraph numbers shift. A name beginning with @ refers to a document. Skills hold the user's instructions for debate tasks such as cutting cards: before a task one might cover, call list_skills and load the matching one with read_skill, then follow it.";
     if custom.trim().is_empty() {
         base.into()
     } else {
@@ -159,7 +172,7 @@ impl AiStore {
     pub fn new(app: Entity<AppState>, _cx: &mut Context<Self>) -> Self {
         let settings_path = settings::settings_path();
         let settings = AiSettings::load_from(&settings_path);
-        let provider: Arc<dyn AgentProvider> = Arc::new(claude_code::ClaudeCodeProvider);
+        let provider = make_provider(&settings);
         let conversation = Conversation::new(provider.id());
         let mut store = Self {
             app,
@@ -241,7 +254,12 @@ impl AiStore {
                 .send(Err(format!("Unknown tool: {}", request.name)));
             return;
         };
-        match approval::decide(tool.is_edit(), self.settings.edit_mode, self.accept_all) {
+        let decision = if tool.always_ask() && !self.accept_all {
+            approval::Decision::Ask
+        } else {
+            approval::decide(tool.is_edit(), self.settings.edit_mode, self.accept_all)
+        };
+        match decision {
             approval::Decision::Run => {
                 let result = self.run_tool(&request.name, &request.args, cx);
                 let _ = request.reply.send(result);
@@ -275,9 +293,17 @@ impl AiStore {
             cx.notify()
         }
     }
+    /// What a rejected card answers: most tools report an error, the
+    /// permission prompt answers with a deny.
+    fn declined(&self, tool: &str) -> Result<String, String> {
+        self.registry
+            .get(tool)
+            .map_or(Err(approval::DECLINED.into()), |t| t.declined())
+    }
     pub fn reject_edit(&mut self, id: u64, cx: &mut Context<Self>) {
         if let Some(edit) = self.take_pending(id) {
-            edit.resolve(Err(approval::DECLINED.into()))
+            let answer = self.declined(&edit.tool);
+            edit.resolve(answer)
         }
         cx.notify()
     }
@@ -289,26 +315,29 @@ impl AiStore {
         }
     }
     fn reject_all_pending(&mut self) {
-        for edit in self.pending.drain(..) {
-            edit.resolve(Err(approval::DECLINED.into()))
+        for edit in std::mem::take(&mut self.pending) {
+            let answer = self.declined(&edit.tool);
+            edit.resolve(answer)
         }
     }
     pub fn app_palette(&self, cx: &App) -> crate::theme::Palette {
         self.app.read(cx).current_palette()
     }
     pub fn check_cli(&mut self, cx: &mut Context<Self>) {
-        self.cli_status = Some(self.provider.locate(self.settings.cli_path.as_deref()).map(
-            |cli| {
-                let version = std::process::Command::new(&cli)
-                    .arg("--version")
-                    .output()
-                    .ok()
-                    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| "version unknown".into());
-                format!("{} — {version}", cli.display())
-            },
-        ));
+        self.cli_status = Some(
+            self.provider
+                .locate(self.settings.cli_override())
+                .map(|cli| {
+                    let version = std::process::Command::new(&cli)
+                        .arg("--version")
+                        .output()
+                        .ok()
+                        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "version unknown".into());
+                    format!("{} — {version}", cli.display())
+                }),
+        );
         cx.notify();
     }
     pub fn toggle_history(&mut self, cx: &mut Context<Self>) {
@@ -381,8 +410,17 @@ impl AiStore {
         change: impl FnOnce(&mut AiSettings),
         cx: &mut Context<Self>,
     ) {
+        let before = self.settings.provider.clone();
         change(&mut self.settings);
         self.settings.sidebar_width = settings::clamp_sidebar_width(self.settings.sidebar_width);
+        if self.settings.provider != before {
+            // Sessions and model names belong to one CLI.
+            self.new_conversation(cx);
+            self.provider = make_provider(&self.settings);
+            self.conversation = Conversation::new(self.provider.id());
+            self.settings.model = None;
+            self.cli_status = None;
+        }
         if !self.settings.enabled {
             self.stop(cx);
             self.visible = false
@@ -418,6 +456,9 @@ impl AiStore {
             }
             // The CLI runs its own /compact; it must arrive as the whole
             // prompt, so no skill expansion and no context block.
+            "compact" if self.provider.id() == pi::ID => {
+                self.say("/compact is only available with Claude Code; Pi compacts long conversations on its own.".into())
+            }
             "compact" => self.begin("/compact", true, cx),
             "model" => {
                 let models = self.models();
@@ -468,12 +509,12 @@ impl AiStore {
         cx.notify()
     }
     fn start_turn(&mut self, typed: &str, raw: bool, cx: &mut Context<Self>) -> Result<(), String> {
-        let cli = self.provider.locate(self.settings.cli_path.as_deref())?;
+        let cli = self.provider.locate(self.settings.cli_override())?;
         let dir = run_dir();
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         self.next_turn_generation += 1;
         self.turn_generation = self.next_turn_generation;
-        let vimbatim = self
+        let local = self
             .server
             .as_ref()
             .map(|s| {
@@ -482,9 +523,7 @@ impl AiStore {
             })
             .transpose()
             .map_err(|e| e.to_string())?;
-        let vimbatim = vimbatim
-            .as_ref()
-            .map(|(port, token)| (*port, token.as_str()));
+        let vimbatim = local.as_ref().map(|(port, token)| (*port, token.as_str()));
         let (mcp, mut allowed) = claude_code::build_mcp_config(&self.settings, vimbatim);
         let mcp_path = dir.join("mcp.json");
         let system_path = dir.join("system.txt");
@@ -516,7 +555,12 @@ impl AiStore {
                     expanded
                 }
             },
-            session_id: self.conversation.provider_session_id.clone(),
+            // A conversation opened from history may belong to the other CLI.
+            session_id: self
+                .conversation
+                .provider_session_id
+                .clone()
+                .filter(|_| self.conversation.provider_id == self.provider.id()),
             model: self.settings.model.clone(),
             cwd: self.app.read(cx).workspace().working_directory.clone(),
             system_prompt_path: system_path,
@@ -524,8 +568,11 @@ impl AiStore {
             strict_mcp: !self.settings.inherit_cli_mcp,
             builtin_tools: builtins,
             allowed_tools: allowed,
+            permission_tool: vimbatim.map(|_| tools::permission::CLI_NAME.into()),
+            vimbatim: local.clone(),
             env: settings::parse_kv_lines(&self.settings.env),
         };
+        self.conversation.provider_id = self.provider.id().into();
         let (tx, rx) = std::sync::mpsc::channel();
         self.turn = Some(self.provider.start_turn(&cli, request, tx)?);
         self.events = Some(rx);
@@ -669,16 +716,16 @@ mod tests {
         assert!(custom.trim_end().ends_with("Always answer in French."));
     }
     #[test]
-    fn only_web_tools_are_setting_controlled() {
+    fn web_tools_follow_the_setting_and_subagents_are_always_on() {
         assert_eq!(
             builtin_tools(&AiSettings::default()),
-            vec!["WebSearch", "WebFetch"]
+            vec!["Task", "WebSearch", "WebFetch"]
         );
         let off = AiSettings {
             web_access: false,
             ..AiSettings::default()
         };
-        assert!(builtin_tools(&off).is_empty());
+        assert_eq!(builtin_tools(&off), vec!["Task"], "subagents stay on");
     }
     #[test]
     fn drain_applies_events_and_finishes_on_terminal_event() {

@@ -6,6 +6,8 @@ notes/
 graphify-out/
 *.md
 !/README.md
+# Skills bundled into the app (`src/ai/skills.rs`).
+!/skills/*.md
 
 *.xml
 *.hpp

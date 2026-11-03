@@ -27,8 +27,7 @@ impl Field {
 pub fn read_field(s: &AiSettings, f: Field) -> String {
     match f {
         Field::CliPath => s
-            .cli_path
-            .as_ref()
+            .cli_override()
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default(),
         Field::Instructions => s.custom_instructions.clone(),
@@ -54,7 +53,12 @@ pub fn write_field(s: &mut AiSettings, f: Field, value: &str) {
     match f {
         Field::CliPath => {
             let v = value.trim();
-            s.cli_path = (!v.is_empty()).then(|| v.into())
+            let path = (!v.is_empty()).then(|| v.into());
+            if s.provider == crate::ai::pi::ID {
+                s.pi_cli_path = path
+            } else {
+                s.cli_path = path
+            }
         }
         Field::Instructions => s.custom_instructions = value.into(),
         Field::Env => s.env = value.into(),
@@ -186,6 +190,7 @@ impl Render for AiSettingsView {
         let settings = self.store.read(cx).settings.clone();
         let p = self.store.read(cx).app_palette(cx);
         let cli = self.store.read(cx).cli_status.clone();
+        let pi = settings.provider == crate::ai::pi::ID;
         let mut server_fields: Vec<AnyElement> = Vec::new();
         for (i, server) in settings.mcp_servers.iter().enumerate() {
             server_fields.push(
@@ -305,7 +310,39 @@ impl Render for AiSettingsView {
                             })),
                     ),
             )
-            .child(div().child("CLI path (blank = automatic)"))
+            .child(
+                div()
+                    .flex()
+                    .gap(px(space::XS))
+                    .child("Agent")
+                    .child(
+                        div()
+                            .id("ai-provider")
+                            .px(px(space::SM))
+                            .cursor_pointer()
+                            .bg(rgb(p.chrome_elevated))
+                            .child(if pi { "Pi" } else { "Claude Code" })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.set(cx, |s| {
+                                    s.provider = if s.provider == crate::ai::pi::ID {
+                                        "claude-code".into()
+                                    } else {
+                                        crate::ai::pi::ID.into()
+                                    }
+                                })
+                            })),
+                    ),
+            )
+            .when(pi, |d| {
+                d.child(div().text_xs().text_color(rgb(p.text_muted)).child(
+                    "Pi uses its own login and models (set up with `pi /login`); the model menu lists Pi's enabledModels. Vimbatim's document tools reach Pi through an extension. Web access and the managed MCP servers below apply to Claude Code only; with \"Inherit CLI MCP servers\" on, Pi loads your own Pi extensions.",
+                ))
+            })
+            .child(div().child(if pi {
+                "Pi CLI path (blank = automatic)"
+            } else {
+                "Claude Code CLI path (blank = automatic)"
+            }))
             .child(self.text_field("CLI path", Field::CliPath, p, cx))
             .child(div().child("Custom instructions"))
             .child(self.text_field("Instructions", Field::Instructions, p, cx))
