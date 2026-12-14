@@ -77,6 +77,27 @@ pub fn format_paragraphs(p: &[Paragraph], first: usize, last: usize) -> String {
         .collect::<Vec<_>>()
         .join("\n")
 }
+/// `format_paragraphs` as read aloud: headings and citations whole, body
+/// paragraphs as their highlighted words only, unhighlighted ones left out.
+pub fn format_highlights(p: &[Paragraph], first: usize, last: usize) -> String {
+    (first.max(1)..=last.min(p.len()))
+        .filter_map(|n| {
+            let para = &p[n - 1];
+            if para.heading != 0 || para.runs.iter().any(|r| r.style.is_some()) {
+                return Some(format_paragraphs(p, n, n));
+            }
+            let heard: Vec<&str> = para
+                .runs
+                .split(|r| !r.highlight)
+                .flat_map(|g| g.iter().map(|r| r.text.as_str()).collect::<Vec<_>>())
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .collect();
+            (!heard.is_empty()).then(|| format!("{n} {}", heard.join(" ")))
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
 /// Resolves a document to its live tab or to a workspace file on disk.
 #[derive(Clone, Debug, PartialEq)]
 pub enum DocRef {

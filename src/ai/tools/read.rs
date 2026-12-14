@@ -6,6 +6,8 @@ use crate::ai::{
 use crate::state::AppState;
 use serde_json::{json, Value};
 const MAX_PARAGRAPHS: usize = 400;
+/// Roughly 6k tokens per read; longer ranges are continued in another call.
+const MAX_CHARS: usize = 24_000;
 const MAX_HITS: usize = 50;
 const MAX_SEARCHED_FILES: usize = 200;
 const HIT_CHARS: usize = 160;
@@ -50,7 +52,7 @@ impl AiTool for ReadDocument {
         "read_document"
     }
     fn description(&self) -> &'static str {
-        "Read a document as numbered paragraphs; optionally select a paragraph range."
+        "Read a document as numbered paragraphs; select a paragraph range to save context. highlights_only shows cards as read aloud (headings, cites and highlighted words), far shorter; use it to learn what cards say."
     }
     fn input_schema(&self) -> Value {
         json!({
@@ -58,7 +60,8 @@ impl AiTool for ReadDocument {
             "properties": {
                 "document": {"type": "string"},
                 "first_paragraph": {"type": "integer", "minimum": 1},
-                "last_paragraph": {"type": "integer", "minimum": 1}
+                "last_paragraph": {"type": "integer", "minimum": 1},
+                "highlights_only": {"type": "boolean"}
             },
             "required": ["document"]
         })
@@ -77,14 +80,31 @@ impl AiTool for ReadDocument {
             .and_then(Value::as_u64)
             .map(|n| n as usize)
             .unwrap_or(n);
-        let last = requested
+        let limit = requested
             .min(n)
             .min(first.saturating_add(MAX_PARAGRAPHS - 1));
+        let format = if a["highlights_only"].as_bool().unwrap_or(false) {
+            doc_text::format_highlights
+        } else {
+            doc_text::format_paragraphs
+        };
         let mut out = format!(
-            "Document: {} ({n} paragraphs)\n{}",
-            doc_text::display_name(s, &d),
-            doc_text::format_paragraphs(&p, first, last)
+            "Document: {} ({n} paragraphs)",
+            doc_text::display_name(s, &d)
         );
+        let mut last = first.saturating_sub(1);
+        // Always at least one paragraph, so a continuation makes progress.
+        for i in first..=limit {
+            let line = format(&p, i, i);
+            if i > first && out.len() + line.len() > MAX_CHARS {
+                break;
+            }
+            last = i;
+            if !line.is_empty() {
+                out.push('\n');
+                out.push_str(&line);
+            }
+        }
         if last < requested.min(n) {
             out.push_str(&format!(
                 "\n… {} more paragraphs. Call again with first_paragraph={}.",
@@ -167,7 +187,8 @@ impl AiTool for ReadSection {
             "properties": {
                 "document": {"type": "string"},
                 "id": {"type": "integer", "minimum": 1},
-                "first_paragraph": {"type": "integer", "minimum": 1, "description": "Continue a long section from here"}
+                "first_paragraph": {"type": "integer", "minimum": 1, "description": "Continue a long section from here"},
+                "highlights_only": {"type": "boolean", "description": "Headings, cites and highlighted words only"}
             },
             "required": ["document", "id"]
         })
@@ -189,7 +210,8 @@ impl AiTool for ReadSection {
         let range = json!({
             "document": a["document"],
             "first_paragraph": first,
-            "last_paragraph": end
+            "last_paragraph": end,
+            "highlights_only": a["highlights_only"]
         });
         ReadDocument.run(s, &range)
     }
@@ -292,8 +314,12 @@ impl AiTool for SearchDocuments {
             let name = doc_text::display_name(s, &d);
             for (i, p) in paras.iter().enumerate() {
                 let text = doc_text::plain(p);
-                if text.to_lowercase().contains(&q) {
-                    hits.push(format!("{name}:{}: {}", i + 1, clip(&text)));
+                let lower = text.to_lowercase();
+                if let Some(at) = lower.find(&q) {
+                    let skip = lower[..at].chars().count().saturating_sub(HIT_CHARS / 4);
+                    let around: String = text.chars().skip(skip).collect();
+                    let lead = if skip > 0 { "…" } else { "" };
+                    hits.push(format!("{name}:{}: {lead}{}", i + 1, clip(&around)));
                     if hits.len() >= MAX_HITS {
                         break 'docs;
                     }
@@ -357,6 +383,26 @@ mod section_tests {
         assert!(OutlineDocument
             .run(&mut s, &json!({"document": "test", "level": "card"}))
             .is_err());
+    }
+
+    #[test]
+    fn long_reads_continue_and_highlights_only_drops_unread_text() {
+        let long = "word ".repeat(3000);
+        let mut s = AppState::ai_test_state(&[&long, &long, "quiet", "one two three"]);
+        let out = ReadDocument
+            .run(&mut s, &json!({"document": "test"}))
+            .unwrap();
+        assert!(out.ends_with("first_paragraph=2."), "cut at MAX_CHARS");
+        let id = s.ai_tabs()[0].id;
+        s.ai_apply_style(id, 4, crate::state::AiStyle::Highlight, Some("two"))
+            .unwrap();
+        let read = ReadDocument
+            .run(
+                &mut s,
+                &json!({"document": "test", "highlights_only": true}),
+            )
+            .unwrap();
+        assert!(read.ends_with("(4 paragraphs)\n4 two"), "{read}");
     }
 
     #[test]

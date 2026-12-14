@@ -214,6 +214,26 @@ impl AppState {
         Self::ai_clamp_position(tab);
         Ok(())
     }
+    /// Swaps in rewritten paragraphs (1-based numbers) as one undo step.
+    pub(crate) fn ai_set_paragraphs(
+        &mut self,
+        id: TabId,
+        new: Vec<(usize, Paragraph)>,
+    ) -> Result<(), String> {
+        let tab = self.ai_tab_mut(id)?;
+        let len = tab.document.paragraphs().len();
+        if new.iter().any(|(n, _)| *n == 0 || *n > len) {
+            return Err("Paragraph number is out of range".into());
+        }
+        Self::ai_snapshot(tab);
+        tab.document.edit_structure(|p| {
+            for (n, paragraph) in new {
+                p[n - 1] = paragraph;
+            }
+        });
+        Self::ai_clamp_position(tab);
+        Ok(())
+    }
     pub(crate) fn ai_replace_text(
         &mut self,
         id: TabId,

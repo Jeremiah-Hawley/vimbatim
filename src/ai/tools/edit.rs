@@ -23,7 +23,7 @@ fn target(s: &AppState, a: &Value) -> Result<Target, String> {
         tab,
     })
 }
-fn open(s: &mut AppState, a: &Value) -> Result<TabId, String> {
+pub(super) fn open(s: &mut AppState, a: &Value) -> Result<TabId, String> {
     match doc_text::resolve(s, str_arg(a, "document")?)? {
         DocRef::Open(id) => Ok(id),
         DocRef::Closed(p) => {
@@ -92,7 +92,8 @@ impl AiTool for InsertParagraphs {
         let p = texts(a)?;
         let id = open(s, a)?;
         s.ai_insert_paragraphs(id, n, &p)?;
-        Ok(format!("Inserted {} paragraph(s).", p.len()))
+        let count: usize = p.iter().map(|t| t.split('\n').count()).sum();
+        Ok(format!("Inserted paragraphs {}-{}.", n + 1, n + count))
     }
 }
 /// What the app's own copy and paste carries (`rich_clipboard`): run
@@ -169,7 +170,11 @@ impl AiTool for CopyParagraphs {
         let count = source.len();
         let id = open(s, a)?;
         s.ai_insert_formatted(id, n, source)?;
-        Ok(format!("Copied {count} paragraph(s) with formatting."))
+        Ok(format!(
+            "Copied with formatting to paragraphs {}-{}.",
+            n + 1,
+            n + count
+        ))
     }
 }
 pub struct ReplaceText;
@@ -273,13 +278,33 @@ fn remove(a: &Value) -> bool {
 fn occurrence(a: &Value) -> Result<Option<usize>, String> {
     super::opt_usize_arg(a, "occurrence")
 }
+/// For styles that take the whole line (all but cite), `text` names the line
+/// the agent means; it must still be there, or the document moved under it.
+fn check_line(p: &Paragraph, n: usize, text: Option<&str>) -> Result<(), String> {
+    let fold = |t: &str| super::mark::fold(t.trim()).0;
+    let now = doc_text::plain(p);
+    match text {
+        Some(t) if fold(t) != fold(&now) => Err(format!(
+            "Nothing was styled: paragraph {n} now reads \"{}\", not \"{t}\". The document changed; find the line again and retry.",
+            short(&now)
+        )),
+        _ => Ok(()),
+    }
+}
+fn short(t: &str) -> String {
+    let t = t.trim();
+    match t.char_indices().nth(60) {
+        Some((i, _)) => format!("{}…", &t[..i]),
+        None => t.to_string(),
+    }
+}
 pub struct ApplyStyle;
 impl AiTool for ApplyStyle {
     fn name(&self) -> &'static str {
         "apply_style"
     }
     fn description(&self) -> &'static str {
-        "Apply a debate paragraph style, or emphasis, underline or highlight to an exact text match (part of a word is fine). Cite may also take text to style only part of the line."
+        "Apply a debate paragraph style, or emphasis, underline or highlight to one exact text match (part of a word is fine). To mark up a card body use mark_card instead. Cite may also take text to style only part of the line."
     }
     fn input_schema(&self) -> Value {
         json!({
@@ -288,7 +313,7 @@ impl AiTool for ApplyStyle {
                 "document": {"type": "string"},
                 "paragraph": {"type": "integer", "minimum": 1},
                 "style": {"type": "string", "enum": ["pocket", "hat", "block", "tag", "cite", "analytic", "emphasis", "underline", "highlight"]},
-                "text": {"type": "string", "description": "Exact text to style; required for emphasis, underline and highlight, optional for cite (styles only that part of the line)"},
+                "text": {"type": "string", "description": "Exact text to style; required for emphasis, underline and highlight, optional for cite (styles only that part of the line). For pocket, hat, block, tag and analytic, the line's full text, which is checked so a moved line isn't styled by mistake"},
                 "occurrence": {"type": "integer", "minimum": 1, "description": "Which match of text to style when it appears more than once in the paragraph"},
                 "remove": {"type": "boolean", "description": "Take underline, highlight or emphasis off the text instead of adding it"}
             },
@@ -315,8 +340,8 @@ impl AiTool for ApplyStyle {
             crate::state::ai_match(&doc_text::plain(p), wanted, occurrence(a)?)?;
         } else if let (AiStyle::Cite, Some(wanted)) = (style, text) {
             crate::state::ai_match(&doc_text::plain(p), wanted, occurrence(a)?)?;
-        } else if text.is_some() {
-            return Err("Paragraph styles other than cite do not take text".into());
+        } else {
+            check_line(p, n, text)?;
         }
         if remove(a) && style.card().is_some() {
             return Err("Only underline, highlight and emphasis can be removed".into());
@@ -338,9 +363,24 @@ impl AiTool for ApplyStyle {
         let occurrence = occurrence(a)?;
         let remove = remove(a);
         let id = open(s, a)?;
+        let line = |s: &AppState| {
+            s.ai_paragraphs(id)
+                .and_then(|p| p.get(n.wrapping_sub(1)))
+                .cloned()
+                .ok_or("Paragraph number is out of range")
+        };
+        let whole = style.card().is_some() && style != AiStyle::Cite;
+        if whole {
+            check_line(&line(s)?, n, text)?;
+        }
+        let text = if whole { None } else { text };
         s.ai_apply_style_at(id, n, style, text, occurrence, remove)?;
         let done = if remove { "Removed" } else { "Applied" };
-        Ok(format!("{done} {style:?} style in paragraph {n}."))
+        let now = doc_text::plain(&line(s)?);
+        Ok(format!(
+            "{done} {style:?} in paragraph {n}: \"{}\"",
+            short(&now)
+        ))
     }
 }
 
@@ -381,7 +421,7 @@ mod tests {
             assert!(!names(false).contains(&name.to_string()));
             assert!(r.get(name).unwrap().is_edit());
         }
-        assert_eq!(names(true).len(), 13);
+        assert_eq!(names(true).len(), 14);
         assert_eq!(names(false).len(), 8);
     }
     #[test]
@@ -461,6 +501,21 @@ mod tests {
         assert_eq!(
             tool.preview(&s, &good).unwrap().after,
             "Warming is real (add tag)"
+        );
+        // The named line is checked, quotes folded, and the reply quotes it.
+        let moved =
+            json!({"document":title,"paragraph":2,"style":"pocket","text":"Warming is real"});
+        assert!(tool.preview(&s, &moved).is_err());
+        assert!(tool
+            .run(&mut s, &moved)
+            .unwrap_err()
+            .contains("now reads \"second line\""));
+        assert_eq!(s.ai_paragraphs(id).unwrap()[1].heading, 0);
+        let named = json!({"document":title,"paragraph":1,"style":"tag","text":"Warming is real "});
+        assert!(tool.preview(&s, &named).is_ok());
+        assert_eq!(
+            tool.run(&mut s, &named).unwrap(),
+            "Applied Tag in paragraph 1: \"Warming is real\""
         );
         tool.run(&mut s, &good).unwrap();
         assert_eq!(s.ai_paragraphs(id).unwrap()[0].heading, 4);

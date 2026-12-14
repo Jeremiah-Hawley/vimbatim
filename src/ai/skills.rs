@@ -10,7 +10,10 @@ fn valid(s: &str) -> bool {
 }
 /// Skills compiled into the app from `skills/`. A user file with the same
 /// name in `skills_dir()` replaces one, so a shipped skill can be tailored.
-const BUNDLED: &[(&str, &str)] = &[("cut", include_str!("../../skills/cut.md"))];
+const BUNDLED: &[(&str, &str)] = &[
+    ("cut", include_str!("../../skills/cut.md")),
+    ("cut-style", include_str!("../../skills/cut-style.md")),
+];
 /// Lists valid skill names: the user's files in `dir` plus the bundled ones.
 pub fn list(dir: &Path) -> Vec<String> {
     let mut v: Vec<String> = BUNDLED.iter().map(|(n, _)| n.to_string()).collect();
@@ -68,7 +71,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("outline.md"), "Make an outline.\n").unwrap();
-        assert_eq!(list(&dir), vec!["cut", "outline"]);
+        assert_eq!(list(&dir), vec!["cut", "cut-style", "outline"]);
         assert_eq!(
             expand(&dir, "/outline  for two cases"),
             "Make an outline.\n\nfor two cases"
@@ -89,8 +92,8 @@ mod tests {
         ] {
             std::fs::write(dir.join(name), text).unwrap();
         }
-        assert_eq!(list(&dir), vec!["Block_2", "cut", "cut-card"]);
-        assert_eq!(list(&dir.join("missing")), vec!["cut"]);
+        assert_eq!(list(&dir), vec!["Block_2", "cut", "cut-card", "cut-style"]);
+        assert_eq!(list(&dir.join("missing")), vec!["cut", "cut-style"]);
     }
 
     #[test]
@@ -111,6 +114,6 @@ mod tests {
         assert!(shipped.ends_with("\n\nSmith article"));
         std::fs::write(dir.join("cut.md"), "My own cutting rules.").unwrap();
         assert_eq!(expand(&dir, "/cut"), "My own cutting rules.");
-        assert_eq!(list(&dir), vec!["cut"]);
+        assert_eq!(list(&dir), vec!["cut", "cut-style"]);
     }
 }

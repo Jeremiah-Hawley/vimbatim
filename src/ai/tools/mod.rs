@@ -1,4 +1,5 @@
 pub mod edit;
+pub mod mark;
 pub mod permission;
 pub mod read;
 use crate::{document::TabId, state::AppState};
@@ -55,6 +56,7 @@ impl ToolRegistry {
             Box::new(edit::ReplaceText),
             Box::new(edit::DeleteParagraphs),
             Box::new(edit::ApplyStyle),
+            Box::new(mark::MarkCard),
         ])
     }
     pub fn get(&self, name: &str) -> Option<&dyn AiTool> {
