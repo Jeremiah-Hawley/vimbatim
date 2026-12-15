@@ -224,7 +224,32 @@ impl AiSidebar {
                     .flex_row()
                     .gap(px(space::XS))
                     .child("•")
-                    .child(self.spans(&s, p))
+                    // A flex-row child is measured unwrapped unless it may shrink.
+                    .child(div().flex_1().min_w_0().child(self.spans(&s, p)))
+                    .into_any_element(),
+                Block::Table(rows) => div()
+                    .flex()
+                    .flex_col()
+                    .border_1()
+                    .border_color(rgb(p.border))
+                    .children(rows.into_iter().enumerate().map(|(i, row)| {
+                        div()
+                            .flex()
+                            .flex_row()
+                            .when(i > 0, |d| d.border_t_1().border_color(rgb(p.border)))
+                            .when(i == 0, |d| d.font_weight(FontWeight::BOLD))
+                            .children(row.into_iter().enumerate().map(|(j, cell)| {
+                                // ponytail: equal-width columns; size by content
+                                // if lopsided tables read badly.
+                                div()
+                                    .flex_1()
+                                    .flex_basis(px(0.))
+                                    .min_w_0()
+                                    .px(px(space::XS))
+                                    .when(j > 0, |d| d.border_l_1().border_color(rgb(p.border)))
+                                    .child(self.spans(&cell, p))
+                            }))
+                    }))
                     .into_any_element(),
                 Block::Code(s) => div()
                     .p(px(space::XS))
@@ -677,5 +702,66 @@ impl Render for AiSidebar {
                         cx.new(|_| payload.clone())
                     }),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // Not `super::*`: its `gpui::*` brings in a `test` macro that shadows
+    // the one `#[gpui::test]` expands to.
+    use super::{AiSidebar, AiStore, ChatItem};
+    use crate::{ai::session::ToolStatus, state::AppState};
+    use gpui::{px, AppContext, TestAppContext};
+
+    const WIDTH: f32 = 300.;
+
+    /// Every piece of chat text must lie inside the sidebar. GPUI measures
+    /// a flex-row child at its unwrapped width, so a missing `min_w_0`
+    /// lets a long line run off the right edge.
+    #[gpui::test]
+    fn chat_text_stays_inside_the_sidebar(cx: &mut TestAppContext) {
+        let long = "word ".repeat(80);
+        let unbroken = "x".repeat(200);
+        let items = vec![
+            ChatItem::User { text: long.clone() },
+            ChatItem::Assistant {
+                text: format!(
+                    "# {long}\n\n{long}\n\n- {long}\n1. {long}\n\n{unbroken}\n\n```\n{long}\n```\n\n\
+                     | Card | Claim |\n|---|---|\n| {long} | **{long}** |\n| short | {unbroken} |"
+                ),
+            },
+            ChatItem::Tool {
+                id: "t".into(),
+                name: "read_document".into(),
+                summary: long.clone(),
+                status: ToolStatus::Done,
+            },
+            ChatItem::Error { text: long },
+        ];
+        let app = cx.new(|_| AppState::new());
+        let store = cx.new(|cx| AiStore::new(app, cx));
+        store.update(cx, |s, _| {
+            s.settings.sidebar_width = WIDTH;
+            s.conversation.items = items;
+        });
+        let (sidebar, cx) = cx.add_window_view(|_, cx| AiSidebar::new(store.clone(), cx));
+        cx.run_until_parked();
+        sidebar.update(cx, |s, _| {
+            assert!(s.blocks.len() > 8, "{} text blocks drawn", s.blocks.len());
+            let spills: Vec<String> = s
+                .blocks
+                .iter()
+                .filter(|(_, layout)| layout.bounds().right() > px(WIDTH))
+                .map(|(text, layout)| {
+                    let start: String = text.chars().take(30).collect();
+                    format!("{:?} {start}", layout.bounds().right())
+                })
+                .collect();
+            assert!(
+                spills.is_empty(),
+                "text past the edge:\n{}",
+                spills.join("\n")
+            );
+        });
     }
 }

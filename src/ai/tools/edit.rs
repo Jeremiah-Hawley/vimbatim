@@ -126,13 +126,25 @@ fn copy_source(s: &AppState, a: &Value) -> Result<Vec<Paragraph>, String> {
     }
     Ok(copied(&all[first - 1..last]))
 }
+/// `after_heading`, refusing it alongside `after_paragraph`.
+fn heading(a: &Value) -> Result<Option<&str>, String> {
+    match (
+        a.get("after_heading").and_then(Value::as_str),
+        a.get("after_paragraph"),
+    ) {
+        (Some(_), Some(p)) if !p.is_null() => {
+            Err("Give after_heading or after_paragraph, not both".into())
+        }
+        (h, _) => Ok(h),
+    }
+}
 pub struct CopyParagraphs;
 impl AiTool for CopyParagraphs {
     fn name(&self) -> &'static str {
         "copy_paragraphs"
     }
     fn description(&self) -> &'static str {
-        "Copy a paragraph range, keeping its formatting, and paste it after a paragraph number in the same or another document; zero pastes at the top. Use this instead of insert_paragraphs to move or duplicate formatted text such as cards."
+        "Copy a paragraph range, keeping its formatting, and paste it after a paragraph number in the same or another document (zero pastes at the top), or with after_heading at the end of that heading's section. Use this instead of insert_paragraphs to move or duplicate formatted text such as cards. Use after_heading to add finished cards to a document the user is editing: it can't land in the wrong place, and the user's undo won't remove it."
     }
     fn input_schema(&self) -> Value {
         json!({
@@ -142,39 +154,87 @@ impl AiTool for CopyParagraphs {
                 "first_paragraph": {"type": "integer", "minimum": 1},
                 "last_paragraph": {"type": "integer", "minimum": 1},
                 "document": {"type": "string", "description": "Document to paste into"},
-                "after_paragraph": {"type": "integer", "minimum": 0}
+                "after_paragraph": {"type": "integer", "minimum": 0},
+                "after_heading": {"type": "string", "description": "Full text of the pocket, hat, block or tag to add to the end of; instead of after_paragraph"}
             },
-            "required": ["from_document", "first_paragraph", "last_paragraph", "document", "after_paragraph"]
+            "required": ["from_document", "first_paragraph", "last_paragraph", "document"]
         })
     }
     fn is_edit(&self) -> bool {
         true
     }
     fn preview(&self, s: &AppState, a: &Value) -> Result<EditPreview, String> {
-        let t = target(s, a)?;
-        let after = usize_arg(a, "after_paragraph")?;
-        if after > t.paragraphs.len() {
-            return Err("Insertion position out of range".into());
-        }
+        let mut t = target(s, a)?;
+        let place = match heading(a)? {
+            Some(h) => {
+                doc_text::heading_end(&t.paragraphs, h)?;
+                // Found again by its text when approved, so the user typing
+                // meanwhile doesn't make this card stale.
+                t.tab = None;
+                format!("(paste at the end of \"{h}\")")
+            }
+            None => {
+                let after = usize_arg(a, "after_paragraph")?;
+                if after > t.paragraphs.len() {
+                    return Err("Insertion position out of range".into());
+                }
+                format!("(paste after paragraph {after})")
+            }
+        };
         let source = copy_source(s, a)?;
         Ok(preview(
             t,
-            format!("(paste after paragraph {after})"),
+            place,
             doc_text::format_paragraphs(&source, 1, source.len()),
         ))
     }
     fn run(&self, s: &mut AppState, a: &Value) -> Result<String, String> {
-        let n = usize_arg(a, "after_paragraph")?;
+        let h = heading(a)?;
         // Read the source before `open` can change which tabs exist.
         let source = copy_source(s, a)?;
         let count = source.len();
         let id = open(s, a)?;
+        if let Some(h) = h {
+            let first = s.ai_deliver(id, h, source)?;
+            return Ok(format!(
+                "Copied with formatting to paragraphs {first}-{}, at the end of \"{h}\".",
+                first + count - 1
+            ));
+        }
+        let n = usize_arg(a, "after_paragraph")?;
         s.ai_insert_formatted(id, n, source)?;
         Ok(format!(
             "Copied with formatting to paragraphs {}-{}.",
             n + 1,
             n + count
         ))
+    }
+}
+pub struct NewDocument;
+impl AiTool for NewDocument {
+    fn name(&self) -> &'static str {
+        "new_document"
+    }
+    fn description(&self) -> &'static str {
+        "Open a blank, unsaved scratch tab in the background and get its name. Build cards there while the user edits their own file, then copy them in with copy_paragraphs and after_heading."
+    }
+    fn input_schema(&self) -> Value {
+        json!({"type": "object", "properties": {}})
+    }
+    fn is_edit(&self) -> bool {
+        true
+    }
+    fn preview(&self, _: &AppState, _: &Value) -> Result<EditPreview, String> {
+        Ok(EditPreview {
+            document: "New scratch tab".into(),
+            before: String::new(),
+            after: "(new blank tab)".into(),
+            tab: None,
+        })
+    }
+    fn run(&self, s: &mut AppState, _: &Value) -> Result<String, String> {
+        let title = s.ai_new_scratch_tab();
+        Ok(format!("Opened \"{title}\". Use it as the document name."))
     }
 }
 pub struct ReplaceText;
@@ -421,7 +481,7 @@ mod tests {
             assert!(!names(false).contains(&name.to_string()));
             assert!(r.get(name).unwrap().is_edit());
         }
-        assert_eq!(names(true).len(), 14);
+        assert_eq!(names(true).len(), 15);
         assert_eq!(names(false).len(), 8);
     }
     #[test]
@@ -575,6 +635,46 @@ mod tests {
         let tool = t.get("insert_paragraphs").unwrap();
         assert!(tool.preview(&s, &args).is_err());
         assert!(tool.run(&mut s, &args).is_err());
+    }
+    #[test]
+    fn copy_by_heading_reports_where_it_landed() {
+        let mut s = AppState::ai_test_state(&["Aff", "card", "Neg"]);
+        let id = s.ai_tabs()[0].id;
+        s.ai_apply_style(id, 1, AiStyle::Block, None).unwrap();
+        s.ai_apply_style(id, 3, AiStyle::Block, None).unwrap();
+        let args = json!({"from_document": "test", "first_paragraph": 2, "last_paragraph": 2,
+            "document": "test", "after_heading": "Aff"});
+        let card = CopyParagraphs.preview(&s, &args).unwrap();
+        assert!(card.before.contains("end of \"Aff\""));
+        // The user typing while the card waits doesn't make it stale.
+        s.ai_insert_paragraphs(id, 3, &["typed".into()]).unwrap();
+        assert!(check_fresh(&s, &card).is_ok());
+        s.ai_delete_paragraphs(id, 4, 4).unwrap();
+        assert_eq!(
+            CopyParagraphs.run(&mut s, &args).unwrap(),
+            "Copied with formatting to paragraphs 3-3, at the end of \"Aff\"."
+        );
+        let both = json!({"from_document": "test", "first_paragraph": 2, "last_paragraph": 2,
+            "document": "test", "after_heading": "Aff", "after_paragraph": 0});
+        assert!(CopyParagraphs.run(&mut s, &both).is_err());
+    }
+    #[test]
+    fn new_document_opens_unique_background_tabs() {
+        let mut s = AppState::ai_test_state(&["mine"]);
+        let active = s.workspace().active_tab;
+        assert!(NewDocument
+            .run(&mut s, &json!({}))
+            .unwrap()
+            .contains("\"Scratch 1\""));
+        assert!(NewDocument
+            .run(&mut s, &json!({}))
+            .unwrap()
+            .contains("\"Scratch 2\""));
+        assert_eq!(s.workspace().active_tab, active);
+        assert!(matches!(
+            doc_text::resolve(&s, "Scratch 2"),
+            Ok(DocRef::Open(_))
+        ));
     }
     #[test]
     fn copy_keeps_formatting_and_checks_both_ranges() {

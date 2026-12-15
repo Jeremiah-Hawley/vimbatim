@@ -78,7 +78,10 @@ pub fn build_args(r: &TurnRequest) -> Vec<String> {
         r.mcp_config_path.to_string_lossy().into_owned(),
     ]);
     if r.strict_mcp {
-        a.push("--strict-mcp-config".into())
+        // Also skip ~/.claude/settings.json: its plugins, hooks and global
+        // CLAUDE.md load into every turn and every subagent, about 70% of a
+        // Haiku subagent's cost. The "inherit CLI setup" setting keeps them.
+        a.extend(["--strict-mcp-config", "--setting-sources", "project,local"].map(String::from))
     }
     a.extend([
         "--tools".into(),
@@ -372,6 +375,7 @@ mod tests {
         assert!(!build_args(&r).contains(&"--model".into()));
         assert!(!build_args(&r).contains(&"--resume".into()));
         assert!(!build_args(&r).contains(&"--strict-mcp-config".into()));
+        assert!(!build_args(&r).contains(&"--setting-sources".into()));
         r.model = Some("opus".into());
         r.session_id = Some("s1".into());
         r.strict_mcp = true;
@@ -379,6 +383,7 @@ mod tests {
         assert_eq!(value_after(&a, "--model"), Some("opus"));
         assert_eq!(value_after(&a, "--resume"), Some("s1"));
         assert!(a.contains(&"--strict-mcp-config".into()));
+        assert_eq!(value_after(&a, "--setting-sources"), Some("project,local"));
     }
     #[test]
     fn local_server_configuration_includes_loopback_bearer_token() {

@@ -350,7 +350,7 @@ impl Render for AiSettingsView {
             .child(self.text_field("Environment", Field::Env, p, cx))
             .child(self.toggle(
                 "ai-inherit-mcp",
-                "Inherit CLI MCP servers",
+                "Inherit CLI MCP servers, plugins and hooks",
                 settings.inherit_cli_mcp,
                 p,
                 cx,

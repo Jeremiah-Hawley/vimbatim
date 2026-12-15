@@ -13,6 +13,8 @@ pub enum Block {
     Heading(u8, Vec<Span>),
     Bullet(Vec<Span>),
     Code(String),
+    /// Rows of cells; the first row is the header.
+    Table(Vec<Vec<Vec<Span>>>),
 }
 fn flush(s: &mut String, out: &mut Vec<Span>, b: bool, i: bool, c: bool) {
     if !s.is_empty() {
@@ -56,11 +58,45 @@ fn flush_para(p: &mut String, out: &mut Vec<Block>) {
         out.push(Block::Paragraph(inline(&std::mem::take(p))))
     }
 }
+/// The cells of a `| a | b |` table line.
+fn cells(t: &str) -> Vec<String> {
+    let t = t.strip_prefix('|').unwrap_or(t);
+    let t = t.strip_suffix('|').unwrap_or(t);
+    t.split('|').map(|c| c.trim().to_string()).collect()
+}
+/// `|---|:--:|`: the line under a table's header.
+fn separator(t: &str) -> bool {
+    t.starts_with('|')
+        && t.contains('-')
+        && cells(t)
+            .iter()
+            .all(|c| !c.is_empty() && c.chars().all(|ch| matches!(ch, '-' | ':' | ' ')))
+}
 /// Parses the small Markdown subset used by the AI conversation view.
 pub fn parse(src: &str) -> Vec<Block> {
     let (mut out, mut p, mut code) = (Vec::new(), String::new(), None::<String>);
-    for line in src.lines() {
+    let lines: Vec<&str> = src.lines().collect();
+    let mut table: Option<Vec<Vec<Vec<Span>>>> = None;
+    for (n, line) in lines.iter().enumerate() {
         let t = line.trim();
+        if let Some(rows) = table.as_mut() {
+            if t.starts_with('|') {
+                if !separator(t) {
+                    rows.push(cells(t).iter().map(|c| inline(c)).collect());
+                }
+                continue;
+            }
+            out.push(Block::Table(table.take().unwrap_or_default()));
+        }
+        // ponytail: column alignment and `\|` inside cells are ignored.
+        if code.is_none()
+            && t.starts_with('|')
+            && lines.get(n + 1).is_some_and(|next| separator(next.trim()))
+        {
+            flush_para(&mut p, &mut out);
+            table = Some(vec![cells(t).iter().map(|c| inline(c)).collect()]);
+            continue;
+        }
         if let Some(buf) = code.as_mut() {
             if t.starts_with("```") {
                 out.push(Block::Code(code.take().unwrap_or_default()))
@@ -107,6 +143,9 @@ pub fn parse(src: &str) -> Vec<Block> {
     if let Some(c) = code {
         out.push(Block::Code(c))
     }
+    if let Some(rows) = table {
+        out.push(Block::Table(rows))
+    }
     flush_para(&mut p, &mut out);
     out
 }
@@ -114,6 +153,28 @@ pub fn parse(src: &str) -> Vec<Block> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn text(cells: &[Vec<Span>]) -> Vec<String> {
+        cells
+            .iter()
+            .map(|c| c.iter().map(|s| s.text.as_str()).collect())
+            .collect()
+    }
+    #[test]
+    fn parses_tables_and_leaves_lone_pipe_lines_alone() {
+        let b = parse("Intro\n| Card | Claim |\n|:---|---:|\n| Kellner | **speed** |\n|x|\nAfter");
+        let [Block::Paragraph(_), Block::Table(rows), Block::Paragraph(after)] = &b[..] else {
+            panic!("{b:?}")
+        };
+        assert_eq!(text(&rows[0]), ["Card", "Claim"]);
+        assert_eq!(text(&rows[1]), ["Kellner", "speed"]);
+        assert!(rows[1][1][0].bold);
+        assert_eq!(text(&rows[2]), ["x"]);
+        assert_eq!(after[0].text, "After");
+        // No separator line: not a table.
+        assert!(matches!(&parse("| a | b |")[..], [Block::Paragraph(_)]));
+        // Still streaming: the header and separator alone already make one.
+        assert!(matches!(&parse("| a |\n|---|")[..], [Block::Table(r)] if r.len() == 1));
+    }
     #[test]
     fn parses_inline_blocks_lists_and_unclosed_code() {
         assert_eq!(

@@ -53,6 +53,7 @@ impl ToolRegistry {
             Box::new(permission::PermissionPrompt),
             Box::new(edit::InsertParagraphs),
             Box::new(edit::CopyParagraphs),
+            Box::new(edit::NewDocument),
             Box::new(edit::ReplaceText),
             Box::new(edit::DeleteParagraphs),
             Box::new(edit::ApplyStyle),

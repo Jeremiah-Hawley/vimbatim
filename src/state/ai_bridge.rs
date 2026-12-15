@@ -208,11 +208,73 @@ impl AppState {
             return Err("Paragraph position is out of range".into());
         }
         Self::ai_snapshot(tab);
+        Self::ai_splice(tab, after, new);
+        Ok(())
+    }
+    /// Inserts `new` at the end of `heading`'s section, outside the undo
+    /// history: instead of a snapshot of its own, every undo and redo
+    /// snapshot gets the same paragraphs under the same heading, so the
+    /// user's undo steps through their own edits and the card stays. A
+    /// snapshot without that heading gets nothing. Returns the first new
+    /// paragraph's number.
+    pub(crate) fn ai_deliver(
+        &mut self,
+        id: TabId,
+        heading: &str,
+        new: Vec<Paragraph>,
+    ) -> Result<usize, String> {
+        let tab = self.ai_tab_mut(id)?;
+        let at = crate::ai::doc_text::heading_end(tab.document.paragraphs(), heading)?;
+        let doc = &mut tab.document;
+        for snap in doc.undo_stack.iter_mut().chain(doc.redo_stack.iter_mut()) {
+            if let Ok(i) = crate::ai::doc_text::heading_end(snap, heading) {
+                snap.splice(i..i, new.iter().cloned());
+            }
+        }
+        doc.content_version += 1;
+        doc.is_modified = true;
+        Self::ai_splice(tab, at, new);
+        Ok(at + 1)
+    }
+    /// Inserts `new` before paragraph index `at`, moving the cursor and
+    /// selection with the text they sit on.
+    fn ai_splice(tab: &mut super::Tab, at: usize, new: Vec<Paragraph>) {
+        let p = tab.document.paragraphs();
+        let offset: usize = p[..at].iter().map(|p| plain_len(p) + 1).sum();
+        let grown: usize = new.iter().map(|p| plain_len(p) + 1).sum();
+        // Appending after the last paragraph moves nothing.
+        let shift = |o: usize| {
+            if at < p.len() && o >= offset {
+                o + grown
+            } else {
+                o
+            }
+        };
+        tab.cursor = shift(tab.cursor);
+        tab.selection = tab.selection.map(|(a, b)| (shift(a), shift(b)));
         tab.document.edit_structure(|p| {
-            p.splice(after..after, new);
+            p.splice(at..at, new);
         });
         Self::ai_clamp_position(tab);
-        Ok(())
+    }
+    /// Opens a blank tab for the agent without switching to it, titled
+    /// `Scratch N` (unique, since documents are found by title).
+    pub(crate) fn ai_new_scratch_tab(&mut self) -> String {
+        let titles: Vec<String> = self
+            .workspace
+            .tabs
+            .iter()
+            .map(|t| t.title.clone())
+            .collect();
+        let title = (1..)
+            .map(|n| format!("Scratch {n}"))
+            .find(|t| !titles.contains(t))
+            .unwrap_or_default();
+        let id = self.push_empty_tab();
+        if let Ok(tab) = self.ai_tab_mut(id) {
+            tab.title = title.clone();
+        }
+        title
     }
     /// Swaps in rewritten paragraphs (1-based numbers) as one undo step.
     pub(crate) fn ai_set_paragraphs(
@@ -513,6 +575,10 @@ impl AppState {
     }
 }
 
+fn plain_len(p: &Paragraph) -> usize {
+    p.runs.iter().map(|r| r.text.len()).sum()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -525,6 +591,84 @@ mod tests {
     }
     fn id(state: &AppState) -> TabId {
         state.workspace.tabs[0].id
+    }
+
+    #[test]
+    fn insert_above_cursor_keeps_cursor_on_its_text() {
+        let mut s = state(&["one", "two"]);
+        let id = id(&s);
+        s.workspace.tabs[0].cursor = 4;
+        s.workspace.tabs[0].selection = Some((4, 7));
+        s.ai_insert_paragraphs(id, 1, &["new".into()]).unwrap();
+        let tab = &s.workspace.tabs[0];
+        assert!(text(&s)[tab.cursor..].starts_with("two"));
+        assert_eq!(tab.selection, Some((8, 11)));
+        s.ai_insert_paragraphs(id, 3, &["end".into()]).unwrap();
+        assert_eq!(s.workspace.tabs[0].cursor, 8);
+    }
+
+    fn blocks(lines: &[&str], headings: &[usize]) -> AppState {
+        let mut s = state(lines);
+        let id = id(&s);
+        for &n in headings {
+            s.ai_apply_style(id, n, AiStyle::Block, None).unwrap();
+        }
+        s
+    }
+    fn card(text: &str) -> Vec<Paragraph> {
+        vec![Paragraph {
+            runs: vec![Run {
+                text: text.into(),
+                ..Run::default()
+            }],
+            ..Paragraph::default()
+        }]
+    }
+
+    #[test]
+    fn deliver_lands_at_section_end_and_survives_undo() {
+        let mut s = blocks(&["Aff", "card", "Neg"], &[1, 3]);
+        let id = id(&s);
+        s.workspace.tabs[0].cursor = 8; // end of "card"
+        s.insert_str(" typed");
+        assert_eq!(s.ai_deliver(id, "Aff", card("new card")), Ok(3));
+        assert_eq!(text(&s), "Aff\ncard typed\nnew card\nNeg");
+        assert!(text(&s)[s.workspace.tabs[0].cursor..].starts_with("\nnew card"));
+        s.undo();
+        assert_eq!(text(&s), "Aff\ncard\nnew card\nNeg");
+        s.redo();
+        assert_eq!(text(&s), "Aff\ncard typed\nnew card\nNeg");
+    }
+
+    #[test]
+    fn deliver_refuses_missing_and_duplicate_headings() {
+        let mut s = blocks(&["Aff", "card", "Aff"], &[1, 3]);
+        let id = id(&s);
+        let undo = s.workspace.tabs[0].document.undo_stack.len();
+        assert!(s
+            .ai_deliver(id, "Neg", card("x"))
+            .unwrap_err()
+            .contains("No heading"));
+        assert!(s
+            .ai_deliver(id, "Aff", card("x"))
+            .unwrap_err()
+            .contains("2 headings"));
+        // Body text is not a heading, even when it matches.
+        assert!(s.ai_deliver(id, "card", card("x")).is_err());
+        assert_eq!(text(&s), "Aff\ncard\nAff");
+        assert_eq!(s.workspace.tabs[0].document.undo_stack.len(), undo);
+    }
+
+    #[test]
+    fn deliver_skips_snapshots_without_the_heading() {
+        let mut s = state(&["Aff", "card"]);
+        let id = id(&s);
+        s.ai_apply_style(id, 1, AiStyle::Block, None).unwrap();
+        s.ai_deliver(id, "Aff", card("x")).unwrap();
+        s.undo(); // back to before "Aff" was a heading
+        assert_eq!(text(&s), "Aff\ncard");
+        s.redo();
+        assert_eq!(text(&s), "Aff\ncard\nx");
     }
 
     #[test]

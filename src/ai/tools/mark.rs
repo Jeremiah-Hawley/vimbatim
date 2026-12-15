@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 /// Straightens quotes, dashes and non-breaking spaces, which models often
 /// retype as ASCII. The second value maps each byte of the result (and its
 /// end) back to a byte offset in `text`.
-pub(super) fn fold(text: &str) -> (String, Vec<usize>) {
+pub(crate) fn fold(text: &str) -> (String, Vec<usize>) {
     let (mut out, mut map) = (String::new(), Vec::new());
     for (i, c) in text.char_indices() {
         out.push(match c {

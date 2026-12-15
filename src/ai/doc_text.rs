@@ -98,6 +98,25 @@ pub fn format_highlights(p: &[Paragraph], first: usize, last: usize) -> String {
         .collect::<Vec<_>>()
         .join("\n")
 }
+/// Index at the end of the section under the one pocket, hat, block or tag
+/// whose text is `heading` (quotes, dashes and outer spaces ignored).
+pub fn heading_end(p: &[Paragraph], heading: &str) -> Result<usize, String> {
+    let fold = |t: &str| crate::ai::tools::mark::fold(t.trim()).0;
+    let want = fold(heading);
+    let hits: Vec<usize> = (0..p.len())
+        .filter(|&i| (1..=4).contains(&p[i].heading) && fold(&plain(&p[i])) == want)
+        .collect();
+    match hits[..] {
+        [i] => crate::document_ops::section_end(p, i).ok_or_else(|| "Not a heading".into()),
+        [] => Err(format!(
+            "No heading reads \"{heading}\". Call outline_document for the exact text."
+        )),
+        _ => Err(format!(
+            "{} headings read \"{heading}\"; use after_paragraph instead.",
+            hits.len()
+        )),
+    }
+}
 /// Resolves a document to its live tab or to a workspace file on disk.
 #[derive(Clone, Debug, PartialEq)]
 pub enum DocRef {

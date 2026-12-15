@@ -476,7 +476,7 @@ mod tests {
                 .unwrap()
                 .len()
         };
-        assert_eq!(count(), 14);
+        assert_eq!(count(), 15);
         s.set_allow_edits(false);
         assert_eq!(count(), 8);
     }
