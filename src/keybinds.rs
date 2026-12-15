@@ -284,6 +284,7 @@ pub enum KeybindAction {
     SelectSimilarFormatting,
     ToggleSidebarMode,
     ToggleAiSidebar,
+    ShowRecentMessages,
     Bold,
     Italic,
     Underline,
@@ -348,6 +349,7 @@ impl KeybindAction {
             SelectSimilarFormatting,
             ToggleSidebarMode,
             ToggleAiSidebar,
+            ShowRecentMessages,
             Bold,
             Italic,
             Underline,
@@ -412,6 +414,7 @@ impl KeybindAction {
             SelectSimilarFormatting => "Select Similar Formatting",
             ToggleSidebarMode => "Toggle Files/Nav",
             ToggleAiSidebar => "Toggle AI Sidebar",
+            ShowRecentMessages => "Show Recent Messages",
             Bold => "Bold",
             Italic => "Italic",
             Underline => "Underline",
@@ -481,7 +484,7 @@ impl KeybindAction {
             | ArrangeSpeechDoc
             | DeleteHeading
             | MoveSectionToBottom => C::Editing,
-            ToggleSidebarMode | ToggleAiSidebar => C::General,
+            ToggleSidebarMode | ToggleAiSidebar | ShowRecentMessages => C::General,
             Bold | Italic | Underline | Shrink | ClearFormatting => C::TextFormatting,
             PasteSmart | Condense | Pocket | Hat | Block | Tag | Cite | Analytic | Emphasis => {
                 C::CardStyles
@@ -514,6 +517,7 @@ impl KeybindAction {
             SelectSimilarFormatting => "select_similar_formatting",
             ToggleSidebarMode => "toggle_files_nav",
             ToggleAiSidebar => "toggle_ai_sidebar",
+            ShowRecentMessages => "show_recent_messages",
             Bold => "bold",
             Italic => "italic",
             Underline => "underline",
@@ -588,7 +592,9 @@ impl KeybindAction {
             // action and its settings row, not a default chord. Rebindable
             // like any other; `defaults()` maps an unbound default to no
             // combos at all.
-            ToggleSidebarMode | ToggleAiSidebar => KeyCombo::new(false, false, false, ""),
+            ToggleSidebarMode | ToggleAiSidebar | ShowRecentMessages => {
+                KeyCombo::new(false, false, false, "")
+            }
             Bold => KeyCombo::new(true, false, false, "b"),
             Italic => KeyCombo::new(true, false, false, "i"),
             Underline => KeyCombo::new(true, false, false, "u"),
@@ -957,6 +963,7 @@ actions!(
         SelectSimilarFormattingAction,
         ToggleSidebarModeAction,
         ToggleAiSidebarAction,
+        ShowRecentMessagesAction,
         BoldAction,
         ItalicAction,
         UnderlineAction,
@@ -1062,6 +1069,11 @@ pub fn rebuild_keymap(cx: &mut App, keybinds: &Keybinds) {
         ToggleSidebarModeAction,
     ));
     bindings.extend(bind_all(keybinds, ToggleAiSidebar, ToggleAiSidebarAction));
+    bindings.extend(bind_all(
+        keybinds,
+        ShowRecentMessages,
+        ShowRecentMessagesAction,
+    ));
     bindings.extend(bind_all(keybinds, Bold, BoldAction));
     bindings.extend(bind_all(keybinds, Italic, ItalicAction));
     bindings.extend(bind_all(keybinds, Underline, UnderlineAction));
@@ -1144,6 +1156,7 @@ pub fn action_for(action: KeybindAction) -> Box<dyn Action> {
         SelectSimilarFormatting => Box::new(SelectSimilarFormattingAction),
         ToggleSidebarMode => Box::new(ToggleSidebarModeAction),
         ToggleAiSidebar => Box::new(ToggleAiSidebarAction),
+        ShowRecentMessages => Box::new(ShowRecentMessagesAction),
         Bold => Box::new(BoldAction),
         Italic => Box::new(ItalicAction),
         Underline => Box::new(UnderlineAction),

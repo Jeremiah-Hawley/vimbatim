@@ -3,6 +3,10 @@ use super::*;
 use crate::app::command::AppCommand;
 use crate::app::repository::{SettingsRepository, WorkspaceRepository};
 use crate::app::store::SettingsStore;
+use crate::document_ops::{
+    backspace_boundary, delete_boundary, is_structural, plain_blank_paragraph, remap_folds,
+    BoundaryAction,
+};
 
 impl Default for AppState {
     fn default() -> Self {
@@ -153,6 +157,9 @@ impl AppState {
             sidebar_width: DEFAULT_SIDEBAR_WIDTH,
             copied_file: None,
             search_word_list: load_word_list(&search_word_list_path()),
+            autocorrect_entries: crate::autocorrect::parse_autocorrect(
+                &std::fs::read_to_string(autocorrect_list_path()).unwrap_or_default(),
+            ),
             sidebar_mode: SidebarMode::default(),
             // Recovery scanning happens after the window opens on GPUI's
             // background executor; startup must not recursively walk the
@@ -491,6 +498,20 @@ impl AppState {
         {
             self.delete_selection_raw();
         }
+        // Enter at the start of a non-empty card line puts a body line above it.
+        let mut split_above = None;
+        if ch == '\n' {
+            self.sync_fold_state();
+            if let Some(tab) = self.workspace.tabs.get(self.workspace.active_tab) {
+                let c = tab.document.content();
+                let at_start = tab.cursor == 0 || c.as_bytes()[tab.cursor - 1] == b'\n';
+                let has_text = c[tab.cursor..].chars().next().is_some_and(|x| x != '\n');
+                let para = tab.document.resolve_position(tab.cursor).0;
+                split_above =
+                    (at_start && has_text && is_structural(&tab.document.paragraphs()[para]))
+                        .then_some(para);
+            }
+        }
         let mut inserted_range = None;
         if let Some(tab) = self.workspace.tabs.get_mut(self.workspace.active_tab) {
             let start = tab.cursor;
@@ -498,6 +519,12 @@ impl AppState {
                 tab.cursor += ch.len_utf8();
                 tab.document.is_modified = true;
                 inserted_range = Some((start, tab.cursor));
+                if let Some(para) = split_above {
+                    tab.document.paragraphs_mut_slice()[para] = plain_blank_paragraph();
+                    tab.folded_headings = remap_folds(&tab.folded_headings, para, true);
+                    tab.folded_para_count = tab.document.paragraphs().len();
+                    tab.fold_version = tab.fold_version.wrapping_add(1);
+                }
             }
         }
         // A pending format (spec 7: armed with no selection, per
@@ -552,6 +579,98 @@ impl AppState {
         if let Some(rec) = self.global_vim.vim_insertion_recording.as_mut() {
             rec.push(ch);
         }
+        self.autocorrect_after(ch);
+    }
+
+    /// Replaces `content[start..end]` as its own undo step and arms the
+    /// Backspace-undoes-it shortcut.
+    fn replace_before_cursor(&mut self, start: usize, end: usize, with: &str) {
+        if let Some(tab) = self.workspace.tabs.get_mut(self.workspace.active_tab) {
+            tab.document.last_edit_at = None;
+        }
+        // `.` repeat replays the recording: keep it in step with the conversion.
+        if let (Some(rec), Some(tab)) = (
+            self.global_vim.vim_insertion_recording.as_mut(),
+            self.workspace.tabs.get(self.workspace.active_tab),
+        ) {
+            let old = &tab.document.plain_text_index().text[start..end];
+            if rec.ends_with(old) {
+                rec.truncate(rec.len() - old.len());
+                rec.push_str(with);
+            }
+        }
+        // Insert first, then delete the old text: deleting a paragraph's whole
+        // text first would drop its run formatting (hat/block/tag style).
+        self.push_undo_snapshot();
+        if let Some(tab) = self.workspace.tabs.get_mut(self.workspace.active_tab) {
+            buffer_insert_str(&mut tab.document, start, with);
+            buffer_delete_range(&mut tab.document, start + with.len(), end + with.len());
+            tab.selection = None;
+            tab.document.is_modified = true;
+            tab.cursor = start + with.len();
+            tab.autocorrect_version = Some(tab.document.content_version);
+        }
+    }
+
+    /// Typing aids that run after a typed character (never paste or AI edits).
+    fn autocorrect_after(&mut self, ch: char) {
+        let Some(tab) = self.workspace.tabs.get(self.workspace.active_tab) else {
+            return;
+        };
+        use crate::autocorrect as ac;
+        let cursor = tab.cursor;
+        // Borrow the cached text: `content()` would copy the whole document
+        // on every keystroke.
+        let index = tab.document.plain_text_index();
+        let before = &index.text[..cursor];
+        if !before.ends_with(ch) {
+            return; // the "- " bullet conversion already consumed it
+        }
+        let prev = before.chars().rev().nth(1); // the char before `ch`
+
+        // Each branch computes (start, replacement); the first that fires wins.
+        let fix: Option<(usize, String)> =
+            if matches!(ch, '\'' | '"') && self.preferences.smart_quotes {
+                let q = ac::quote_for(prev, ch);
+                Some((cursor - ch.len_utf8(), q.to_string()))
+            } else if ch.is_ascii_digit()
+                && self.preferences.curl_year_apostrophe
+                && prev.is_some_and(|p| ac::year_apostrophe(p, ch))
+            {
+                Some((cursor - ch.len_utf8() - '‘'.len_utf8(), format!("’{ch}")))
+            } else if ch == '-' && ac::is_triple_dash(before) {
+                ac::dash_for(&self.preferences.custom_dash).map(|d| (cursor - 3, d.to_string()))
+            } else if ch == ' ' || ".,;:!?)".contains(ch) {
+                let typed = &before[..cursor - ch.len_utf8()];
+                ac::word_before(typed)
+                    .and_then(|w| {
+                        ac::lookup(&self.autocorrect_entries, w).map(|r| (typed.len() - w.len(), r))
+                    })
+                    .map(|(start, r)| (start, format!("{r}{ch}")))
+            } else {
+                None
+            };
+        // Tags and analytics only: capitalize the first letter of a sentence.
+        let fix = fix.or_else(|| {
+            let trigger = ch == ' ' || ".,;:!?)".contains(ch);
+            let (para, ..) = tab.document.resolve_position(cursor);
+            let structural = tab
+                .document
+                .paragraphs()
+                .get(para)
+                .is_some_and(crate::document_ops::is_structural);
+            if !(self.preferences.auto_capitalize_tags && trigger && structural) {
+                return None;
+            }
+            let line = before.rfind('\n').map_or(0, |i| i + 1);
+            let idx = ac::capitalize_target(&before[line..])? + line;
+            let first = before[idx..].chars().next()?;
+            let upper: String = first.to_uppercase().collect();
+            Some((idx, format!("{upper}{}", &before[idx + first.len_utf8()..])))
+        });
+        if let Some((start, with)) = fix {
+            self.replace_before_cursor(start, cursor, &with);
+        }
     }
 
     pub fn backspace(&mut self) {
@@ -581,6 +700,13 @@ impl AppState {
         if at_document_start {
             return;
         }
+        // Right after an autocorrect conversion, Backspace undoes it.
+        if let Some(tab) = self.workspace.tabs.get_mut(self.workspace.active_tab) {
+            if tab.autocorrect_version.take() == Some(tab.document.content_version) {
+                self.undo();
+                return;
+            }
+        }
 
         // Backspace at the very start of a list paragraph's text un-lists it
         // (matching Word) instead of falling through to the normal
@@ -605,6 +731,29 @@ impl AppState {
                     tab.document.is_modified = true;
                 }
                 return;
+            }
+        }
+
+        // Card lines never merge upward: remove an empty line above, else do nothing.
+        if let Some(tab) = self.workspace.tabs.get(self.workspace.active_tab) {
+            let (para, run_idx, char_idx) = tab.document.resolve_position(tab.cursor);
+            if run_idx == 0 && char_idx == 0 {
+                match backspace_boundary(tab.document.paragraphs(), para) {
+                    BoundaryAction::Nothing => return,
+                    BoundaryAction::RemoveAbove => {
+                        self.sync_fold_state();
+                        self.push_undo_snapshot();
+                        let tab = &mut self.workspace.tabs[self.workspace.active_tab];
+                        tab.document.edit_structure(|p| p.remove(para - 1));
+                        tab.cursor -= 1;
+                        tab.document.is_modified = true;
+                        tab.folded_headings = remap_folds(&tab.folded_headings, para - 1, false);
+                        tab.folded_para_count = tab.document.paragraphs().len();
+                        tab.fold_version = tab.fold_version.wrapping_add(1);
+                        return;
+                    }
+                    BoundaryAction::Proceed => {}
+                }
             }
         }
 
@@ -650,6 +799,14 @@ impl AppState {
             .unwrap_or(true);
         if at_document_end {
             return;
+        }
+        if let Some(tab) = self.workspace.tabs.get(self.workspace.active_tab) {
+            if tab.document.content().as_bytes()[tab.cursor] == b'\n' {
+                let para = tab.document.resolve_position(tab.cursor).0;
+                if delete_boundary(tab.document.paragraphs(), para) == BoundaryAction::Nothing {
+                    return;
+                }
+            }
         }
         self.push_undo_snapshot();
         if let Some(tab) = self.workspace.tabs.get_mut(self.workspace.active_tab) {
@@ -2610,6 +2767,7 @@ impl AppState {
             }
             AppCommand::ClearToast => {
                 self.ui.notifications.clear();
+                self.ui.show_message_log = false;
                 vec![]
             }
             AppCommand::Backspace => {
@@ -2747,21 +2905,33 @@ impl AppState {
         }
     }
 
+    pub fn toggle_message_log(&mut self) {
+        self.ui.show_message_log = !self.ui.show_message_log;
+    }
+
+    /// Every toast goes through here; the log keeps the newest 50.
+    pub fn push_notification(
+        &mut self,
+        severity: crate::state::NotificationSeverity,
+        message: String,
+    ) {
+        self.ui.notifications.push(crate::state::Notification {
+            severity,
+            message,
+            created_at: Instant::now(),
+        });
+        while self.ui.notifications.len() > 50 {
+            self.ui.notifications.remove(0);
+        }
+    }
+
     pub fn apply_effect(&mut self, effect: crate::app::command::AppEffect) {
         match effect {
             crate::app::command::AppEffect::ReportError(error) => {
-                self.ui.notifications.push(crate::state::Notification {
-                    severity: crate::state::NotificationSeverity::Error,
-                    message: error.to_string(),
-                    created_at: Instant::now(),
-                });
+                self.push_notification(crate::state::NotificationSeverity::Error, error.to_string())
             }
             crate::app::command::AppEffect::ShowError(message) => {
-                self.ui.notifications.push(crate::state::Notification {
-                    severity: crate::state::NotificationSeverity::Error,
-                    message,
-                    created_at: Instant::now(),
-                });
+                self.push_notification(crate::state::NotificationSeverity::Error, message)
             }
             crate::app::command::AppEffect::ShowInfo(message) => self.info(message),
             crate::app::command::AppEffect::WriteClipboard { .. }

@@ -24,6 +24,22 @@ fn default_settings_path() -> std::path::PathBuf {
     bundled_default_settings_path()
 }
 
+/// Which list the shared word box is editing.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WordListTarget {
+    Search,
+    Autocorrect,
+}
+
+/// Custom-dash choices: `(settings.conf value, label)`.
+const DASH_CHOICES: [(&str, &str); 5] = [
+    ("off", "Off"),
+    ("em", "\u{2014}"),
+    ("en", "\u{2013}"),
+    ("em_spaced", " \u{2014} "),
+    ("en_spaced", " \u{2013} "),
+];
+
 /// Underline colors offered for spellcheck, as `(settings.conf value, swatch
 /// hex)`. The names are Word highlight-color names, which is what
 /// `text_editor::highlight_color_hex` resolves at paint time — so what's
@@ -170,7 +186,7 @@ pub struct SettingsModal {
     ///
     /// The buffer is the box's live text, one word per line, only written back
     /// to `AppState` (and disk) on each keystroke via `set_search_word_list`.
-    editing_word_list: bool,
+    editing_word_list: Option<WordListTarget>,
     word_list_buffer: String,
     /// Which sidebar pane is showing. See `SettingsSection`.
     section: SettingsSection,
@@ -196,7 +212,7 @@ impl SettingsModal {
             vim_conflict_message: None,
             theme_preview: false,
             theme_import_error: None,
-            editing_word_list: false,
+            editing_word_list: None,
             word_list_buffer: String::new(),
             section: SettingsSection::Appearance,
             ai_settings: crate::ai::store(cx)
@@ -207,17 +223,25 @@ impl SettingsModal {
     /// Enters the Search From List word box, seeding the buffer from the saved
     /// list. Cancels both keybind captures — all three modes share one
     /// `on_key_down`, so only one may be live at a time.
-    fn start_word_list_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn start_word_list_edit(
+        &mut self,
+        target: WordListTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.cancel_capture(cx);
         self.cancel_vim_capture();
-        self.word_list_buffer = self.state.read(cx).search_word_list_text();
-        self.editing_word_list = true;
+        self.word_list_buffer = match target {
+            WordListTarget::Search => self.state.read(cx).search_word_list_text(),
+            WordListTarget::Autocorrect => self.state.read(cx).autocorrect_list_text(),
+        };
+        self.editing_word_list = Some(target);
         self.focus_handle.clone().focus(window, cx);
         cx.notify();
     }
 
     fn cancel_word_list_edit(&mut self) {
-        self.editing_word_list = false;
+        self.editing_word_list = None;
         self.word_list_buffer.clear();
     }
 
@@ -258,8 +282,12 @@ impl SettingsModal {
             }
         }
         let text = self.word_list_buffer.clone();
+        let target = self.editing_word_list;
         self.state.update(cx, |s, cx| {
-            s.set_search_word_list(&text);
+            match target {
+                Some(WordListTarget::Autocorrect) => s.set_autocorrect_list(&text),
+                _ => s.set_search_word_list(&text),
+            }
             cx.notify();
         });
         cx.notify();
@@ -341,7 +369,7 @@ impl SettingsModal {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.editing_word_list {
+        if self.editing_word_list.is_some() {
             self.handle_word_list_key(event, window, cx);
             return;
         }
@@ -546,6 +574,38 @@ impl SettingsModal {
         cx.notify();
     }
 
+    fn toggle_smart_quotes(&mut self, cx: &mut Context<Self>) {
+        self.state.update(cx, |s, cx| {
+            s.toggle_smart_quotes();
+            cx.notify();
+        });
+        cx.notify();
+    }
+
+    fn toggle_curl_year_apostrophe(&mut self, cx: &mut Context<Self>) {
+        self.state.update(cx, |s, cx| {
+            s.toggle_curl_year_apostrophe();
+            cx.notify();
+        });
+        cx.notify();
+    }
+
+    fn toggle_auto_capitalize_tags(&mut self, cx: &mut Context<Self>) {
+        self.state.update(cx, |s, cx| {
+            s.toggle_auto_capitalize_tags();
+            cx.notify();
+        });
+        cx.notify();
+    }
+
+    fn set_custom_dash(&mut self, value: &'static str, cx: &mut Context<Self>) {
+        self.state.update(cx, |s, cx| {
+            s.set_custom_dash(value);
+            cx.notify();
+        });
+        cx.notify();
+    }
+
     fn toggle_search_from_list(&mut self, cx: &mut Context<Self>) {
         self.cancel_word_list_edit();
         self.state.update(cx, |s, cx| {
@@ -569,11 +629,21 @@ impl SettingsModal {
     /// `focus_handle` and `handle_word_list_key` doing the typing.
     fn render_word_list_box(
         &self,
+        target: WordListTarget,
         p: crate::theme::Palette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let words = self.state.read(cx).search_word_list().to_vec();
-        let editing = self.editing_word_list;
+        let words = match target {
+            WordListTarget::Search => self.state.read(cx).search_word_list().to_vec(),
+            WordListTarget::Autocorrect => self
+                .state
+                .read(cx)
+                .autocorrect_entries()
+                .iter()
+                .map(|(from, to)| format!("{from} -> {to}"))
+                .collect(),
+        };
+        let editing = self.editing_word_list == Some(target);
         // While editing, paint the live buffer (which can hold a trailing
         // blank line the saved list deliberately drops); otherwise the saved
         // list, so the box still shows its contents after focus moves away.
@@ -594,15 +664,25 @@ impl SettingsModal {
                 div()
                     .text_xs()
                     .text_color(rgb(p.text_muted))
-                    .child(if editing {
-                        "One word per line. Enter starts a new line; Esc when you're done."
-                    } else {
-                        "One word per line. Click to edit."
+                    .child(match (target, editing) {
+                        (WordListTarget::Search, true) => {
+                            "One word per line. Enter starts a new line; Esc when you're done."
+                        }
+                        (WordListTarget::Search, false) => "One word per line. Click to edit.",
+                        (WordListTarget::Autocorrect, true) => {
+                            "One \"from -> to\" per line. Enter starts a new line; Esc when you're done."
+                        }
+                        (WordListTarget::Autocorrect, false) => {
+                            "One \"from -> to\" per line, applied when you type a space or punctuation. Click to edit."
+                        }
                     }),
             )
             .child(
                 div()
-                    .id("search-word-list-box")
+                    .id(match target {
+                        WordListTarget::Search => "search-word-list-box",
+                        WordListTarget::Autocorrect => "autocorrect-list-box",
+                    })
                     .w_full()
                     .min_h(px(96.0))
                     .max_h(px(220.0))
@@ -617,8 +697,8 @@ impl SettingsModal {
                     .text_color(rgb(p.text))
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(|this, _ev, window, cx| {
-                            this.start_word_list_edit(window, cx);
+                        cx.listener(move |this, _ev, window, cx| {
+                            this.start_word_list_edit(target, window, cx);
                         }),
                     )
                     .when(lines.iter().all(|l| l.is_empty()) && !editing, |d| {

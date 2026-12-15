@@ -431,6 +431,7 @@ pub(crate) fn make_state(
                 document: DocumentBuffer::new(plain_paragraphs(content)),
                 docx_origin: None,
                 pending_format: None,
+                autocorrect_version: None,
                 cursor,
                 selection,
                 last_snapshot_version: 0,
@@ -487,6 +488,7 @@ pub(crate) fn make_state(
         sidebar_width: DEFAULT_SIDEBAR_WIDTH,
         copied_file: None,
         search_word_list: Vec::new(),
+        autocorrect_entries: Vec::new(),
         sidebar_mode: SidebarMode::default(),
         recovery: RecoveryState::default(),
         keybinds: crate::keybinds::Keybinds::defaults(),
@@ -13315,4 +13317,326 @@ fn is_speech_tab_is_true_only_for_the_speech_doc() {
     s.workspace.speech_tab = Some(sp);
     assert!(s.is_speech_tab(sp));
     assert!(!s.is_speech_tab(s.workspace.tabs[0].id));
+}
+
+#[test]
+fn typed_quotes_curl_and_one_backspace_restores_the_straight_quote() {
+    let mut s = make_state("", 0, None);
+    for c in "say \"hi".chars() {
+        s.insert_char(c);
+    }
+    assert_eq!(s.workspace.tabs[0].document.content(), "say “hi");
+    let mut s = make_state("x ", 2, None);
+    s.insert_char('"');
+    assert_eq!(s.workspace.tabs[0].document.content(), "x “");
+    s.backspace();
+    assert_eq!(s.workspace.tabs[0].document.content(), "x \"");
+}
+
+#[test]
+fn backspace_after_typing_past_a_conversion_deletes_one_character() {
+    let mut s = make_state("x ", 2, None);
+    s.insert_char('"');
+    s.insert_char('a'); // content_version moved on, so the undo shortcut is off
+    s.backspace();
+    assert_eq!(s.workspace.tabs[0].document.content(), "x “");
+}
+
+#[test]
+fn apostrophes_close_and_a_year_flips_the_opening_quote() {
+    let mut s = make_state("", 0, None);
+    for c in "don't '24".chars() {
+        s.insert_char(c);
+    }
+    assert_eq!(s.workspace.tabs[0].document.content(), "don’t ’24");
+}
+
+#[test]
+fn quote_conversion_is_its_own_undo_step_and_keeps_formatting() {
+    let mut s = make_state_with_paragraphs(vec![tag_para("Tag ")], 4);
+    s.insert_char('"');
+    let p = &s.workspace.tabs[0].document.paragraphs()[0];
+    assert_eq!((p.heading, p.runs[0].bold), (4, true));
+    s.undo();
+    assert_eq!(s.workspace.tabs[0].document.content(), "Tag \"");
+    s.undo();
+    assert_eq!(s.workspace.tabs[0].document.content(), "Tag ");
+}
+
+#[test]
+fn smart_quotes_off_leaves_quotes_straight() {
+    let mut s = make_state("", 0, None);
+    s.preferences.smart_quotes = false;
+    for c in "\"a\"".chars() {
+        s.insert_char(c);
+    }
+    assert_eq!(s.workspace.tabs[0].document.content(), "\"a\"");
+}
+
+#[test]
+fn quotes_are_not_converted_on_paste() {
+    let mut s = make_state("", 0, None);
+    s.insert_str("\"a\"");
+    assert_eq!(s.workspace.tabs[0].document.content(), "\"a\"");
+}
+
+#[test]
+fn autocorrect_replaces_on_space_and_one_backspace_restores() {
+    let mut s = make_state("", 0, None);
+    s.autocorrect_entries = crate::autocorrect::parse_autocorrect("fwk -> framework");
+    for c in "the fwk ".chars() {
+        s.insert_char(c);
+    }
+    assert_eq!(s.workspace.tabs[0].document.content(), "the framework ");
+    s.backspace();
+    assert_eq!(s.workspace.tabs[0].document.content(), "the fwk ");
+}
+
+#[test]
+fn autocorrect_fires_on_punctuation_and_keeps_the_trigger() {
+    let mut s = make_state("", 0, None);
+    s.autocorrect_entries = crate::autocorrect::parse_autocorrect("fwk -> framework");
+    for c in "fwk.".chars() {
+        s.insert_char(c);
+    }
+    assert_eq!(s.workspace.tabs[0].document.content(), "framework.");
+}
+
+#[test]
+fn autocorrect_in_a_hat_keeps_its_heading_and_size() {
+    let mut hat = para_plain("");
+    hat.heading = 2;
+    hat.runs[0].size = 32;
+    let mut s = make_state_with_paragraphs(vec![hat], 0);
+    s.autocorrect_entries = crate::autocorrect::parse_autocorrect("fwk -> framework");
+    for c in "fwk ".chars() {
+        s.insert_char(c);
+    }
+    let p = &s.workspace.tabs[0].document.paragraphs()[0];
+    assert_eq!((p.heading, p.runs[0].size), (2, 32));
+    assert_eq!(s.workspace.tabs[0].document.content(), "framework ");
+}
+
+#[test]
+fn triple_dash_becomes_the_chosen_dash() {
+    let mut s = make_state("", 0, None);
+    s.preferences.custom_dash = "em".into();
+    for c in "a---".chars() {
+        s.insert_char(c);
+    }
+    assert_eq!(s.workspace.tabs[0].document.content(), "a—");
+    let mut s = make_state("", 0, None); // "off" leaves it alone
+    for c in "a---".chars() {
+        s.insert_char(c);
+    }
+    assert_eq!(s.workspace.tabs[0].document.content(), "a---");
+}
+
+#[test]
+fn auto_capitalize_applies_in_a_tag_and_not_in_body_text() {
+    let mut s = make_state_with_paragraphs(vec![tag_para(""), para_plain("")], 0);
+    s.preferences.auto_capitalize_tags = true;
+    for c in "warming bad ".chars() {
+        s.insert_char(c);
+    }
+    assert_eq!(
+        s.workspace.tabs[0].document.paragraphs()[0].runs[0].text,
+        "Warming bad "
+    );
+    let mut s = make_state_with_paragraphs(vec![tag_para(""), para_plain("")], 1);
+    s.preferences.auto_capitalize_tags = true; // cursor is in the body line
+    for c in "warming bad ".chars() {
+        s.insert_char(c);
+    }
+    assert_eq!(
+        s.workspace.tabs[0].document.paragraphs()[1].runs[0].text,
+        "warming bad "
+    );
+}
+
+#[test]
+fn auto_capitalize_off_by_default() {
+    let mut s = make_state_with_paragraphs(vec![tag_para("")], 0);
+    for c in "warming ".chars() {
+        s.insert_char(c);
+    }
+    assert_eq!(s.workspace.tabs[0].document.content(), "warming ");
+}
+
+#[test]
+fn auto_capitalize_is_one_backspace_to_undo() {
+    let mut s = make_state_with_paragraphs(vec![tag_para("")], 0);
+    s.preferences.auto_capitalize_tags = true;
+    for c in "warming ".chars() {
+        s.insert_char(c);
+    }
+    s.backspace();
+    assert_eq!(s.workspace.tabs[0].document.content(), "warming ");
+}
+
+fn headings(s: &AppState) -> Vec<u8> {
+    s.workspace.tabs[0]
+        .document
+        .paragraphs()
+        .iter()
+        .map(|p| p.heading)
+        .collect()
+}
+
+#[test]
+fn enter_at_start_of_tag_inserts_body_line_above_and_keeps_tag() {
+    let mut s = make_state_with_paragraphs(vec![tag_para("Warming")], 0);
+    s.insert_char('\n');
+    assert_eq!(s.workspace.tabs[0].document.content(), "\nWarming");
+    assert_eq!(headings(&s), [0, 4]);
+    assert!(s.workspace.tabs[0].document.paragraphs()[1].runs[0].bold);
+    s.undo();
+    assert_eq!(s.workspace.tabs[0].document.content(), "Warming");
+    assert_eq!(headings(&s), [4]);
+}
+
+#[test]
+fn enter_mid_tag_splits_into_two_tags() {
+    let mut s = make_state_with_paragraphs(vec![tag_para("Warming")], 4);
+    s.insert_char('\n');
+    assert_eq!(s.workspace.tabs[0].document.content(), "Warm\ning");
+    assert_eq!(headings(&s), [4, 4]);
+}
+
+#[test]
+fn enter_at_end_of_tag_starts_body() {
+    let mut s = make_state_with_paragraphs(vec![tag_para("Warming")], 7);
+    s.insert_char('\n');
+    assert_eq!(headings(&s), [4, 0]);
+}
+
+#[test]
+fn enter_at_start_of_a_plain_body_line_is_unchanged() {
+    let mut s = make_state_with_paragraphs(vec![para_plain("body")], 0);
+    s.insert_char('\n');
+    assert_eq!(headings(&s), [0, 0]);
+}
+
+#[test]
+fn enter_at_start_of_a_folded_heading_moves_the_fold_with_it() {
+    let mut s = make_state_with_paragraphs(vec![tag_para("A"), para_plain("x")], 0);
+    s.workspace.tabs[0].folded_headings.insert(0);
+    s.workspace.tabs[0].folded_para_count = 2;
+    s.insert_char('\n');
+    let tab = &s.workspace.tabs[0];
+    assert_eq!(tab.folded_headings, [1].into_iter().collect());
+    assert_eq!(tab.folded_para_count, 3);
+}
+
+#[test]
+fn backspace_at_tag_start_removes_empty_line_above() {
+    let paras = vec![para_plain("body"), para_plain(""), tag_para("Tag")];
+    let mut s = make_state_with_paragraphs(paras, "body\n\n".len());
+    s.backspace();
+    assert_eq!(s.workspace.tabs[0].document.content(), "body\nTag");
+    assert_eq!(headings(&s), [0, 4]);
+    assert_eq!(s.workspace.tabs[0].cursor, "body\n".len());
+    s.undo();
+    assert_eq!(s.workspace.tabs[0].document.content(), "body\n\nTag");
+}
+
+#[test]
+fn backspace_at_tag_start_never_merges_text() {
+    let mut s = make_state_with_paragraphs(vec![para_plain("body"), tag_para("Tag")], 5);
+    s.backspace();
+    assert_eq!(s.workspace.tabs[0].document.content(), "body\nTag");
+    assert_eq!(headings(&s), [0, 4]);
+    assert!(s.workspace.tabs[0].document.undo_stack.is_empty());
+}
+
+#[test]
+fn delete_at_tag_end_merges_only_into_a_tag() {
+    let mut s = make_state_with_paragraphs(vec![tag_para("T1"), tag_para("T2")], 2);
+    s.delete_forward();
+    assert_eq!(s.workspace.tabs[0].document.content(), "T1T2");
+    let mut s = make_state_with_paragraphs(vec![tag_para("T"), para_plain("body")], 1);
+    s.delete_forward();
+    assert_eq!(s.workspace.tabs[0].document.content(), "T\nbody");
+    assert!(s.workspace.tabs[0].document.undo_stack.is_empty());
+}
+
+#[test]
+fn delete_at_end_of_body_above_a_tag_does_nothing() {
+    let mut s = make_state_with_paragraphs(vec![para_plain("b"), tag_para("T")], 1);
+    s.delete_forward();
+    assert_eq!(s.workspace.tabs[0].document.content(), "b\nT");
+    assert_eq!(s.workspace.tabs[0].document.paragraphs().len(), 2);
+}
+
+#[test]
+fn vim_open_line_above_a_tag_puts_a_body_line_above() {
+    let mut s = make_state_with_paragraphs(vec![tag_para("Tag")], 1);
+    s.vim_open_line_above();
+    assert_eq!(headings(&s), [0, 4]);
+}
+
+#[test]
+fn notifications_are_capped_at_fifty_newest_kept() {
+    let mut s = make_state("", 0, None);
+    for i in 0..60 {
+        s.info(format!("m{i}"));
+    }
+    assert_eq!(s.ui.notifications.len(), 50);
+    assert_eq!(s.ui.notifications.last().unwrap().message, "m59");
+    assert_eq!(s.ui.notifications.first().unwrap().message, "m10");
+}
+
+#[test]
+fn error_effects_are_capped_too() {
+    let mut s = make_state("", 0, None);
+    for i in 0..60 {
+        s.apply_effect(crate::app::command::AppEffect::ShowError(format!("e{i}")));
+    }
+    assert_eq!(s.ui.notifications.len(), 50);
+}
+
+#[test]
+fn show_recent_messages_toggles_the_log() {
+    let mut s = make_state("", 0, None);
+    s.toggle_message_log();
+    assert!(s.ui.show_message_log);
+    s.toggle_message_log();
+    assert!(!s.ui.show_message_log);
+}
+
+// Phase 2 review: Review Focus 1-3.
+#[test]
+fn vim_insert_converts_quotes_and_dot_repeat_copies_the_result() {
+    let mut s = make_state("", 0, None);
+    vim_key_recorded(&mut s, "i", false, None);
+    for c in "\"a\"".chars() {
+        s.insert_char(c);
+    }
+    s.vim_exit_to_normal();
+    assert_eq!(s.workspace.tabs[0].document.content(), "“a”");
+    s.workspace.tabs[0].cursor = "“a”".len();
+    s.vim_repeat_last_change();
+    assert_eq!(s.workspace.tabs[0].document.content(), "“a”“a”");
+}
+
+#[test]
+fn backspace_undoes_a_conversion_only_right_after_it() {
+    let mut s = make_state("", 0, None);
+    s.insert_char('"');
+    s.backspace();
+    assert_eq!(s.workspace.tabs[0].document.content(), "\"");
+    s.insert_char('x');
+    s.backspace();
+    assert_eq!(s.workspace.tabs[0].document.content(), "\"");
+}
+
+#[test]
+fn look_behind_steps_over_multibyte_characters() {
+    let mut s = make_state("x —", "x —".len(), None);
+    s.insert_char('"');
+    assert_eq!(s.workspace.tabs[0].document.content(), "x —“");
+    let mut s = make_state("é--", "é--".len(), None);
+    s.preferences.custom_dash = "em".into();
+    s.insert_char('-');
+    assert_eq!(s.workspace.tabs[0].document.content(), "é—");
 }

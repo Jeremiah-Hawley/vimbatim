@@ -139,6 +139,24 @@ impl AppState {
         self.refresh_find_matches();
     }
 
+    /// Replaces the autocorrect list from the settings box's raw text and
+    /// persists the raw text (so half-typed lines survive until finished).
+    pub fn set_autocorrect_list(&mut self, text: &str) {
+        self.autocorrect_entries = crate::autocorrect::parse_autocorrect(text);
+        if let Err(e) = std::fs::write(autocorrect_list_path(), text) {
+            log_line(&format!("[settings] failed to save autocorrect list: {e}"));
+        }
+    }
+
+    /// The raw autocorrect text the settings box edits.
+    pub fn autocorrect_list_text(&self) -> String {
+        std::fs::read_to_string(autocorrect_list_path()).unwrap_or_default()
+    }
+
+    pub(crate) fn autocorrect_entries(&self) -> &[(String, String)] {
+        &self.autocorrect_entries
+    }
+
     // ── Feature toggles ─────────────────────────────────────────────────────
     //
     // Flip *and* persist, together, here rather than in `settings_modal.rs`.

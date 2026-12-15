@@ -797,11 +797,7 @@ impl AppState {
     /// paragraphs are kept 1:1, but a range walk is no place to rely on that.
     /// Pushes an Info toast.
     pub fn info(&mut self, msg: impl Into<String>) {
-        self.ui.notifications.push(crate::state::Notification {
-            severity: crate::state::NotificationSeverity::Info,
-            message: msg.into(),
-            created_at: std::time::Instant::now(),
-        });
+        self.push_notification(crate::state::NotificationSeverity::Info, msg.into());
     }
 
     /// Index of the heading at or above the cursor's paragraph (R5).

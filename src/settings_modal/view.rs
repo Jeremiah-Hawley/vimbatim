@@ -159,6 +159,15 @@ impl SettingsModal {
         p: crate::theme::Palette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let (smart_quotes, curl_year_apostrophe, custom_dash, auto_capitalize_tags) = {
+            let prefs = self.state.read(cx).preferences();
+            (
+                prefs.smart_quotes,
+                prefs.curl_year_apostrophe,
+                prefs.custom_dash.clone(),
+                prefs.auto_capitalize_tags,
+            )
+        };
         div()
             .flex()
             .flex_col()
@@ -233,6 +242,81 @@ impl SettingsModal {
                     }),
             )
             .child(div().h(px(1.0)).bg(rgb(p.border_subtle)))
+            // ── Typing aids ───────────────────────────────────────────────
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .child(Self::toggle_row(
+                        "smart-quotes-toggle",
+                        "Smart Quotes",
+                        "Curls quotes as you type: \" and ' open after a space or bracket and close otherwise. Backspace right after one restores the straight quote.",
+                        smart_quotes,
+                        p,
+                        cx.listener(|this, _ev, _window, cx| this.toggle_smart_quotes(cx)),
+                    ))
+                    .when(smart_quotes, |d| {
+                        d.child(Self::toggle_row(
+                            "curl-year-apostrophe-toggle",
+                            "Curl year apostrophes",
+                            "A digit typed right after an opening single quote turns it into an apostrophe: '24 becomes \u{2019}24.",
+                            curl_year_apostrophe,
+                            p,
+                            cx.listener(|this, _ev, _window, cx| {
+                                this.toggle_curl_year_apostrophe(cx)
+                            }),
+                        ))
+                    })
+                    // Typing "---" becomes the chosen dash.
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(10.0))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(p.text_muted))
+                                    .child("Replace --- with"),
+                            )
+                            .children(DASH_CHOICES.iter().map(|&(value, label)| {
+                                div()
+                                    .id(SharedString::from(format!("custom-dash-{value}")))
+                                    .px(px(8.0))
+                                    .py(px(2.0))
+                                    .rounded(px(4.0))
+                                    .border_1()
+                                    .border_color(rgb(if custom_dash == value {
+                                        p.accent
+                                    } else {
+                                        p.border_subtle
+                                    }))
+                                    .text_sm()
+                                    .text_color(rgb(p.text))
+                                    .cursor_pointer()
+                                    .child(label)
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _ev, _window, cx| {
+                                            this.set_custom_dash(value, cx)
+                                        }),
+                                    )
+                            })),
+                    )
+                    .child(Self::toggle_row(
+                        "auto-capitalize-tags-toggle",
+                        "Auto-capitalize tags",
+                        "Capitalizes the first word of each sentence (and a standalone \"i\") in tags, hats, blocks, pockets and analytics. Card text is never changed.",
+                        auto_capitalize_tags,
+                        p,
+                        cx.listener(|this, _ev, _window, cx| this.toggle_auto_capitalize_tags(cx)),
+                    ))
+                    // Custom autocorrect list.
+                    .child(self.render_word_list_box(WordListTarget::Autocorrect, p, cx)),
+            )
+            .child(div().h(px(1.0)).bg(rgb(p.border_subtle)))
             // ── Search From List ──────────────────────────────────────────
             .child(
                 div()
@@ -251,7 +335,7 @@ impl SettingsModal {
                     // while the feature is on — same gating the spellcheck
                     // colour row above uses.
                     .when(search_from_list_enabled, |d| {
-                        d.child(self.render_word_list_box(p, cx)).child(Self::toggle_row(
+                        d.child(self.render_word_list_box(WordListTarget::Search, p, cx)).child(Self::toggle_row(
                             "search-list-whole-words-toggle",
                             "Whole words only",
                             "On: \"war\" matches \"war\" but not \"warming\". Off: matches anywhere inside a word, the way the Find button does.",

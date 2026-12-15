@@ -34,6 +34,32 @@ impl AppState {
         self.save_flag("spellcheck", self.preferences.spellcheck_enabled);
     }
 
+    pub fn toggle_smart_quotes(&mut self) {
+        self.preferences.smart_quotes = !self.preferences.smart_quotes;
+        self.save_flag("smart_quotes", self.preferences.smart_quotes);
+    }
+
+    pub fn toggle_curl_year_apostrophe(&mut self) {
+        self.preferences.curl_year_apostrophe = !self.preferences.curl_year_apostrophe;
+        self.save_flag(
+            "curl_year_apostrophe",
+            self.preferences.curl_year_apostrophe,
+        );
+    }
+
+    pub fn toggle_auto_capitalize_tags(&mut self) {
+        self.preferences.auto_capitalize_tags = !self.preferences.auto_capitalize_tags;
+        self.save_flag(
+            "auto_capitalize_tags",
+            self.preferences.auto_capitalize_tags,
+        );
+    }
+
+    pub fn set_custom_dash(&mut self, value: &str) {
+        self.preferences.custom_dash = value.to_string();
+        self.save_setting("custom_dash", value);
+    }
+
     pub fn toggle_nav_fold_buttons(&mut self) {
         self.preferences.nav_fold_buttons = !self.preferences.nav_fold_buttons;
         self.save_flag("nav_fold_buttons", self.preferences.nav_fold_buttons);

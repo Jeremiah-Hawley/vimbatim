@@ -1,5 +1,6 @@
 pub(crate) use crate::document::normalize::merge_adjacent_same_format_runs;
-use crate::document::{Alignment, DocumentBuffer, Paragraph, Run};
+use crate::document::{Alignment, CardStyle, DocumentBuffer, Paragraph, Run};
+use std::collections::HashSet;
 
 /// Resolves a byte offset into `content` (the flat string vim-mode and the
 /// rest of the editor operate on) into a `(paragraph_index, run_index,
@@ -1048,6 +1049,67 @@ pub(crate) fn apply_format_op(run: &mut Run, op: &FormatOp) {
             run.emphasis_boxed = false;
         }
     }
+}
+
+/// A paragraph is structural (a card boundary) when it is a heading 1..=4, or
+/// is entirely Analytic-styled text.
+pub fn is_structural(p: &Paragraph) -> bool {
+    (1..=4).contains(&p.heading)
+        || (!p.runs.is_empty() && p.runs.iter().all(|r| r.style == Some(CardStyle::Analytic)))
+}
+
+/// A blank body paragraph: heading 0, default alignment, no list, one empty run.
+pub fn plain_blank_paragraph() -> Paragraph {
+    Paragraph {
+        runs: vec![Run::default()],
+        ..Default::default()
+    }
+}
+
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum BoundaryAction {
+    Proceed,
+    Nothing,
+    RemoveAbove,
+}
+
+/// Backspace at the start of paragraph `para`.
+pub fn backspace_boundary(paragraphs: &[Paragraph], para: usize) -> BoundaryAction {
+    if para == 0 || !is_structural(&paragraphs[para]) {
+        BoundaryAction::Proceed
+    } else if paragraphs[para - 1].runs.iter().all(|r| r.text.is_empty()) {
+        BoundaryAction::RemoveAbove
+    } else {
+        BoundaryAction::Nothing
+    }
+}
+
+/// Delete at the end of paragraph `para`: merges only with a next line of the
+/// same structural kind (same heading level, or both analytic/both body).
+pub fn delete_boundary(paragraphs: &[Paragraph], para: usize) -> BoundaryAction {
+    match paragraphs.get(para + 1) {
+        Some(next)
+            if (is_structural(&paragraphs[para]) || is_structural(next))
+                && (next.heading != paragraphs[para].heading
+                    || is_structural(next) != is_structural(&paragraphs[para])) =>
+        {
+            BoundaryAction::Nothing
+        }
+        _ => BoundaryAction::Proceed,
+    }
+}
+
+/// Re-indexes a set of folded paragraph indices after an insert or removal at `at`.
+pub fn remap_folds(folded: &HashSet<usize>, at: usize, inserted: bool) -> HashSet<usize> {
+    folded
+        .iter()
+        .filter_map(|&i| match (inserted, i >= at) {
+            (true, true) => Some(i + 1),
+            (false, true) if i == at => None,
+            (false, true) => Some(i - 1),
+            _ => Some(i),
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -2289,5 +2351,71 @@ mod tests {
         for (old, para) in original.iter().enumerate() {
             assert_eq!(p[moved.new_index(old)], *para, "paragraph {old}");
         }
+    }
+
+    #[test]
+    fn structural_means_heading_or_all_analytic() {
+        let mut tag = para(vec![run("T")]);
+        tag.heading = 4;
+        let mut a = run("A");
+        a.style = Some(CardStyle::Analytic);
+        assert!(is_structural(&tag));
+        assert!(is_structural(&para(vec![a.clone()])));
+        assert!(!is_structural(&para(vec![a, run("plain")])));
+        assert!(!is_structural(&para(vec![run("body")])));
+    }
+
+    #[test]
+    fn backspace_boundary_removes_an_empty_line_above_or_does_nothing() {
+        let mut tag = para(vec![run("Tag")]);
+        tag.heading = 4;
+        let body = para(vec![run("body")]);
+        let empty = para(vec![run("")]);
+        assert_eq!(
+            backspace_boundary(&[body.clone(), empty, tag.clone()], 2),
+            BoundaryAction::RemoveAbove
+        );
+        assert_eq!(
+            backspace_boundary(&[body.clone(), tag.clone()], 1),
+            BoundaryAction::Nothing
+        );
+        assert_eq!(
+            backspace_boundary(&[body.clone(), body.clone()], 1),
+            BoundaryAction::Proceed
+        );
+        assert_eq!(backspace_boundary(&[tag], 0), BoundaryAction::Proceed);
+    }
+
+    #[test]
+    fn delete_boundary_merges_only_same_style() {
+        let mut tag = para(vec![run("T")]);
+        tag.heading = 4;
+        let mut hat = para(vec![run("H")]);
+        hat.heading = 2;
+        let body = para(vec![run("b")]);
+        assert_eq!(
+            delete_boundary(&[tag.clone(), tag.clone()], 0),
+            BoundaryAction::Proceed
+        );
+        assert_eq!(
+            delete_boundary(&[tag.clone(), body.clone()], 0),
+            BoundaryAction::Nothing
+        );
+        assert_eq!(delete_boundary(&[tag, hat], 0), BoundaryAction::Nothing);
+        assert_eq!(
+            delete_boundary(&[body.clone(), body], 0),
+            BoundaryAction::Proceed
+        );
+    }
+
+    #[test]
+    fn remap_folds_follows_an_insert_and_a_removal() {
+        let folded: HashSet<usize> = [0, 3].into_iter().collect();
+        assert_eq!(remap_folds(&folded, 0, true), [1, 4].into_iter().collect());
+        assert_eq!(remap_folds(&folded, 1, false), [0, 2].into_iter().collect());
+        assert!(
+            remap_folds(&folded, 3, false).contains(&0)
+                && !remap_folds(&folded, 3, false).contains(&3)
+        );
     }
 }

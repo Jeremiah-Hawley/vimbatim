@@ -294,6 +294,9 @@ pub struct Tab {
     /// simplification — real Word can have several pending toggles at
     /// once (bold *and* italic), this can only have one.
     pub pending_format: Option<FormatOp>,
+    /// `content_version` right after an autocorrect conversion; Backspace at the
+    /// same version undoes the conversion instead of deleting a character.
+    pub autocorrect_version: Option<u64>,
     /// Byte offset into `content` where the cursor currently sits.
     /// Always points to a valid UTF-8 char boundary.
     pub cursor: usize,
@@ -527,6 +530,7 @@ impl Tab {
             document: DocumentBuffer::default(),
             docx_origin: None,
             pending_format: None,
+            autocorrect_version: None,
             cursor: 0,
             selection: None,
 
@@ -602,6 +606,7 @@ impl Tab {
             document: DocumentBuffer::default(),
             docx_origin: None,
             pending_format: None,
+            autocorrect_version: None,
             cursor: 0,
             selection: None,
 
@@ -867,6 +872,7 @@ pub struct UiState {
     pub invisibility_mode: bool,
     pub print_layout: bool,
     pub notifications: Vec<Notification>,
+    pub show_message_log: bool,
     /// Window-scoped keybind dispatch requested by an app effect.
     pub pending_keybinds: Vec<crate::keybinds::KeybindAction>,
 }
@@ -893,6 +899,7 @@ impl Default for UiState {
             invisibility_mode: false,
             print_layout: false,
             notifications: Vec::new(),
+            show_message_log: false,
             pending_keybinds: Vec::new(),
         }
     }
@@ -974,6 +981,8 @@ pub struct AppState {
     copied_file: Option<(PathBuf, bool)>,
     /// Trimmed words persisted separately in search_word_list.txt.
     search_word_list: Vec<String>,
+    /// Parsed `from -> to` autocorrect entries; the raw text lives in autocorrect.txt.
+    autocorrect_entries: Vec<(String, String)>,
     sidebar_mode: SidebarMode,
     recovery: RecoveryState,
     keybinds: crate::keybinds::Keybinds,
@@ -1605,6 +1614,11 @@ pub fn custom_theme_path() -> PathBuf {
 /// See `AppState.search_word_list` for why this isn't a settings.conf key.
 pub fn search_word_list_path() -> PathBuf {
     settings_conf_path().with_file_name("search_word_list.txt")
+}
+
+/// Where the autocorrect list lives: raw `from -> to` lines, beside settings.conf.
+pub fn autocorrect_list_path() -> PathBuf {
+    settings_conf_path().with_file_name("autocorrect.txt")
 }
 
 /// Reads the word list back. A missing file is the normal state before the

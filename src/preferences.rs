@@ -12,6 +12,10 @@ pub struct Preferences {
     pub analytic_color: String,
     pub spellcheck_enabled: bool,
     pub spellcheck_underline_color: String,
+    pub smart_quotes: bool,
+    pub curl_year_apostrophe: bool,
+    pub custom_dash: String,
+    pub auto_capitalize_tags: bool,
     pub line_spacing: f32,
     pub spreading_wpm: u32,
     pub speech_time_minutes: u16,
@@ -58,6 +62,10 @@ impl Default for Preferences {
             analytic_color: "0000ff".into(),
             spellcheck_enabled: true,
             spellcheck_underline_color: "red".into(),
+            smart_quotes: true,
+            curl_year_apostrophe: true,
+            custom_dash: "off".into(),
+            auto_capitalize_tags: false,
             line_spacing: 1.0,
             spreading_wpm: 300,
             speech_time_minutes: 9,
@@ -127,6 +135,10 @@ impl Preferences {
         p.spellcheck_enabled = bool("spellcheck", p.spellcheck_enabled);
         p.spellcheck_underline_color =
             string("spellcheck_underline_color", &p.spellcheck_underline_color);
+        p.smart_quotes = bool("smart_quotes", p.smart_quotes);
+        p.curl_year_apostrophe = bool("curl_year_apostrophe", p.curl_year_apostrophe);
+        p.custom_dash = string("custom_dash", &p.custom_dash);
+        p.auto_capitalize_tags = bool("auto_capitalize_tags", p.auto_capitalize_tags);
         p.line_spacing = values
             .get("line_spacing")
             .and_then(|v| v.parse().ok())
@@ -231,6 +243,16 @@ impl Preferences {
                 "spellcheck_underline_color",
                 self.spellcheck_underline_color.clone(),
             ),
+            ("smart_quotes", self.smart_quotes.to_string()),
+            (
+                "curl_year_apostrophe",
+                self.curl_year_apostrophe.to_string(),
+            ),
+            ("custom_dash", self.custom_dash.clone()),
+            (
+                "auto_capitalize_tags",
+                self.auto_capitalize_tags.to_string(),
+            ),
             ("line_spacing", self.line_spacing.to_string()),
             ("spreading_wpm", self.spreading_wpm.to_string()),
             ("speech_time_minutes", self.speech_time_minutes.to_string()),
@@ -275,5 +297,25 @@ mod tests {
         assert!(!p.paste_condense);
         assert!(p.custom_font_colors.is_empty());
         assert!(p.search_list_whole_words);
+    }
+
+    #[test]
+    fn typing_prefs_default_and_round_trip() {
+        let path =
+            std::env::temp_dir().join(format!("vimbatim-pref-{}-typing.conf", std::process::id()));
+        std::fs::write(&path, "").unwrap();
+        let mut p = Preferences::load(&path).unwrap();
+        assert!(p.smart_quotes && p.curl_year_apostrophe);
+        assert_eq!(p.custom_dash, "off");
+        assert!(!p.auto_capitalize_tags);
+        p.smart_quotes = false;
+        p.curl_year_apostrophe = false;
+        p.custom_dash = "em".into();
+        p.auto_capitalize_tags = true;
+        p.save(&path).unwrap();
+        let q = Preferences::load(&path).unwrap();
+        assert!(!q.smart_quotes && !q.curl_year_apostrophe && q.auto_capitalize_tags);
+        assert_eq!(q.custom_dash, "em");
+        std::fs::remove_file(&path).ok();
     }
 }

@@ -29,10 +29,10 @@ use crate::keybinds::{
     OpenFileAction, OpenFolderAction, OpenStatsAction, PasteAction, PasteSmartAction,
     PasteWithoutFormattingAction, PocketAction, PrevTabAction, ReadModeKey, RedoAction,
     RefreshFileTreeAction, ReopenClosedTabAction, SaveAction, SaveAsAction, SelectAllAction,
-    SelectSimilarFormattingAction, SendToSpeechAction, SendToSpeechEndAction, ShrinkAction,
-    StartTimerAction, SwitchActivePaneAction, TagAction, ToggleReadModeAction,
-    ToggleSettingsAction, ToggleSidebarAction, ToggleSidebarModeAction, UnderlineAction,
-    UndoAction, WikifiAction, ZoomInAction, ZoomOutAction, ZoomResetAction,
+    SelectSimilarFormattingAction, SendToSpeechAction, SendToSpeechEndAction,
+    ShowRecentMessagesAction, ShrinkAction, StartTimerAction, SwitchActivePaneAction, TagAction,
+    ToggleReadModeAction, ToggleSettingsAction, ToggleSidebarAction, ToggleSidebarModeAction,
+    UnderlineAction, UndoAction, WikifiAction, ZoomInAction, ZoomOutAction, ZoomResetAction,
 };
 use crate::recovery_prompt::RecoveryPrompt;
 use crate::settings_modal::SettingsModal;
@@ -1101,6 +1101,14 @@ impl MainWindow {
         });
 
         let s = state.clone();
+        cx.on_action(move |_: &ShowRecentMessagesAction, cx| {
+            s.update(cx, |st, cx| {
+                st.toggle_message_log();
+                cx.notify();
+            });
+        });
+
+        let s = state.clone();
         cx.on_action(move |_: &DeleteTagsAction, cx| {
             s.update(cx, |st, cx| {
                 st.delete_tags();
@@ -1202,6 +1210,20 @@ impl Render for MainWindow {
             .last()
             .cloned()
             .filter(|n| n.created_at.elapsed() < Duration::from_secs(5));
+        let message_log_open = self.state.read(cx).ui().show_message_log;
+        let message_log: Option<Vec<_>> = message_log_open.then(|| {
+            self.state
+                .read(cx)
+                .ui()
+                .notifications
+                .iter()
+                .rev()
+                .take(20)
+                .cloned()
+                .collect()
+        });
+        let toast_state = self.state.clone();
+        let log_state = self.state.clone();
         let p = self.state.read(cx).current_palette();
 
         let ctx_menu_state = self.state.clone();
@@ -1484,7 +1506,9 @@ impl Render for MainWindow {
             .when(has_recovery, |d| d.child(self.recovery_prompt.clone()))
             // ── Word count panel ────────────────────────────────────────────
             .when(word_count_visible, |d| d.child(self.word_count.clone()))
-            .when_some(notification, |d, notification| {
+            // ── Recent messages log ─────────────────────────────────────────
+            // Same spot as the toast, which it replaces while open.
+            .when_some(message_log, |d, log| {
                 d.child(
                     deferred(
                         div()
@@ -1496,17 +1520,68 @@ impl Render for MainWindow {
                             .justify_center()
                             .child(
                                 div()
+                                    .on_mouse_down_out(move |_ev: &MouseDownEvent, _window, cx| {
+                                        log_state.update(cx, |s, cx| {
+                                            s.toggle_message_log();
+                                            cx.notify();
+                                        });
+                                    })
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(4.0))
                                     .px(px(14.0))
                                     .py(px(10.0))
                                     .bg(rgb(p.sidebar))
                                     .border_1()
                                     .border_color(rgb(p.border))
                                     .text_color(rgb(p.text))
-                                    .child(notification.message),
+                                    .when(log.is_empty(), |d| d.child("No recent messages"))
+                                    .children(log.into_iter().map(|n| {
+                                        format!(
+                                            "{}s ago  {:?}  {}",
+                                            n.created_at.elapsed().as_secs(),
+                                            n.severity,
+                                            n.message
+                                        )
+                                    })),
                             ),
                     )
                     .with_priority(200),
                 )
             })
+            .when_some(
+                notification.filter(|_| !message_log_open),
+                |d, notification| {
+                    d.child(
+                        deferred(
+                            div()
+                                .absolute()
+                                .bottom(px(16.0))
+                                .left_0()
+                                .right_0()
+                                .flex()
+                                .justify_center()
+                                .child(
+                                    div()
+                                        .on_mouse_down(MouseButton::Left, move |_, _window, cx| {
+                                            cx.stop_propagation();
+                                            toast_state.update(cx, |s, cx| {
+                                                s.toggle_message_log();
+                                                cx.notify();
+                                            });
+                                        })
+                                        .px(px(14.0))
+                                        .py(px(10.0))
+                                        .bg(rgb(p.sidebar))
+                                        .border_1()
+                                        .border_color(rgb(p.border))
+                                        .text_color(rgb(p.text))
+                                        .child(notification.message),
+                                ),
+                        )
+                        .with_priority(200),
+                    )
+                },
+            )
     }
 }

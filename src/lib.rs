@@ -17,6 +17,7 @@ pub mod testing {
 mod ai;
 mod app_toolbar;
 mod auto_scroll;
+mod autocorrect;
 mod case_converter;
 mod close_confirm;
 mod color_picker;
