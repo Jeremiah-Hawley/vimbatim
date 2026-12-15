@@ -21,17 +21,18 @@ use crate::find_bar::FindBarView;
 use crate::font_import_modal::FontImportModal;
 use crate::formatting_ribbon::FormattingRibbon;
 use crate::keybinds::{
-    read_mode_key, AnalyticAction, BlockAction, BoldAction, CiteAction, CiteFromLinkAction,
-    ClearFormattingAction, CloseTabAction, CommandPaletteAction, CondenseAction, CopyAction,
-    CutAction, DeleteTagsAction, EmphasisAction, FindAction, FindReplaceAction, HatAction,
-    HighlightAction, ItalicAction, NewFileAction, NewTabAction, NextTabAction, OpenFileAction,
-    OpenFolderAction, OpenStatsAction, PasteAction, PasteSmartAction, PasteWithoutFormattingAction,
-    PocketAction, PrevTabAction, ReadModeKey, RedoAction, RefreshFileTreeAction,
-    ReopenClosedTabAction, SaveAction, SaveAsAction, SelectAllAction,
-    SelectSimilarFormattingAction, ShrinkAction, StartTimerAction, SwitchActivePaneAction,
-    TagAction, ToggleReadModeAction, ToggleSettingsAction, ToggleSidebarAction,
-    ToggleSidebarModeAction, UnderlineAction, UndoAction, WikifiAction, ZoomInAction,
-    ZoomOutAction, ZoomResetAction,
+    read_mode_key, AnalyticAction, ArrangeSpeechDocAction, BlockAction, BoldAction, CiteAction,
+    CiteFromLinkAction, ClearFormattingAction, CloseTabAction, CommandPaletteAction,
+    CondenseAction, CopyAction, CutAction, DeleteHeadingAction, DeleteTagsAction, EmphasisAction,
+    FindAction, FindReplaceAction, HatAction, HighlightAction, ItalicAction, MarkSpeechDocAction,
+    MoveSectionToBottomAction, NewFileAction, NewSpeechDocAction, NewTabAction, NextTabAction,
+    OpenFileAction, OpenFolderAction, OpenStatsAction, PasteAction, PasteSmartAction,
+    PasteWithoutFormattingAction, PocketAction, PrevTabAction, ReadModeKey, RedoAction,
+    RefreshFileTreeAction, ReopenClosedTabAction, SaveAction, SaveAsAction, SelectAllAction,
+    SelectSimilarFormattingAction, SendToSpeechAction, SendToSpeechEndAction, ShrinkAction,
+    StartTimerAction, SwitchActivePaneAction, TagAction, ToggleReadModeAction,
+    ToggleSettingsAction, ToggleSidebarAction, ToggleSidebarModeAction, UnderlineAction,
+    UndoAction, WikifiAction, ZoomInAction, ZoomOutAction, ZoomResetAction,
 };
 use crate::recovery_prompt::RecoveryPrompt;
 use crate::settings_modal::SettingsModal;
@@ -333,7 +334,8 @@ impl MainWindow {
                     });
                 }
                 effect @ (crate::app::command::AppEffect::ReportError(_)
-                | crate::app::command::AppEffect::ShowError(_)) => {
+                | crate::app::command::AppEffect::ShowError(_)
+                | crate::app::command::AppEffect::ShowInfo(_)) => {
                     state.update(cx, |st, cx| {
                         st.apply_effect(effect);
                         cx.notify();
@@ -1038,6 +1040,62 @@ impl MainWindow {
                 st.dispatch(crate::app::command::AppCommand::ApplyFormatting(
                     FormatOp::Highlight(Some(color)),
                 ));
+                cx.notify();
+            });
+        });
+
+        let s = state.clone();
+        cx.on_action(move |_: &SendToSpeechAction, cx| {
+            s.update(cx, |st, cx| {
+                st.send_to_speech(false);
+                cx.notify();
+            });
+        });
+
+        let s = state.clone();
+        cx.on_action(move |_: &SendToSpeechEndAction, cx| {
+            s.update(cx, |st, cx| {
+                st.send_to_speech(true);
+                cx.notify();
+            });
+        });
+
+        let s = state.clone();
+        cx.on_action(move |_: &MarkSpeechDocAction, cx| {
+            s.update(cx, |st, cx| {
+                st.mark_speech_doc();
+                cx.notify();
+            });
+        });
+
+        let s = state.clone();
+        cx.on_action(move |_: &NewSpeechDocAction, cx| {
+            s.update(cx, |st, cx| {
+                st.new_speech_doc();
+                cx.notify();
+            });
+        });
+
+        let s = state.clone();
+        cx.on_action(move |_: &ArrangeSpeechDocAction, cx| {
+            s.update(cx, |st, cx| {
+                st.arrange_speech_doc();
+                cx.notify();
+            });
+        });
+
+        let s = state.clone();
+        cx.on_action(move |_: &MoveSectionToBottomAction, cx| {
+            s.update(cx, |st, cx| {
+                st.move_section_to_bottom();
+                cx.notify();
+            });
+        });
+
+        let s = state.clone();
+        cx.on_action(move |_: &DeleteHeadingAction, cx| {
+            s.update(cx, |st, cx| {
+                st.delete_heading();
                 cx.notify();
             });
         });

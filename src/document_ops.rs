@@ -95,6 +95,24 @@ pub fn section_end(paragraphs: &[Paragraph], heading: usize) -> Option<usize> {
     )
 }
 
+/// Index of the nearest paragraph at or above `para` whose `heading` is in
+/// `1..=4` (Pocket through Tag), or `None`.
+pub fn heading_at_or_above(paragraphs: &[Paragraph], para: usize) -> Option<usize> {
+    let last = paragraphs.len().checked_sub(1)?;
+    (0..=para.min(last))
+        .rev()
+        .find(|&i| (1..=4).contains(&paragraphs[i].heading))
+}
+
+/// True if any run of any paragraph has text. Run on the parsed file, not
+/// the buffer, so a buffer undone back to empty still counts saved text.
+pub fn has_any_text(paragraphs: &[Paragraph]) -> bool {
+    paragraphs
+        .iter()
+        .flat_map(|p| &p.runs)
+        .any(|r| !r.text.is_empty())
+}
+
 /// What `move_section` did: the `len` paragraphs starting at `from` now
 /// start at `to`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -692,6 +710,68 @@ pub fn paragraph_attrs_in_range(
     attrs
 }
 
+/// True when there is exactly one paragraph and it has no text.
+pub fn is_blank_document(paragraphs: &[Paragraph]) -> bool {
+    matches!(paragraphs, [p] if p.runs.iter().all(|r| r.text.is_empty()))
+}
+
+/// Paragraph index a paste or insert at byte `offset` should target: the
+/// offset's own paragraph when it sits at that paragraph's start, otherwise
+/// the one after it. Empty slice gives 0.
+pub fn insert_index_for_offset(paragraphs: &[Paragraph], offset: usize) -> usize {
+    if paragraphs.is_empty() {
+        return 0;
+    }
+    let (p, run, ch) = resolve_position(paragraphs, offset);
+    let local: usize = paragraphs[p].runs[..run]
+        .iter()
+        .map(|r| r.text.len())
+        .sum::<usize>()
+        + ch;
+    if local == 0 {
+        p
+    } else {
+        p + 1
+    }
+}
+
+/// The paragraphs that byte range `[start, end)` covers, formatting kept.
+/// A range inside one paragraph yields one default-styled paragraph, so
+/// selecting words of a tag does not copy the tag's style.
+pub fn paragraphs_in_range(paragraphs: &[Paragraph], start: usize, end: usize) -> Vec<Paragraph> {
+    let mut groups: Vec<Vec<Run>> = vec![vec![]];
+    for run in runs_in_range(paragraphs, start, end) {
+        if run.text == "\n" {
+            groups.push(vec![]);
+        } else {
+            groups.last_mut().unwrap().push(run);
+        }
+    }
+    let one = groups.len() == 1;
+    let attrs = paragraph_attrs_in_range(paragraphs, start, end);
+    groups
+        .into_iter()
+        .enumerate()
+        .map(|(i, runs)| {
+            let runs = if runs.is_empty() {
+                vec![Run::default()]
+            } else {
+                runs
+            };
+            let (heading, alignment) = match one {
+                true => (0, Alignment::default()),
+                false => attrs.get(i).copied().unwrap_or_default(),
+            };
+            Paragraph {
+                runs,
+                heading,
+                alignment,
+                ..Default::default()
+            }
+        })
+        .collect()
+}
+
 /// Restores paragraph-level formatting over the `spanned` paragraphs a paste
 /// just wrote, starting at `first_para`.
 ///
@@ -972,6 +1052,77 @@ pub(crate) fn apply_format_op(run: &mut Run, op: &FormatOp) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn has_any_text_checks_every_run() {
+        let p = |t: &str| Paragraph {
+            runs: vec![Run {
+                text: t.into(),
+                ..Run::default()
+            }],
+            ..Paragraph::default()
+        };
+        assert!(!has_any_text(&[p(""), p("")]));
+        assert!(has_any_text(&[p(""), p("x")]));
+    }
+
+    #[test]
+    fn is_blank_document_means_one_empty_paragraph() {
+        assert!(is_blank_document(&[para(vec![run("")])]));
+        assert!(!is_blank_document(&[para(vec![run("a")])]));
+        assert!(!is_blank_document(&[
+            para(vec![run("")]),
+            para(vec![run("")])
+        ]));
+    }
+
+    #[test]
+    fn insert_index_is_before_when_at_paragraph_start_else_after() {
+        let paras = vec![para(vec![run("one")]), para(vec![run("two")])];
+        assert_eq!(insert_index_for_offset(&paras, 0), 0);
+        assert_eq!(insert_index_for_offset(&paras, 2), 1); // middle of "one"
+        assert_eq!(insert_index_for_offset(&paras, 4), 1); // start of "two"
+        assert_eq!(insert_index_for_offset(&paras, 6), 2); // middle of "two"
+    }
+
+    #[test]
+    fn paragraphs_in_range_keeps_run_formatting_in_one_paragraph() {
+        let mut b = run("bold");
+        b.bold = true;
+        let paras = vec![para(vec![run("ab"), b, run("cd")])];
+        let out = paragraphs_in_range(&paras, 1, 7); // "b" + "bold" + "c"
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].heading, 0);
+        let texts: Vec<_> = out[0]
+            .runs
+            .iter()
+            .map(|r| (r.text.as_str(), r.bold))
+            .collect();
+        assert_eq!(texts, [("b", false), ("bold", true), ("c", false)]);
+    }
+
+    #[test]
+    fn paragraphs_in_range_across_paragraphs_keeps_headings() {
+        let mut tag = para(vec![run("T1")]);
+        tag.heading = 4;
+        let paras = vec![tag, para(vec![run("b1")])];
+        let out = paragraphs_in_range(&paras, 0, 5); // "T1\nb1"
+        assert_eq!(out.len(), 2);
+        assert_eq!((out[0].heading, out[1].heading), (4, 0));
+        assert_eq!(out[1].runs[0].text, "b1");
+    }
+
+    #[test]
+    fn heading_at_or_above_finds_the_nearest_heading() {
+        let mut tag = para(vec![run("T")]);
+        tag.heading = 4;
+        let paras = vec![para(vec![run("intro")]), tag, para(vec![run("body")])];
+        assert_eq!(heading_at_or_above(&paras, 0), None);
+        assert_eq!(heading_at_or_above(&paras, 1), Some(1));
+        assert_eq!(heading_at_or_above(&paras, 2), Some(1));
+        assert_eq!(heading_at_or_above(&paras, 99), Some(1)); // clamped
+        assert_eq!(heading_at_or_above(&[], 0), None);
+    }
+
     use super::*;
     use crate::docx_parser::{CardStyle, ListItem, ListKind, Run};
 

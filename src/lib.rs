@@ -38,6 +38,7 @@ mod recovery;
 mod recovery_prompt;
 mod rich_clipboard;
 mod settings_modal;
+mod speech_doc;
 mod spellcheck;
 mod state;
 mod tab_bar;

@@ -282,6 +282,8 @@ pub struct Tab {
     /// True once the user has dismissed this tab's warning strip. View-level UI
     /// state, same as every other per-tab boolean already in this struct.
     pub banner_dismissed: bool,
+    /// Made by "New File" and not yet opened-and-edited: closing it empty deletes it.
+    pub created_empty: bool,
     /// A formatting toggle (spec 7) armed with no active selection, per
     /// spec 7's own intro: "or (if no selection) toggles the property for
     /// subsequent typing". Consumed by `insert_char`, which applies it to
@@ -552,6 +554,7 @@ impl Tab {
             has_unsupported_blocks: false,
             opened_detached: false,
             banner_dismissed: false,
+            created_empty: false,
         }
     }
 
@@ -626,6 +629,7 @@ impl Tab {
             has_unsupported_blocks: false,
             opened_detached: false,
             banner_dismissed: false,
+            created_empty: false,
         }
     }
 }
@@ -824,6 +828,7 @@ pub struct RecoveryState {
 pub enum NotificationSeverity {
     Error,
     Warning,
+    Info,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -952,6 +957,8 @@ pub struct WorkspaceState {
     pub primary_tab_id: Option<TabId>,
     pub split_ratio: f32,
     pub split_dragging: bool,
+    /// Explicitly marked speech doc (`speech_tab_id` falls back to a title match).
+    pub speech_tab: Option<TabId>,
 }
 
 /// The shared application state, owned as a GPUI Model and read/written by all views.

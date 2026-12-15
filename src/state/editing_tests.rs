@@ -457,6 +457,7 @@ pub(crate) fn make_state(
                 has_unsupported_blocks: false,
                 opened_detached: false,
                 banner_dismissed: false,
+                created_empty: false,
             }],
             active_tab: 0,
             pending_focus_editor: None,
@@ -470,6 +471,7 @@ pub(crate) fn make_state(
             primary_tab_id: None,
             split_ratio: 0.5,
             split_dragging: false,
+            speech_tab: None,
         },
         ui: UiState::default(),
         global_vim: GlobalVimState {
@@ -12959,4 +12961,358 @@ fn ai_undo_snapshots_respect_the_size_aware_cap_and_clear_redo() {
         .unwrap();
     assert!(state.workspace.tabs[0].document.undo_stack.len() <= 200);
     assert!(state.workspace.tabs[0].document.redo_stack.is_empty());
+}
+
+#[test]
+fn cursor_heading_finds_the_nearest_heading_above() {
+    let paras = vec![para_plain("intro"), tag_para("Tag"), para_plain("body")];
+    let mut s = make_state_with_paragraphs(paras, 0);
+    assert_eq!(s.cursor_heading(), None); // above the first heading
+    s.workspace.tabs[0].cursor = "intro\nTag\nbo".len();
+    assert_eq!(s.cursor_heading(), Some(1));
+    s.workspace.tabs[0].cursor = "intro\n".len();
+    assert_eq!(s.cursor_heading(), Some(1)); // on the heading itself
+}
+
+#[test]
+fn info_messages_are_info_severity() {
+    let mut s = make_state("", 0, None);
+    s.info("Sent");
+    let n = s.ui.notifications.last().unwrap();
+    assert_eq!(
+        (n.severity, n.message.as_str()),
+        (NotificationSeverity::Info, "Sent")
+    );
+}
+
+#[test]
+fn show_info_effect_pushes_an_info_notification() {
+    let mut s = make_state("", 0, None);
+    s.apply_effect(crate::app::command::AppEffect::ShowInfo("hi".into()));
+    assert_eq!(
+        s.ui.notifications.last().unwrap().severity,
+        NotificationSeverity::Info
+    );
+}
+
+#[test]
+fn insert_into_another_tab_is_one_undo_step_there() {
+    let mut s = make_state("a\nb", 0, None);
+    let other = s.push_empty_tab();
+    assert!(s.insert_paragraphs_into(other, 0, vec![para_plain("x"), para_plain("y")]));
+    let i = s.tab_index(other).unwrap();
+    assert_eq!(s.workspace.tabs[i].document.content(), "x\ny"); // blank target is replaced
+    assert_eq!(s.workspace.tabs[0].document.content(), "a\nb"); // source untouched
+    assert!(s.workspace.tabs[i].document.is_modified);
+    s.workspace.active_tab = i;
+    s.undo();
+    assert_eq!(s.workspace.tabs[i].document.content(), "");
+}
+
+#[test]
+fn insert_into_a_non_blank_tab_moves_its_cursor_down() {
+    let mut s = make_state("a\nb", 2, None); // cursor at the start of "b"
+    let id = s.workspace.tabs[0].id;
+    assert!(s.insert_paragraphs_into(id, 1, vec![para_plain("x")]));
+    assert_eq!(s.workspace.tabs[0].document.content(), "a\nx\nb");
+    assert_eq!(s.workspace.tabs[0].cursor, 4); // still on "b"
+}
+
+#[test]
+fn insert_into_a_missing_tab_or_with_nothing_returns_false() {
+    let mut s = make_state("a", 0, None);
+    assert!(!s.insert_paragraphs_into(TabId(99), 0, vec![para_plain("x")]));
+    let id = s.workspace.tabs[0].id;
+    assert!(!s.insert_paragraphs_into(id, 0, vec![]));
+    assert!(!s.insert_paragraphs_into(id, 5, vec![para_plain("x")])); // past the end
+}
+
+#[test]
+fn cursor_insert_index_uses_the_nearest_paragraph_boundary() {
+    let mut s = make_state("one\ntwo", 0, None);
+    let id = s.workspace.tabs[0].id;
+    assert_eq!(s.cursor_insert_index(id), 0); // start of "one"
+    s.workspace.tabs[0].cursor = 2; // middle of "one"
+    assert_eq!(s.cursor_insert_index(id), 1);
+}
+
+#[test]
+fn copy_source_is_the_selection_or_the_current_section() {
+    let paras = vec![
+        tag_para("T1"),
+        para_plain("b1"),
+        tag_para("T2"),
+        para_plain("b2"),
+    ];
+    let mut s = make_state_with_paragraphs(paras, "T1\nb".len());
+    let sent = s.copy_source().unwrap();
+    let texts: Vec<String> = sent.iter().map(crate::ai::doc_text::plain).collect();
+    assert_eq!(texts, ["T1", "b1"]);
+    assert_eq!(sent[0].heading, 4);
+    s.workspace.tabs[0].selection = Some((1, 2)); // "1" of "T1"
+    let sel = s.copy_source().unwrap();
+    assert_eq!(crate::ai::doc_text::plain(&sel[0]), "1");
+    // Part of a tag goes as one plain paragraph, not a tag.
+    assert_eq!((sel.len(), sel[0].heading), (1, 0));
+}
+
+#[test]
+fn copy_source_keeps_run_formatting_in_a_partial_selection() {
+    let marked = Paragraph {
+        runs: vec![
+            Run {
+                text: "plain ".into(),
+                ..Default::default()
+            },
+            Run {
+                text: "under".into(),
+                underline: true,
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    let mut s = make_state_with_paragraphs(vec![tag_para("T"), marked], 0);
+    let body = "T\n".len();
+    s.workspace.tabs[0].selection = Some((body + 3, body + 8)); // "in un"
+    let sel = s.copy_source().unwrap();
+    let runs: Vec<(&str, bool)> = sel[0]
+        .runs
+        .iter()
+        .map(|r| (r.text.as_str(), r.underline))
+        .collect();
+    assert_eq!(runs, [("in ", false), ("un", true)]);
+}
+
+#[test]
+fn copy_source_is_none_above_the_first_heading() {
+    let s = make_state_with_paragraphs(vec![para_plain("intro"), tag_para("T")], 1);
+    assert!(s.copy_source().is_none());
+}
+
+#[test]
+fn speech_doc_falls_back_to_the_newest_tab_named_speech() {
+    let mut s = make_state("", 0, None);
+    let a = s.push_empty_tab();
+    let b = s.push_empty_tab();
+    s.workspace.tabs[1].title = "Speech 1AC".into();
+    s.workspace.tabs[2].title = "speech 2AC".into();
+    assert_eq!(s.speech_tab_id(), Some(b));
+    s.workspace.speech_tab = Some(a);
+    assert_eq!(s.speech_tab_id(), Some(a)); // explicit mark wins
+    s.close_tab(1);
+    assert_eq!(s.speech_tab_id(), Some(b)); // a closed mark is ignored
+}
+
+#[test]
+fn mark_speech_doc_toggles_the_active_tab() {
+    let mut s = make_state("", 0, None);
+    let id = s.workspace.tabs[0].id;
+    s.mark_speech_doc();
+    assert_eq!(s.workspace.speech_tab, Some(id));
+    s.mark_speech_doc();
+    assert_eq!(s.workspace.speech_tab, None);
+}
+
+#[test]
+fn send_to_speech_copies_the_card_and_leaves_the_source_alone() {
+    let paras = vec![tag_para("T1"), para_plain("b1")];
+    let mut s = make_state_with_paragraphs(paras, 1);
+    let sp = s.push_empty_tab();
+    s.workspace.speech_tab = Some(sp);
+    s.send_to_speech(false);
+    let i = s.tab_index(sp).unwrap();
+    assert_eq!(s.workspace.tabs[i].document.content(), "T1\nb1");
+    assert_eq!(s.workspace.tabs[i].document.paragraphs()[0].heading, 4);
+    assert_eq!(s.workspace.tabs[0].document.content(), "T1\nb1");
+    assert_eq!(s.workspace.active_tab, 0); // focus stays in the source
+}
+
+#[test]
+fn send_to_end_appends_without_moving_the_speech_cursor() {
+    let mut s = make_state_with_paragraphs(vec![tag_para("T1"), para_plain("b1")], 1);
+    let sp = s.push_empty_tab();
+    let i = s.tab_index(sp).unwrap();
+    s.workspace.tabs[i]
+        .document
+        .replace_paragraphs(vec![para_plain("x"), para_plain("y")]);
+    s.workspace.speech_tab = Some(sp);
+    s.send_to_speech(true);
+    assert_eq!(s.workspace.tabs[i].document.content(), "x\ny\nT1\nb1");
+    assert_eq!(s.workspace.tabs[i].cursor, 0);
+}
+
+#[test]
+fn send_to_the_cursor_inserts_before_the_paragraph_when_at_its_start() {
+    let mut s = make_state_with_paragraphs(vec![tag_para("T1")], 0);
+    let sp = s.push_empty_tab();
+    let i = s.tab_index(sp).unwrap();
+    s.workspace.tabs[i]
+        .document
+        .replace_paragraphs(vec![para_plain("x"), para_plain("y")]);
+    s.workspace.tabs[i].cursor = 2; // start of "y"
+    s.workspace.speech_tab = Some(sp);
+    s.send_to_speech(false);
+    assert_eq!(s.workspace.tabs[i].document.content(), "x\nT1\ny");
+}
+
+#[test]
+fn send_with_no_speech_doc_creates_one_and_says_so() {
+    let mut s = make_state_with_paragraphs(vec![tag_para("T")], 0);
+    s.send_to_speech(false);
+    let id = s.speech_tab_id().unwrap();
+    let i = s.tab_index(id).unwrap();
+    assert_eq!(s.workspace.tabs[i].title, "Speech");
+    assert_eq!(s.workspace.tabs[i].document.content(), "T");
+    assert!(s
+        .ui
+        .notifications
+        .iter()
+        .any(|n| n.severity == NotificationSeverity::Info));
+}
+
+#[test]
+fn send_inside_the_speech_doc_inserts_a_red_marker_not_a_copy() {
+    let mut s = make_state("card text", 4, None);
+    s.workspace.speech_tab = Some(s.workspace.tabs[0].id);
+    s.send_to_speech(false);
+    let content = s.workspace.tabs[0].document.content();
+    assert!(content.contains("~ Marked "), "got {content}");
+    assert_eq!(s.workspace.tabs.len(), 1); // never sends the doc into itself
+}
+
+#[test]
+fn reading_marker_is_a_red_run_and_one_undo_step() {
+    let mut s = make_state("card text", 4, None);
+    s.insert_reading_marker("07:32");
+    let p = &s.workspace.tabs[0].document.paragraphs()[0];
+    let m = p
+        .runs
+        .iter()
+        .find(|r| r.text == "~ Marked 07:32 ~ ")
+        .unwrap();
+    assert_eq!((m.color.as_deref(), m.size), (Some("FF0000"), 32));
+    let after = p.runs.iter().find(|r| r.text == " text").unwrap();
+    assert_eq!(after.color, None); // text after the marker is not red
+    s.undo();
+    assert_eq!(s.workspace.tabs[0].document.content(), "card text");
+}
+
+#[test]
+fn arrange_puts_the_speech_doc_in_the_right_pane() {
+    let mut s = make_state("a", 0, None);
+    let sp = s.push_empty_tab();
+    s.workspace.speech_tab = Some(sp);
+    s.arrange_speech_doc();
+    assert!(s.workspace.split_view);
+    assert_eq!(s.workspace.secondary_tab_id, Some(sp));
+    assert_eq!(s.workspace.primary_tab_id, Some(TabId(0)));
+    assert_eq!(s.workspace.tabs.len(), 2); // no blank tab added
+}
+
+#[test]
+fn arrange_without_a_speech_doc_says_so_and_does_not_split() {
+    let mut s = make_state("a", 0, None);
+    s.arrange_speech_doc();
+    assert!(!s.workspace.split_view);
+    assert!(s
+        .ui
+        .notifications
+        .iter()
+        .any(|n| n.severity == NotificationSeverity::Info));
+}
+
+#[test]
+fn delete_heading_removes_the_cursor_section_in_one_undo() {
+    let paras = vec![tag_para("T1"), para_plain("b1"), tag_para("T2")];
+    let mut s = make_state_with_paragraphs(paras, "T1\nb".len());
+    s.delete_heading();
+    assert_eq!(s.workspace.tabs[0].document.content(), "T2");
+    s.undo();
+    assert_eq!(s.workspace.tabs[0].document.content(), "T1\nb1\nT2");
+}
+
+#[test]
+fn move_section_to_bottom_puts_it_last_and_restores_the_cursor_to_where_it_began() {
+    let paras = vec![
+        tag_para("T1"),
+        para_plain("b1"),
+        tag_para("T2"),
+        para_plain("b2"),
+    ];
+    let mut s = make_state_with_paragraphs(paras, "T1\nb".len());
+    s.move_section_to_bottom();
+    assert_eq!(s.workspace.tabs[0].document.content(), "T2\nb2\nT1\nb1");
+    assert_eq!(s.workspace.tabs[0].cursor, 0); // where the moved section used to start
+    s.undo();
+    assert_eq!(s.workspace.tabs[0].document.content(), "T1\nb1\nT2\nb2");
+}
+
+#[test]
+fn heading_commands_are_noops_with_no_heading_above_the_cursor() {
+    let mut s = make_state_with_paragraphs(vec![para_plain("intro"), tag_para("T")], 2);
+    s.delete_heading();
+    s.move_section_to_bottom();
+    assert_eq!(s.workspace.tabs[0].document.content(), "intro\nT");
+    assert!(s.workspace.tabs[0].document.undo_stack.is_empty());
+}
+
+#[test]
+fn closing_an_untouched_new_file_deletes_it() {
+    let dir = temp_test_dir("m10_untouched");
+    let mut s = make_state("", 0, None);
+    s.create_new_docx_in(&dir).unwrap();
+    let path = s.workspace.tabs[0].file_path.clone().unwrap();
+    assert!(path.exists());
+    s.new_tab();
+    s.close_tab(0);
+    assert!(!path.exists());
+    // Nothing left to reopen.
+    assert!(!s.workspace.closed_tabs.contains(&path));
+}
+
+#[test]
+fn closing_a_new_file_that_was_typed_in_keeps_it() {
+    let dir = temp_test_dir("m10_typed");
+    let mut s = make_state("", 0, None);
+    s.create_new_docx_in(&dir).unwrap();
+    let path = s.workspace.tabs[0].file_path.clone().unwrap();
+    s.insert_char('x');
+    s.new_tab();
+    s.close_tab(0);
+    assert!(path.exists());
+}
+
+#[test]
+fn typed_then_undone_to_empty_but_saved_keeps_it() {
+    let dir = temp_test_dir("m10_saved");
+    let mut s = make_state("", 0, None);
+    s.create_new_docx_in(&dir).unwrap();
+    let path = s.workspace.tabs[0].file_path.clone().unwrap();
+    // Simulate a save that put text on disk while the buffer is empty again.
+    create_new_docx(&[para_plain("saved")], &path, s.new_doc_style()).unwrap();
+    s.new_tab();
+    s.close_tab(0);
+    assert!(path.exists());
+}
+
+#[test]
+fn closing_an_opened_existing_empty_file_does_not_delete_it() {
+    let dir = temp_test_dir("m10_existing");
+    let mut s = make_state("", 0, None);
+    let path = dir.join("existing_empty.docx");
+    create_new_docx(&default_paragraphs(), &path, s.new_doc_style()).unwrap();
+    s.open_file(path.clone());
+    s.new_tab();
+    s.close_tab(0);
+    assert!(path.exists()); // only files this app just created are candidates
+}
+
+#[test]
+fn is_speech_tab_is_true_only_for_the_speech_doc() {
+    let mut s = make_state("", 0, None);
+    let sp = s.push_empty_tab();
+    s.workspace.speech_tab = Some(sp);
+    assert!(s.is_speech_tab(sp));
+    assert!(!s.is_speech_tab(s.workspace.tabs[0].id));
 }

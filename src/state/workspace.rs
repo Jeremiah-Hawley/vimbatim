@@ -84,6 +84,115 @@ impl AppState {
         self.workspace.pending_focus_editor = Some(self.workspace.focused_pane);
     }
 
+    /// The speech doc: the marked tab if open, else the newest tab titled "speech".
+    pub fn speech_tab_id(&self) -> Option<TabId> {
+        let tabs: Vec<_> = self
+            .workspace
+            .tabs
+            .iter()
+            .map(|t| (t.id, t.title.as_str()))
+            .collect();
+        crate::speech_doc::pick_speech_tab(&tabs, self.workspace.speech_tab)
+    }
+
+    pub fn is_speech_tab(&self, id: TabId) -> bool {
+        self.speech_tab_id() == Some(id)
+    }
+
+    /// Shows the speech doc in the right pane beside the active tab.
+    pub fn arrange_speech_doc(&mut self) {
+        let Some(sp) = self.speech_tab_id() else {
+            return self.info("No speech doc yet");
+        };
+        let Some(active) = self
+            .workspace
+            .tabs
+            .get(self.workspace.active_tab)
+            .map(|t| t.id)
+        else {
+            return;
+        };
+        if sp == active {
+            return self.info("The speech doc is already the active tab");
+        }
+        self.workspace.primary_tab_id = Some(active);
+        self.workspace.secondary_tab_id = Some(sp);
+        self.workspace.split_view = true;
+    }
+
+    /// Toggles the active tab as the marked speech doc.
+    pub fn mark_speech_doc(&mut self) {
+        let Some(id) = self
+            .workspace
+            .tabs
+            .get(self.workspace.active_tab)
+            .map(|t| t.id)
+        else {
+            return;
+        };
+        self.workspace.speech_tab = (self.workspace.speech_tab != Some(id)).then_some(id);
+    }
+
+    /// Opens a blank tab titled "Speech", marks it, and shows it.
+    pub fn new_speech_doc(&mut self) {
+        self.new_tab();
+        let t = self.workspace.tabs.last_mut().unwrap();
+        t.title = "Speech".into();
+        self.workspace.speech_tab = Some(t.id);
+    }
+
+    /// Sends the selection or current section to the speech doc (at its
+    /// cursor, or its end). Inside the speech doc it drops a reading marker.
+    pub fn send_to_speech(&mut self, at_end: bool) {
+        let active = self
+            .workspace
+            .tabs
+            .get(self.workspace.active_tab)
+            .map(|t| t.id);
+        let sp = self.speech_tab_id();
+        if sp.is_some() && sp == active {
+            let now = jiff::Zoned::now().strftime("%H:%M").to_string();
+            return self.insert_reading_marker(&now);
+        }
+        let Some(paras) = self.copy_source() else {
+            return self.info("Put the cursor in a card first");
+        };
+        let sp = sp.unwrap_or_else(|| {
+            let id = self.push_empty_tab();
+            self.workspace.tabs.last_mut().unwrap().title = "Speech".into();
+            self.workspace.speech_tab = Some(id);
+            id
+        });
+        let Some(i) = self.tab_index(sp) else { return };
+        let at = if at_end {
+            self.workspace.tabs[i].document.paragraphs().len()
+        } else {
+            self.cursor_insert_index(sp)
+        };
+        if self.insert_paragraphs_into(sp, at, paras) {
+            let title = self.workspace.tabs[i].title.clone();
+            self.info(format!("Sent to {title}"));
+        }
+    }
+
+    /// Inserts a red "~ Marked HH:MM ~ " run at the cursor as one undo step.
+    pub fn insert_reading_marker(&mut self, time: &str) {
+        if self.workspace.tabs.get(self.workspace.active_tab).is_none() {
+            return;
+        }
+        self.push_undo_snapshot();
+        let text = crate::speech_doc::marker_text(time);
+        let tab = &mut self.workspace.tabs[self.workspace.active_tab];
+        crate::document_ops::buffer_insert_str_with_runs(
+            &mut tab.document,
+            tab.cursor,
+            &text,
+            &[crate::speech_doc::marker_run(time)],
+        );
+        tab.cursor += text.len();
+        tab.document.is_modified = true;
+    }
+
     /// Appends a blank tab and returns its stable id, without touching focus
     /// or `active_tab`. Shared by `new_tab` and `open_split`, which then do
     /// their own focusing — the two differ only in which pane ends up on it.
@@ -558,6 +667,21 @@ impl AppState {
             .and_then(|t| t.file_path.clone())
         {
             self.workspace.closed_tabs.push(path);
+        }
+        // M10: a file "New File" just made, never typed in, is removed. The
+        // file on disk must also be empty (a save may have outlived an undo).
+        if let Some(t) = self.workspace.tabs.get(idx).filter(|t| t.created_empty) {
+            let path = t.file_path.clone();
+            let untouched = !crate::document_ops::has_any_text(t.document.paragraphs());
+            if let Some(path) = path.filter(|_| untouched) {
+                if crate::docx_parser::parse_docx(&path)
+                    .is_ok_and(|(p, _)| !crate::document_ops::has_any_text(&p))
+                {
+                    let _ = std::fs::remove_file(&path);
+                    self.workspace.closed_tabs.retain(|p| p != &path);
+                    self.refresh_file_tree();
+                }
+            }
         }
         self.workspace.tabs.remove(idx);
 
@@ -1150,7 +1274,15 @@ impl AppState {
             &self.new_doc_style(),
         )?;
         self.refresh_file_tree();
-        self.open_file(path);
+        self.open_file(path.clone());
+        if let Some(t) = self
+            .workspace
+            .tabs
+            .iter_mut()
+            .find(|t| t.file_path.as_ref() == Some(&path))
+        {
+            t.created_empty = true;
+        }
         Ok(())
     }
 

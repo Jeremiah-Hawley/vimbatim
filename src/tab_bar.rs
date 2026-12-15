@@ -474,6 +474,7 @@ impl Render for TabBar {
         // split a document lives in — it is not `active_tab` unless that pane
         // also has focus.
         let secondary_idx = state.pane_tab_index(crate::state::Pane::Secondary);
+        let speech_id = state.speech_tab_id();
         let _ = state;
         let renaming_tab_id = self.renaming_tab_id;
         let rename_buffer = self.rename_buffer.clone();
@@ -675,6 +676,20 @@ impl Render for TabBar {
                     // long name with "…" instead of wrapping it onto a
                     // second line.
                     .child(title_area)
+                    // Speech doc pill, in the title's own color like the "●" marker.
+                    .when(speech_id == Some(tab.id), move |d| {
+                        d.child(
+                            div()
+                                .flex_none()
+                                .px(px(space::XS))
+                                .rounded(px(radius::SM))
+                                .border_1()
+                                .border_color(tab_text)
+                                .text_xs()
+                                .text_color(tab_text)
+                                .child("Speech"),
+                        )
+                    })
                     // Close button (×) — stop_propagation prevents the click from
                     // bubbling to the parent tab div's on_click (set_active_tab).
                     // GPUI's on_click registers its own internal MouseDownEvent

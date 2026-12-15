@@ -11,6 +11,72 @@ impl Default for AppState {
 }
 
 impl AppState {
+    /// Inserts `paragraphs` before paragraph `at` of tab `tab` as one undo
+    /// step there. A blank target is replaced rather than appended to.
+    /// `false` when the tab is gone, `at` is past the end, or nothing to insert.
+    pub(crate) fn insert_paragraphs_into(
+        &mut self,
+        tab: TabId,
+        at: usize,
+        paragraphs: Vec<Paragraph>,
+    ) -> bool {
+        let Some(t) = self.workspace.tabs.iter().find(|t| t.id == tab) else {
+            return false;
+        };
+        let doc_paras = t.document.paragraphs();
+        if paragraphs.is_empty() || at > doc_paras.len() {
+            return false;
+        }
+        let blank = crate::document_ops::is_blank_document(doc_paras);
+        if self
+            .ai_insert_formatted(tab, if blank { 0 } else { at }, paragraphs)
+            .is_err()
+        {
+            return false;
+        }
+        if blank {
+            let t = self
+                .workspace
+                .tabs
+                .iter_mut()
+                .find(|t| t.id == tab)
+                .unwrap();
+            t.document.edit_structure(|p| {
+                p.pop();
+            });
+            t.cursor = 0;
+            t.selection = None;
+        }
+        true
+    }
+
+    /// Paragraph index a send into `tab` lands at: the cursor's nearest boundary.
+    pub(crate) fn cursor_insert_index(&self, tab: TabId) -> usize {
+        self.workspace
+            .tabs
+            .iter()
+            .find(|t| t.id == tab)
+            .map_or(0, |t| {
+                crate::document_ops::insert_index_for_offset(t.document.paragraphs(), t.cursor)
+            })
+    }
+
+    /// The active tab's selection, else the cursor's section, as paragraphs.
+    pub(crate) fn copy_source(&self) -> Option<Vec<Paragraph>> {
+        let tab = self.workspace.tabs.get(self.workspace.active_tab)?;
+        let paras = tab.document.paragraphs();
+        if let Some((a, b)) = tab.selection.filter(|(a, b)| a != b) {
+            return Some(crate::document_ops::paragraphs_in_range(
+                paras,
+                a.min(b),
+                a.max(b),
+            ));
+        }
+        let h = self.cursor_heading()?;
+        let end = crate::document_ops::section_end(paras, h)?;
+        Some(paras[h..end].to_vec())
+    }
+
     pub fn new() -> Self {
         /*
          * Initialises the application with a single empty tab, the sidebar visible,
@@ -75,6 +141,7 @@ impl AppState {
                 primary_tab_id: None,
                 split_ratio: 0.5,
                 split_dragging: false,
+                speech_tab: None,
             },
             ui,
             global_vim: GlobalVimState {
@@ -2696,6 +2763,7 @@ impl AppState {
                     created_at: Instant::now(),
                 });
             }
+            crate::app::command::AppEffect::ShowInfo(message) => self.info(message),
             crate::app::command::AppEffect::WriteClipboard { .. }
             | crate::app::command::AppEffect::DispatchKeybind(_)
             | crate::app::command::AppEffect::PromptOpenFolder

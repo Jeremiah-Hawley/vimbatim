@@ -300,6 +300,13 @@ pub enum KeybindAction {
     Emphasis,
     Highlight,
     DeleteTags,
+    SendToSpeech,
+    SendToSpeechEnd,
+    MarkSpeechDoc,
+    NewSpeechDoc,
+    ArrangeSpeechDoc,
+    DeleteHeading,
+    MoveSectionToBottom,
     StartTimer,
     OpenStats,
     CiteFromLink,
@@ -357,6 +364,13 @@ impl KeybindAction {
             Emphasis,
             Highlight,
             DeleteTags,
+            SendToSpeech,
+            SendToSpeechEnd,
+            MarkSpeechDoc,
+            NewSpeechDoc,
+            ArrangeSpeechDoc,
+            DeleteHeading,
+            MoveSectionToBottom,
             StartTimer,
             OpenStats,
             CiteFromLink,
@@ -414,6 +428,13 @@ impl KeybindAction {
             Emphasis => "Emphasis",
             Highlight => "Highlight",
             DeleteTags => "Delete Tags",
+            SendToSpeech => "Send to Speech Doc",
+            SendToSpeechEnd => "Send to End of Speech Doc",
+            MarkSpeechDoc => "Mark Speech Doc",
+            NewSpeechDoc => "New Speech Doc",
+            DeleteHeading => "Delete Heading and Contents",
+            MoveSectionToBottom => "Move Section to Bottom",
+            ArrangeSpeechDoc => "Arrange Speech Doc",
             StartTimer => "Timer",
             // Labelled for the thing it opens — the ribbon button says "Word
             // Count", and a keybind list that calls it something else is a
@@ -452,7 +473,14 @@ impl KeybindAction {
             | Undo
             | Redo
             | SelectAll
-            | SelectSimilarFormatting => C::Editing,
+            | SelectSimilarFormatting
+            | SendToSpeech
+            | SendToSpeechEnd
+            | MarkSpeechDoc
+            | NewSpeechDoc
+            | ArrangeSpeechDoc
+            | DeleteHeading
+            | MoveSectionToBottom => C::Editing,
             ToggleSidebarMode | ToggleAiSidebar => C::General,
             Bold | Italic | Underline | Shrink | ClearFormatting => C::TextFormatting,
             PasteSmart | Condense | Pocket | Hat | Block | Tag | Cite | Analytic | Emphasis => {
@@ -502,6 +530,13 @@ impl KeybindAction {
             Emphasis => "emphasis",
             Highlight => "highlight",
             DeleteTags => "delete_tags",
+            SendToSpeech => "send_to_speech",
+            SendToSpeechEnd => "send_to_speech_end",
+            MarkSpeechDoc => "mark_speech_doc",
+            NewSpeechDoc => "new_speech_doc",
+            DeleteHeading => "delete_heading",
+            MoveSectionToBottom => "move_section_to_bottom",
+            ArrangeSpeechDoc => "arrange_speech_doc",
             StartTimer => "start_timer",
             OpenStats => "open_stats",
             CiteFromLink => "cite_from_link",
@@ -572,6 +607,12 @@ impl KeybindAction {
             Emphasis => KeyCombo::new(false, false, false, "f10"),
             Highlight => KeyCombo::new(false, false, false, "f11"),
             DeleteTags => KeyCombo::new(false, false, true, "f7"),
+            SendToSpeech => KeyCombo::new(false, false, false, "`"),
+            SendToSpeechEnd => KeyCombo::new(false, false, true, "`"),
+            MarkSpeechDoc | NewSpeechDoc => KeyCombo::new(false, false, false, ""),
+            DeleteHeading => KeyCombo::new(true, false, true, "left"),
+            MoveSectionToBottom => KeyCombo::new(true, true, true, "down"),
+            ArrangeSpeechDoc => KeyCombo::new(false, false, false, ""),
             StartTimer => KeyCombo::new(true, true, false, "t"),
             OpenStats => KeyCombo::new(true, true, false, "i"),
             CiteFromLink => KeyCombo::new(true, false, false, "f8"),
@@ -932,6 +973,13 @@ actions!(
         EmphasisAction,
         HighlightAction,
         DeleteTagsAction,
+        SendToSpeechAction,
+        SendToSpeechEndAction,
+        MarkSpeechDocAction,
+        NewSpeechDocAction,
+        ArrangeSpeechDocAction,
+        DeleteHeadingAction,
+        MoveSectionToBottomAction,
         StartTimerAction,
         OpenStatsAction,
         CiteFromLinkAction,
@@ -1030,6 +1078,17 @@ pub fn rebuild_keymap(cx: &mut App, keybinds: &Keybinds) {
     bindings.extend(bind_all(keybinds, Emphasis, EmphasisAction));
     bindings.extend(bind_all(keybinds, Highlight, HighlightAction));
     bindings.extend(bind_all(keybinds, DeleteTags, DeleteTagsAction));
+    bindings.extend(bind_all(keybinds, SendToSpeech, SendToSpeechAction));
+    bindings.extend(bind_all(keybinds, SendToSpeechEnd, SendToSpeechEndAction));
+    bindings.extend(bind_all(keybinds, MarkSpeechDoc, MarkSpeechDocAction));
+    bindings.extend(bind_all(keybinds, NewSpeechDoc, NewSpeechDocAction));
+    bindings.extend(bind_all(keybinds, ArrangeSpeechDoc, ArrangeSpeechDocAction));
+    bindings.extend(bind_all(keybinds, DeleteHeading, DeleteHeadingAction));
+    bindings.extend(bind_all(
+        keybinds,
+        MoveSectionToBottom,
+        MoveSectionToBottomAction,
+    ));
     bindings.extend(bind_all(keybinds, StartTimer, StartTimerAction));
     bindings.extend(bind_all(keybinds, OpenStats, OpenStatsAction));
     bindings.extend(bind_all(keybinds, CiteFromLink, CiteFromLinkAction));
@@ -1101,6 +1160,13 @@ pub fn action_for(action: KeybindAction) -> Box<dyn Action> {
         Emphasis => Box::new(EmphasisAction),
         Highlight => Box::new(HighlightAction),
         DeleteTags => Box::new(DeleteTagsAction),
+        SendToSpeech => Box::new(SendToSpeechAction),
+        SendToSpeechEnd => Box::new(SendToSpeechEndAction),
+        MarkSpeechDoc => Box::new(MarkSpeechDocAction),
+        NewSpeechDoc => Box::new(NewSpeechDocAction),
+        ArrangeSpeechDoc => Box::new(ArrangeSpeechDocAction),
+        DeleteHeading => Box::new(DeleteHeadingAction),
+        MoveSectionToBottom => Box::new(MoveSectionToBottomAction),
         StartTimer => Box::new(StartTimerAction),
         OpenStats => Box::new(OpenStatsAction),
         CiteFromLink => Box::new(CiteFromLinkAction),

@@ -12,6 +12,7 @@ path = "src/main.rs"
 gpui          = { git = "https://github.com/zed-industries/zed", rev = "ced90fc636c4ede05402befc38a63bae7fd741bd", package = "gpui" }
 gpui_platform = { git = "https://github.com/zed-industries/zed", rev = "ced90fc636c4ede05402befc38a63bae7fd741bd", package = "gpui_platform", features = ["font-kit","x11", "wayland"] }
 regex         = "1"
+jiff          = "0.2"
 quick-xml     = "0.41"
 zip           = "2"
 spellbook = "0.4.2"

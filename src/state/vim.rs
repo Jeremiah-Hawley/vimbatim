@@ -795,6 +795,47 @@ impl AppState {
     /// `None` when `line` isn't a heading (level 1–4) at all. Reads
     /// `paragraphs` through `.get()` rather than indexing: content lines and
     /// paragraphs are kept 1:1, but a range walk is no place to rely on that.
+    /// Pushes an Info toast.
+    pub fn info(&mut self, msg: impl Into<String>) {
+        self.ui.notifications.push(crate::state::Notification {
+            severity: crate::state::NotificationSeverity::Info,
+            message: msg.into(),
+            created_at: std::time::Instant::now(),
+        });
+    }
+
+    /// Index of the heading at or above the cursor's paragraph (R5).
+    pub fn cursor_heading(&self) -> Option<usize> {
+        let tab = self.workspace.tabs.get(self.workspace.active_tab)?;
+        let para = tab.document.resolve_position(tab.cursor).0;
+        crate::document_ops::heading_at_or_above(tab.document.paragraphs(), para)
+    }
+
+    /// Deletes the section under the cursor (heading and contents), one undo step.
+    pub fn delete_heading(&mut self) {
+        let Some(i) = self.cursor_heading() else {
+            return self.info("No heading above the cursor");
+        };
+        self.select_heading_and_contents(i);
+        self.delete_selection();
+    }
+
+    /// Moves the cursor's section to the end of the document, one undo step.
+    pub fn move_section_to_bottom(&mut self) {
+        let Some(i) = self.cursor_heading() else {
+            return self.info("No heading above the cursor");
+        };
+        let Some((start, _)) = self.heading_contents_range(i) else {
+            return;
+        };
+        if self.move_heading_section_to_end(i).is_some() {
+            // Deliberate: Verbatim restores the selection start, not the moved heading.
+            let tab = &mut self.workspace.tabs[self.workspace.active_tab];
+            tab.cursor = start.min(tab.document.content().len());
+            tab.selection = None;
+        }
+    }
+
     pub fn heading_contents_range(&self, line: usize) -> Option<(usize, usize)> {
         let tab = self.workspace.tabs.get(self.workspace.active_tab)?;
         // The same section rule the Nav drag moves by (`section_end`).

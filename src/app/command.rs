@@ -49,6 +49,7 @@ pub enum AppCommand {
 pub enum AppEffect {
     ReportError(crate::app::error::AppError),
     ShowError(String),
+    ShowInfo(String),
     WriteClipboard { text: String, metadata: String },
     DispatchKeybind(crate::keybinds::KeybindAction),
     PromptOpenFolder,
