@@ -14377,6 +14377,14 @@ fn copy_with_an_empty_prefix_refuses_to_overwrite_the_source() {
     assert!(s.prepare_copy(crate::round_files::CopyKind::Send).is_err());
 }
 
+#[test]
+fn share_room_folder_is_the_saved_files_folder_or_none() {
+    let mut s = make_state_with_paragraphs(vec![tag_para("T")], 0);
+    assert_eq!(s.share_room_folder(), None);
+    s.workspace.tabs[0].file_path = Some("/r/1AC.docx".into());
+    assert_eq!(s.share_room_folder(), Some(std::path::PathBuf::from("/r")));
+}
+
 // ── File safety (Phase 6) ─────────────────────────────────────────────
 
 fn conflict_files(dir: &std::path::Path) -> Vec<String> {

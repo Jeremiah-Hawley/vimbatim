@@ -31,8 +31,8 @@ use crate::keybinds::{
     ItalicAction, LockHighlightingAction, ManageQuickCardsAction, MarkSpeechDocAction,
     MoveSectionToBottomAction, NewFileAction, NewSpeechDocAction, NewTabAction, NextBlockAction,
     NextHatAction, NextHeadingAction, NextPocketAction, NextTabAction, NextTagAction,
-    NumberTagsAction, OpenFileAction, OpenFolderAction, OpenStatsAction, PasteAction,
-    PasteCondenseAction, PasteSmartAction, PasteWithoutFormattingAction, PocketAction,
+    NumberTagsAction, OpenFileAction, OpenFolderAction, OpenShareRoomAction, OpenStatsAction,
+    PasteAction, PasteCondenseAction, PasteSmartAction, PasteWithoutFormattingAction, PocketAction,
     PopOutTimerAction, PrevBlockAction, PrevHatAction, PrevHeadingAction, PrevPocketAction,
     PrevTabAction, PrevTagAction, ReadModeKey, RecoverPreviousVersionAction, RedoAction,
     RefreshFileTreeAction, RegrowAction, ReopenClosedTabAction, RepairParagraphIntegrityAction,
@@ -1321,6 +1321,16 @@ impl MainWindow {
         cx.on_action(move |_: &ManageQuickCardsAction, cx| {
             let dir = s.update(cx, |st, _| st.quick_cards_dir());
             cx.open_url(&format!("file://{}", dir.display()));
+        });
+
+        // ponytail: share.tabroom has no documented upload API (Phase 12, I3);
+        // open the site and the file's folder so the user drags the file in.
+        let s = state.clone();
+        cx.on_action(move |_: &OpenShareRoomAction, cx| {
+            cx.open_url("https://share.tabroom.com");
+            if let Some(dir) = s.read(cx).share_room_folder() {
+                cx.open_url(&format!("file://{}", dir.display()));
+            }
         });
 
         let s = state.clone();

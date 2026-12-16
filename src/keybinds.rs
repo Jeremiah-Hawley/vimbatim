@@ -318,6 +318,7 @@ pub enum KeybindAction {
     AddQuickCard,
     ExpandQuickCard,
     ManageQuickCards,
+    OpenShareRoom,
     MarkSpeechDoc,
     NewSpeechDoc,
     DropMarker,
@@ -434,6 +435,7 @@ impl KeybindAction {
             AddQuickCard,
             ExpandQuickCard,
             ManageQuickCards,
+            OpenShareRoom,
             MarkSpeechDoc,
             NewSpeechDoc,
             DropMarker,
@@ -550,6 +552,7 @@ impl KeybindAction {
             AddQuickCard => "Add Quick Card",
             ExpandQuickCard => "Expand Quick Card",
             ManageQuickCards => "Manage Quick Cards",
+            OpenShareRoom => "Open Share Room",
             MarkSpeechDoc => "Mark Speech Doc",
             NewSpeechDoc => "New Speech Doc",
             DropMarker => "Drop Reading Marker",
@@ -640,6 +643,7 @@ impl KeybindAction {
             | AddQuickCard
             | ExpandQuickCard
             | ManageQuickCards
+            | OpenShareRoom
             | MarkSpeechDoc
             | NewSpeechDoc
             | DropMarker
@@ -745,6 +749,7 @@ impl KeybindAction {
             AddQuickCard => "add_quick_card",
             ExpandQuickCard => "expand_quick_card",
             ManageQuickCards => "manage_quick_cards",
+            OpenShareRoom => "open_share_room",
             MarkSpeechDoc => "mark_speech_doc",
             NewSpeechDoc => "new_speech_doc",
             DropMarker => "drop_marker",
@@ -875,6 +880,7 @@ impl KeybindAction {
             AddQuickCard => KeyCombo::new(false, false, false, ""),
             ExpandQuickCard => KeyCombo::new(true, true, true, "v"),
             ManageQuickCards => KeyCombo::new(false, false, false, ""),
+            OpenShareRoom => KeyCombo::new(false, false, false, ""),
             MarkSpeechDoc | NewSpeechDoc => KeyCombo::new(false, false, false, ""),
             DropMarker => KeyCombo::new(true, true, false, "d"),
             SaveMarkedCards => KeyCombo::new(true, false, true, "m"),
@@ -1295,6 +1301,7 @@ actions!(
         AddQuickCardAction,
         ExpandQuickCardAction,
         ManageQuickCardsAction,
+        OpenShareRoomAction,
         MarkSpeechDocAction,
         NewSpeechDocAction,
         DropMarkerAction,
@@ -1460,6 +1467,7 @@ pub fn rebuild_keymap(cx: &mut App, keybinds: &Keybinds) {
     bindings.extend(bind_all(keybinds, AddQuickCard, AddQuickCardAction));
     bindings.extend(bind_all(keybinds, ExpandQuickCard, ExpandQuickCardAction));
     bindings.extend(bind_all(keybinds, ManageQuickCards, ManageQuickCardsAction));
+    bindings.extend(bind_all(keybinds, OpenShareRoom, OpenShareRoomAction));
     bindings.extend(bind_all(keybinds, MarkSpeechDoc, MarkSpeechDocAction));
     bindings.extend(bind_all(keybinds, NewSpeechDoc, NewSpeechDocAction));
     bindings.extend(bind_all(keybinds, DropMarker, DropMarkerAction));
@@ -1613,6 +1621,7 @@ pub fn action_for(action: KeybindAction) -> Box<dyn Action> {
         AddQuickCard => Box::new(AddQuickCardAction),
         ExpandQuickCard => Box::new(ExpandQuickCardAction),
         ManageQuickCards => Box::new(ManageQuickCardsAction),
+        OpenShareRoom => Box::new(OpenShareRoomAction),
         MarkSpeechDoc => Box::new(MarkSpeechDocAction),
         NewSpeechDoc => Box::new(NewSpeechDocAction),
         DropMarker => Box::new(DropMarkerAction),

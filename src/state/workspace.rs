@@ -253,6 +253,12 @@ impl AppState {
         tab.document.is_modified = true;
     }
 
+    /// The folder holding the active tab's saved file, for "Open Share Room".
+    pub fn share_room_folder(&self) -> Option<std::path::PathBuf> {
+        let tab = self.workspace.tabs.get(self.workspace.active_tab)?;
+        Some(tab.file_path.as_ref()?.parent()?.to_path_buf())
+    }
+
     #[allow(clippy::type_complexity)]
     pub fn prepare_copy(
         &mut self,
