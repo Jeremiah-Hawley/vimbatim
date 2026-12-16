@@ -34,3 +34,4 @@ tests/
 # Added by cargo
 
 /target
+/tools/architecture_inventory.py
