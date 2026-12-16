@@ -209,11 +209,10 @@ impl SettingsModal {
             auto_capitalize_tags,
             page_keys,
             f9_emphasis,
-            autosave_seconds,
-            reopen_last_session,
             card_numbers,
             extract_undertag_quotes,
-            print_header,
+            paragraph_integrity,
+            pilcrows,
         ) = {
             let prefs = self.state.read(cx).preferences();
             (
@@ -223,11 +222,10 @@ impl SettingsModal {
                 prefs.auto_capitalize_tags,
                 prefs.page_keys_jump_headings,
                 prefs.f9_applies_emphasis,
-                prefs.autosave_seconds,
-                prefs.reopen_last_session,
                 prefs.card_numbers,
                 prefs.extract_undertag_quotes,
-                prefs.print_header,
+                prefs.paragraph_integrity,
+                prefs.pilcrows,
             )
         };
         div()
@@ -321,53 +319,31 @@ impl SettingsModal {
                 p,
                 cx.listener(|this, _ev, _window, cx| this.toggle_f9_applies_emphasis(cx)),
             ))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(10.0))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(p.text_muted))
-                            .child("Autosave after idle"),
-                    )
-                    .children(AUTOSAVE_CHOICES.iter().map(|&(secs, label)| {
-                        div()
-                            .id(SharedString::from(format!("autosave-{secs}")))
-                            .px(px(8.0))
-                            .py(px(2.0))
-                            .rounded(px(4.0))
-                            .border_1()
-                            .border_color(rgb(if autosave_seconds == secs {
-                                p.accent
-                            } else {
-                                p.border_subtle
-                            }))
-                            .text_sm()
-                            .text_color(rgb(p.text))
-                            .cursor_pointer()
-                            .child(label)
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _ev, _window, cx| {
-                                    this.set_autosave_seconds(secs, cx)
-                                }),
-                            )
-                    })),
-            )
-            .child(self.render_word_list_box(WordListTarget::Acronyms, p, cx))
-            .child(self.render_word_list_box(WordListTarget::Tub, p, cx))
-            .child(self.toggle_row(
-                "print-header-toggle",
-                "Print Header",
-                "Saved files get a right-aligned page header with your name and school, for printing. A file that already has a header keeps its own.",
-                print_header,
+            .child(Self::checkbox(
+                "paragraph-integrity",
+                "Paragraph integrity",
+                paragraph_integrity,
                 p,
-                cx.listener(|this, _ev, _window, cx| this.toggle_print_header(cx)),
+                cx.listener(|this, _ev, _window, cx| {
+                    this.state.update(cx, |s, cx| {
+                        s.toggle_paragraph_integrity();
+                        cx.notify();
+                    });
+                }),
             ))
-            .child(self.render_word_list_box(WordListTarget::Header, p, cx))
+            .child(Self::checkbox(
+                "show-pilcrows",
+                "Show pilcrows",
+                pilcrows,
+                p,
+                cx.listener(|this, _ev, _window, cx| {
+                    this.state.update(cx, |s, cx| {
+                        s.toggle_pilcrows();
+                        cx.notify();
+                    });
+                }),
+            ))
+            .child(self.render_word_list_box(WordListTarget::Acronyms, p, cx))
             .child(div().h(px(1.0)).bg(rgb(p.border_subtle)))
             // ── Typing aids ───────────────────────────────────────────────
             .child(
@@ -483,15 +459,6 @@ impl SettingsModal {
             ))
             .child(div().h(px(1.0)).bg(rgb(p.border_subtle)))
             .child(self.toggle_row(
-                "reopen-last-session-toggle",
-                "Reopen Last Session",
-                "On launch, reopens the files that were open when you last used Vimbatim.",
-                reopen_last_session,
-                p,
-                cx.listener(|this, _ev, _window, cx| this.toggle_reopen_last_session(cx)),
-            ))
-            .child(div().h(px(1.0)).bg(rgb(p.border_subtle)))
-            .child(self.toggle_row(
                 "nav-fold-buttons-toggle",
                 "Navigation Menu Heading Fold Buttons",
                 "Adds 1/2/3/4 buttons under the folder name in the Navigation sidebar that collapse the outline to that heading level. The same levels are always available by right-clicking the outline.",
@@ -577,6 +544,309 @@ impl SettingsModal {
             )
     }
 
+    /// A one-line text setting: label, help line, and a click-to-type box
+    /// driven by `handle_word_list_key` like the word lists.
+    fn render_text_row(
+        &self,
+        target: WordListTarget,
+        p: crate::theme::Palette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let (label, help, id) = target.one_line().unwrap_or(("", "", "text-setting-box"));
+        let editing = self.editing_word_list == Some(target);
+        let (text, mode) = {
+            let prefs = self.state.read(cx).preferences();
+            (target.one_line_value(prefs), prefs.theme_mode)
+        };
+        let text = if editing {
+            self.word_list_buffer.clone()
+        } else {
+            text
+        };
+        let error = target == WordListTarget::QuickCardProfile && self.quick_card_profile_error;
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .when(self.flash == Some(label), |d| {
+                d.bg(rgb(p.accent_wash)).rounded(px(4.0))
+            })
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgb(p.text))
+                    .child(label),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(p.text_muted))
+                    .max_w(px(420.0))
+                    .child(help),
+            )
+            .child(
+                div()
+                    .id(id)
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .min_h(px(28.0))
+                    .px(px(8.0))
+                    .py(px(4.0))
+                    .rounded(px(4.0))
+                    .bg(rgb(p.editor_bg))
+                    .border_1()
+                    .border_color(rgb(if editing { p.accent } else { p.border_subtle }))
+                    .cursor_text()
+                    .text_sm()
+                    .text_color(rgb(p.text))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _ev, window, cx| {
+                            if this.editing_word_list != Some(target) {
+                                this.start_word_list_edit(target, window, cx);
+                            }
+                        }),
+                    )
+                    .child(text)
+                    .when(editing, |d| {
+                        d.child(div().w(px(1.0)).h(px(14.0)).ml(px(1.0)).bg(rgb(p.text)))
+                    }),
+            )
+            .when(error, |d| {
+                // Same red/mode pairing as `capture_prompt`.
+                d.child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(match mode {
+                            ThemeMode::Dark => 0xf48771,
+                            ThemeMode::Light => 0xb02a15,
+                        }))
+                        .child("Not a valid profile name (empty, or has / \\ : * ? \" < > |). The old profile is kept."),
+                )
+            })
+    }
+
+    /// A −/value/+ stepper; `adjust` gets −1 or +1.
+    fn stepper(
+        id_down: &'static str,
+        id_up: &'static str,
+        value: String,
+        p: crate::theme::Palette,
+        cx: &mut Context<Self>,
+        adjust: fn(&mut Self, i32, &mut Context<Self>),
+    ) -> impl IntoElement {
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .child(Self::stepper_btn(id_down, "−", p).on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _ev, _window, cx| adjust(this, -1, cx)),
+            ))
+            .child(
+                div()
+                    .w(px(48.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_sm()
+                    .text_color(rgb(p.text))
+                    .child(value),
+            )
+            .child(Self::stepper_btn(id_up, "+", p).on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _ev, _window, cx| adjust(this, 1, cx)),
+            ))
+    }
+
+    /// Settings -> Speech Docs: where speech docs go, copy prefixes, and the
+    /// print header.
+    fn render_speech_docs(
+        &self,
+        p: crate::theme::Palette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let print_header = self.state.read(cx).preferences().print_header;
+        let hidden = self
+            .state
+            .read(cx)
+            .preferences()
+            .hidden_ribbon_buttons
+            .clone();
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(14.0))
+            .child(self.render_text_row(WordListTarget::SpeechFolder, p, cx))
+            .child(self.render_text_row(WordListTarget::SendPrefix, p, cx))
+            .child(self.render_text_row(WordListTarget::ReadPrefix, p, cx))
+            .child(self.render_text_row(WordListTarget::MarkedPrefix, p, cx))
+            .child(div().h(px(1.0)).bg(rgb(p.border_subtle)))
+            .child(self.toggle_row(
+                "print-header-toggle",
+                "Print Header",
+                "Saved files get a right-aligned page header with your name and school, for printing. A file that already has a header keeps its own.",
+                print_header,
+                p,
+                cx.listener(|this, _ev, _window, cx| this.toggle_print_header(cx)),
+            ))
+            .child(self.render_word_list_box(WordListTarget::Header, p, cx))
+            .child(div().h(px(1.0)).bg(rgb(p.border_subtle)))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .when(self.flash == Some("Ribbon buttons"), |d| {
+                        d.bg(rgb(p.accent_wash)).rounded(px(4.0))
+                    })
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(p.text))
+                            .child("Ribbon buttons"),
+                    )
+                    .child(
+                        div()
+                            .id("ribbon-buttons-show-all")
+                            .cursor_pointer()
+                            .px(px(12.0))
+                            .py(px(4.0))
+                            .rounded(px(4.0))
+                            .text_xs()
+                            .border_1()
+                            .border_color(rgb(p.border))
+                            .bg(rgb(p.chrome_active))
+                            .text_color(rgb(p.text))
+                            .hover(move |s| s.bg(rgb(p.chrome_hover)))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _ev, _window, cx| {
+                                    this.state.update(cx, |s, cx| {
+                                        for (label, _, _) in crate::formatting_ribbon::SPEECH_BUTTONS {
+                                            s.set_ribbon_button_visible(label, true);
+                                        }
+                                        cx.notify();
+                                    });
+                                }),
+                            )
+                            .child("Show all"),
+                    ),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(p.text_muted))
+                    .child("Checked buttons show in the ribbon's SPEECH group."),
+            )
+            .child(
+                div().flex().flex_row().flex_wrap().gap(px(12.0)).children(
+                    crate::formatting_ribbon::SPEECH_BUTTONS.iter().enumerate().map(
+                        |(i, &(label, _, _))| {
+                            let shown = !hidden.iter().any(|h| h == label);
+                            Self::checkbox(
+                                ElementId::named_usize("ribbon-button-visible", i),
+                                label,
+                                shown,
+                                p,
+                                cx.listener(move |this, _ev, _window, cx| {
+                                    this.state.update(cx, |s, cx| {
+                                        s.set_ribbon_button_visible(label, !shown);
+                                        cx.notify();
+                                    });
+                                }),
+                            )
+                        },
+                    ),
+                ),
+            )
+    }
+
+    /// Settings -> Files: saving, sessions, versions and folders.
+    fn render_files(&self, p: crate::theme::Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let (autosave_seconds, reopen_last_session, keep_versions) = {
+            let prefs = self.state.read(cx).preferences();
+            (
+                prefs.autosave_seconds,
+                prefs.reopen_last_session,
+                prefs.keep_versions,
+            )
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(14.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(p.text_muted))
+                            .child("Autosave after idle"),
+                    )
+                    .children(AUTOSAVE_CHOICES.iter().map(|&(secs, label)| {
+                        div()
+                            .id(SharedString::from(format!("autosave-{secs}")))
+                            .px(px(8.0))
+                            .py(px(2.0))
+                            .rounded(px(4.0))
+                            .border_1()
+                            .border_color(rgb(if autosave_seconds == secs {
+                                p.accent
+                            } else {
+                                p.border_subtle
+                            }))
+                            .text_sm()
+                            .text_color(rgb(p.text))
+                            .cursor_pointer()
+                            .child(label)
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _ev, _window, cx| {
+                                    this.set_autosave_seconds(secs, cx)
+                                }),
+                            )
+                    })),
+            )
+            .child(self.toggle_row(
+                "reopen-last-session-toggle",
+                "Reopen Last Session",
+                "On launch, reopens the files that were open when you last used Vimbatim.",
+                reopen_last_session,
+                p,
+                cx.listener(|this, _ev, _window, cx| this.toggle_reopen_last_session(cx)),
+            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(16.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(div().text_sm().font_weight(FontWeight::BOLD).text_color(rgb(p.text)).child("Keep versions"))
+                            .child(div().text_xs().text_color(rgb(p.text_muted)).max_w(px(400.0)).child("Previous versions kept per file in the app data folder. 0 = keep no versions.")),
+                    )
+                    .child(Self::stepper("keep-versions-down", "keep-versions-up", keep_versions.to_string(), p, cx, Self::adjust_keep_versions)),
+            )
+            .child(self.render_text_row(WordListTarget::AutoOpenFolder, p, cx))
+            .child(self.render_text_row(WordListTarget::QuickCardProfile, p, cx))
+            .child(self.render_word_list_box(WordListTarget::Tub, p, cx))
+    }
+
     /// One −/+ button of a numeric stepper.
     fn stepper_btn(
         id: &'static str,
@@ -605,7 +875,7 @@ impl SettingsModal {
     /// rather than a pick-one — a squad's "emphasis" is whatever combination
     /// they standardised on.
     fn checkbox(
-        id: &'static str,
+        id: impl Into<ElementId>,
         label: &'static str,
         checked: bool,
         p: crate::theme::Palette,
@@ -726,6 +996,9 @@ impl SettingsModal {
                 timer_panel_enabled, p,
                 cx.listener(|this, _ev, _window, cx| this.toggle_timer_panel_enabled(cx)),
             ))
+            .child(self.render_text_row(WordListTarget::TimerAlerts, p, cx))
+            .child(self.render_text_row(WordListTarget::TimerProfiles, p, cx))
+            .child(self.render_text_row(WordListTarget::Readers, p, cx))
     }
 
     /// The Text Settings pane: default highlight color, what Emphasis applies,
@@ -856,6 +1129,50 @@ impl SettingsModal {
                         },
                     )),
             )
+            // ── Normal text / line spacing ────────────────────────────────
+            .child({
+                let (normal, spacing, condense) = {
+                    let prefs = self.state.read(cx).preferences();
+                    (
+                        prefs.normal_text_size_half_points / 2,
+                        prefs.line_spacing,
+                        prefs.condense_heading_mode.clone(),
+                    )
+                };
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .pb(px(12.0))
+                    .border_b_1()
+                    .border_color(rgb(p.border_subtle))
+                    .child(heading("Normal text"))
+                    .child(note("Body text size, also written into new documents' defaults."))
+                    .child(Self::stepper("normal-size-down", "normal-size-up", format!("{normal} pt"), p, cx, Self::adjust_normal_size))
+                    .child(heading("Line spacing"))
+                    .child(note("1.0 is single, 2.0 double."))
+                    .child(Self::stepper("line-spacing-down", "line-spacing-up", format!("{spacing:.1}"), p, cx, Self::adjust_line_spacing))
+                    .child(heading("Condense headings"))
+                    .child(note(
+                        "When Condense meets a heading: Respect condenses around it, Strict refuses, Demolish folds it in too.",
+                    ))
+                    .child(div().flex().flex_row().gap(px(6.0)).children(
+                        CONDENSE_HEADING_CHOICES.iter().enumerate().map(|(i, &(value, label))| {
+                            Self::mode_pill(
+                                ElementId::named_usize("condense-heading-mode", i),
+                                label,
+                                condense == value,
+                                p,
+                                cx.listener(move |this, _ev, _window, cx| {
+                                    this.state.update(cx, |s, cx| {
+                                        s.set_condense_heading_mode(value);
+                                        cx.notify();
+                                    });
+                                }),
+                            )
+                        }),
+                    ))
+            })
             // ── Shrink size ───────────────────────────────────────────────
             .child(
                 div()
@@ -1867,6 +2184,12 @@ impl Render for SettingsModal {
                                             p,
                                             cx,
                                         ))
+                                    })
+                                    .when(show && section == SettingsSection::SpeechDocs, |d| {
+                                        d.child(self.render_speech_docs(p, cx))
+                                    })
+                                    .when(show && section == SettingsSection::Files, |d| {
+                                        d.child(self.render_files(p, cx))
                                     })
                                     .when(show && section == SettingsSection::Ai, |d| {
                                         d.when_some(self.ai_settings.clone(), |d, view| {

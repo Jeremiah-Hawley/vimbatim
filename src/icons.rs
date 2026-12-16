@@ -51,6 +51,17 @@ pub enum Icon {
     WindowClose,
     WindowMinimise,
     WordCount,
+    SpeechNew,
+    SpeechSend,
+    SpeechSendEnd,
+    SpeechMark,
+    SpeechArrange,
+    SpeechSendDoc,
+    SpeechReadDoc,
+    SpeechMarker,
+    SpeechMarkedCards,
+    SpeechCiteRequest,
+    SpeechShare,
 }
 
 impl Icon {
@@ -104,6 +115,17 @@ impl Icon {
             Icon::WindowClose => "icons/window-close.svg",
             Icon::WindowMinimise => "icons/window-minimise.svg",
             Icon::WordCount => "icons/document_stats.svg",
+            Icon::SpeechNew => "icons/speech-new.svg",
+            Icon::SpeechSend => "icons/speech-send.svg",
+            Icon::SpeechSendEnd => "icons/speech-send-end.svg",
+            Icon::SpeechMark => "icons/speech-mark.svg",
+            Icon::SpeechArrange => "icons/speech-arrange.svg",
+            Icon::SpeechSendDoc => "icons/speech-send-doc.svg",
+            Icon::SpeechReadDoc => "icons/speech-read-doc.svg",
+            Icon::SpeechMarker => "icons/speech-marker.svg",
+            Icon::SpeechMarkedCards => "icons/speech-marked-cards.svg",
+            Icon::SpeechCiteRequest => "icons/speech-cite-request.svg",
+            Icon::SpeechShare => "icons/speech-share.svg",
         }
     }
 
@@ -157,6 +179,17 @@ impl Icon {
             Icon::WindowClose,
             Icon::WindowMinimise,
             Icon::WordCount,
+            Icon::SpeechNew,
+            Icon::SpeechSend,
+            Icon::SpeechSendEnd,
+            Icon::SpeechMark,
+            Icon::SpeechArrange,
+            Icon::SpeechSendDoc,
+            Icon::SpeechReadDoc,
+            Icon::SpeechMarker,
+            Icon::SpeechMarkedCards,
+            Icon::SpeechCiteRequest,
+            Icon::SpeechShare,
         ]
     }
 }
@@ -166,6 +199,39 @@ pub struct VimbatimAssets;
 impl AssetSource for VimbatimAssets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
         match path {
+            "icons/speech-new.svg" => Ok(Some(Cow::Borrowed(include_bytes!(
+                "../icons/speech-new.svg"
+            )))),
+            "icons/speech-send.svg" => Ok(Some(Cow::Borrowed(include_bytes!(
+                "../icons/speech-send.svg"
+            )))),
+            "icons/speech-send-end.svg" => Ok(Some(Cow::Borrowed(include_bytes!(
+                "../icons/speech-send-end.svg"
+            )))),
+            "icons/speech-mark.svg" => Ok(Some(Cow::Borrowed(include_bytes!(
+                "../icons/speech-mark.svg"
+            )))),
+            "icons/speech-arrange.svg" => Ok(Some(Cow::Borrowed(include_bytes!(
+                "../icons/speech-arrange.svg"
+            )))),
+            "icons/speech-send-doc.svg" => Ok(Some(Cow::Borrowed(include_bytes!(
+                "../icons/speech-send-doc.svg"
+            )))),
+            "icons/speech-read-doc.svg" => Ok(Some(Cow::Borrowed(include_bytes!(
+                "../icons/speech-read-doc.svg"
+            )))),
+            "icons/speech-marker.svg" => Ok(Some(Cow::Borrowed(include_bytes!(
+                "../icons/speech-marker.svg"
+            )))),
+            "icons/speech-marked-cards.svg" => Ok(Some(Cow::Borrowed(include_bytes!(
+                "../icons/speech-marked-cards.svg"
+            )))),
+            "icons/speech-cite-request.svg" => Ok(Some(Cow::Borrowed(include_bytes!(
+                "../icons/speech-cite-request.svg"
+            )))),
+            "icons/speech-share.svg" => Ok(Some(Cow::Borrowed(include_bytes!(
+                "../icons/speech-share.svg"
+            )))),
             "icons/ai.svg" => Ok(Some(Cow::Borrowed(include_bytes!("../icons/ai.svg")))),
             "icons/align-center.svg" => Ok(Some(Cow::Borrowed(include_bytes!(
                 "../icons/align-center.svg"

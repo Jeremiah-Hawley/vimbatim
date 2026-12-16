@@ -110,6 +110,68 @@ impl AppState {
         self.save_setting("autosave_seconds", &secs.to_string());
     }
 
+    pub fn set_keep_versions(&mut self, n: u32) {
+        self.preferences.keep_versions = n.min(100);
+        self.save_setting("keep_versions", &n.min(100).to_string());
+    }
+
+    /// One-line text settings from the Settings modal. Each writes the key
+    /// `Preferences::load` reads.
+    pub fn set_speech_folder(&mut self, v: &str) {
+        self.preferences.speech_folder = v.to_string();
+        self.save_setting("speech_folder", v);
+    }
+
+    pub fn set_send_prefix(&mut self, v: &str) {
+        self.preferences.send_prefix = v.to_string();
+        self.save_setting("send_prefix", v);
+    }
+
+    pub fn set_read_prefix(&mut self, v: &str) {
+        self.preferences.read_prefix = v.to_string();
+        self.save_setting("read_prefix", v);
+    }
+
+    pub fn set_marked_prefix(&mut self, v: &str) {
+        self.preferences.marked_prefix = v.to_string();
+        self.save_setting("marked_prefix", v);
+    }
+
+    pub fn set_auto_open_folder(&mut self, v: &str) {
+        self.preferences.auto_open_folder = v.to_string();
+        self.save_setting("auto_open_folder", v);
+    }
+
+    /// False (and the old profile kept) when `v` isn't a safe folder name.
+    pub fn set_quick_card_profile(&mut self, v: &str) -> bool {
+        if !crate::quick_cards::valid_name(v) {
+            return false;
+        }
+        self.preferences.quick_card_profile = v.to_string();
+        self.save_setting("quick_card_profile", v);
+        true
+    }
+
+    pub fn set_timer_alerts(&mut self, v: &str) {
+        self.preferences.timer_alerts = v.to_string();
+        self.save_setting("timer_alerts", v);
+    }
+
+    pub fn set_timer_profiles(&mut self, v: &str) {
+        self.preferences.timer_profiles = v.to_string();
+        self.save_setting("timer_profiles", v);
+    }
+
+    pub fn set_readers(&mut self, v: &str) {
+        self.preferences.readers = v.to_string();
+        self.save_setting("readers", v);
+    }
+
+    pub fn set_condense_heading_mode(&mut self, v: &str) {
+        self.preferences.condense_heading_mode = v.to_string();
+        self.save_setting("condense_heading_mode", v);
+    }
+
     pub fn toggle_f9_applies_emphasis(&mut self) {
         self.preferences.f9_applies_emphasis = !self.preferences.f9_applies_emphasis;
         self.save_flag("f9_applies_emphasis", self.preferences.f9_applies_emphasis);
@@ -288,6 +350,7 @@ impl AppState {
     /// future third opener can't forget it.
     pub fn toggle_paragraph_integrity(&mut self) {
         self.preferences.paragraph_integrity = !self.preferences.paragraph_integrity;
+        self.save_flag("paragraph_integrity", self.preferences.paragraph_integrity);
         if self.preferences.paragraph_integrity {
             self.set_paste_condense(false);
         }
@@ -299,6 +362,7 @@ impl AppState {
     /// the settings modal are the same switch rather than two that disagree.
     pub fn toggle_pilcrows(&mut self) {
         self.preferences.pilcrows = !self.preferences.pilcrows;
+        self.save_flag("pilcrows", self.preferences.pilcrows);
         self.set_paste_condense_pilcrow(self.preferences.pilcrows);
     }
 
@@ -325,6 +389,13 @@ impl AppState {
         self.preferences.small_size_half_points = points * 2;
         self.preferences.small_size_half_points = points * 2;
         self.save_setting("small_size", &points.to_string());
+    }
+
+    /// Body ("Normal") text size, points on disk like the card sizes.
+    pub fn set_normal_size_points(&mut self, points: u16) {
+        let points = clamp_card_size_points(points);
+        self.preferences.normal_text_size_half_points = points * 2;
+        self.save_setting("normal_text_size", &points.to_string());
     }
 
     /// The body text size to render at, half-points: the active document's own
@@ -515,6 +586,19 @@ impl AppState {
             if underline { "true" } else { "false" },
         );
         self.save_setting("emphasis_box", if boxed { "true" } else { "false" });
+    }
+
+    /// Shows or hides one SPEECH ribbon button, by label, and persists the
+    /// hidden list.
+    pub fn set_ribbon_button_visible(&mut self, label: &str, visible: bool) {
+        let hidden = &mut self.preferences.hidden_ribbon_buttons;
+        if visible {
+            hidden.retain(|l| l != label);
+        } else if !hidden.iter().any(|l| l == label) {
+            hidden.push(label.to_string());
+        }
+        let value = hidden.join(",");
+        self.save_setting("hidden_ribbon_buttons", &value);
     }
 
     pub fn set_spellcheck_underline_color(&mut self, color: &str) {

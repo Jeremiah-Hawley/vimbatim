@@ -47,6 +47,18 @@ pub enum FormatAction {
     CollapseAll,
     OpenWiki,
     OpenTabroom,
+    // SPEECH group: each runs the keybind action of the same name.
+    NewSpeechDoc,
+    SendToSpeech,
+    SendToSpeechEnd,
+    MarkSpeechDoc,
+    ArrangeSpeechDoc,
+    SaveSendDoc,
+    SaveReadDoc,
+    SaveMarkedCards,
+    DropMarker,
+    CiteRequest,
+    OpenShareRoom,
     Wikifi,
     Analytic,
     AlignLeft,
@@ -648,7 +660,12 @@ impl FormattingRibbon {
             .on_mouse_down(gpui::MouseButton::Left, {
                 let act = action;
                 let st = state.clone();
-                cx.listener(move |this, _ev: &MouseDownEvent, _window, cx| {
+                cx.listener(move |this, _ev: &MouseDownEvent, window, cx| {
+                    if let Some(k) = act.speech_keybind() {
+                        cx.stop_propagation();
+                        window.dispatch_action(crate::keybinds::action_for(k), cx);
+                        return;
+                    }
                     if !matches!(
                         act,
                         FormatAction::DocMenu
@@ -759,6 +776,10 @@ impl FormattingRibbon {
                         }
                         FormatAction::OpenTabroom => {
                             cx.open_url("https://www.tabroom.com/index/index.mhtml");
+                        }
+                        FormatAction::CiteRequest => {
+                            st.update(cx, |state, _cx| state.cite_request_card());
+                            cx.notify();
                         }
                         FormatAction::Timer => {
                             st.update(cx, |state, _cx| {
@@ -2385,9 +2406,19 @@ impl Render for FormattingRibbon {
             ),
             self.state.read(cx).preferences().theme_mode,
         );
-        let ribbon_groups = ["cards", "text", "document", "view", "caselist"];
+        // Three rows of four (the last has three), matching the other groups'
+        // three-row height; buttons hidden in Settings -> Speech Docs drop out.
+        let speech_rows = visible_rows(
+            &SPEECH_BUTTONS
+                .chunks(4)
+                .map(|row| row.iter().map(|b| b.0).collect())
+                .collect::<Vec<_>>(),
+            &self.state.read(cx).preferences().hidden_ribbon_buttons,
+        );
+        let ribbon_groups = ["cards", "text", "document", "speech", "view", "caselist"];
         let all_collapsed = ribbon_groups
             .iter()
+            .filter(|name| **name != "speech" || !speech_rows.is_empty())
             .all(|name| self.collapsed.get(name).copied().unwrap_or(false));
         div()
             .id("ribbon-root")
@@ -2554,6 +2585,32 @@ impl Render for FormattingRibbon {
                 state.clone(),
                 cx,
             ))
+            .when(!speech_rows.is_empty(), |d| {
+                d.child(
+                    self.render_group(
+                        "speech",
+                        "SPEECH",
+                        &speech_rows
+                            .iter()
+                            .map(|row| {
+                                row.iter()
+                                    .filter_map(|label| {
+                                        SPEECH_BUTTONS.iter().find(|b| b.0 == *label)
+                                    })
+                                    .map(|&(label, action, icon)| {
+                                        RibbonBtn::secondary(label, action).with_icon(icon)
+                                    })
+                                    .collect()
+                            })
+                            .collect::<Vec<_>>(),
+                        *self.collapsed.get("speech").unwrap_or(&false),
+                        p,
+                        color_mode,
+                        state.clone(),
+                        cx,
+                    ),
+                )
+            })
             .child(self.render_group(
                 "view",
                 "VIEW",
@@ -2612,5 +2669,103 @@ impl Render for FormattingRibbon {
                 state.clone(),
                 cx,
             ))
+    }
+}
+
+/// The SPEECH ribbon group, in display order: (label, action, icon).
+pub(crate) const SPEECH_BUTTONS: [(&str, FormatAction, crate::icons::Icon); 11] = {
+    use crate::icons::Icon;
+    use FormatAction as F;
+    [
+        ("New Speech", F::NewSpeechDoc, Icon::SpeechNew),
+        ("Send", F::SendToSpeech, Icon::SpeechSend),
+        ("Send to End", F::SendToSpeechEnd, Icon::SpeechSendEnd),
+        ("Mark Speech", F::MarkSpeechDoc, Icon::SpeechMark),
+        ("Arrange", F::ArrangeSpeechDoc, Icon::SpeechArrange),
+        ("Send Doc", F::SaveSendDoc, Icon::SpeechSendDoc),
+        ("Read Doc", F::SaveReadDoc, Icon::SpeechReadDoc),
+        ("Marked Cards", F::SaveMarkedCards, Icon::SpeechMarkedCards),
+        ("Marker", F::DropMarker, Icon::SpeechMarker),
+        ("Cite Request", F::CiteRequest, Icon::SpeechCiteRequest),
+        ("Share Room", F::OpenShareRoom, Icon::SpeechShare),
+    ]
+};
+
+/// `rows` with every `hidden` label dropped, and rows left empty dropped too.
+pub fn visible_rows<'a>(rows: &[Vec<&'a str>], hidden: &[String]) -> Vec<Vec<&'a str>> {
+    rows.iter()
+        .map(|row| {
+            row.iter()
+                .copied()
+                .filter(|l| !hidden.iter().any(|h| h == l))
+                .collect::<Vec<_>>()
+        })
+        .filter(|row| !row.is_empty())
+        .collect()
+}
+
+impl FormatAction {
+    /// The keybind action a SPEECH button runs, so the ribbon, the palette
+    /// and the key all go through one handler in `main_window.rs`.
+    fn speech_keybind(self) -> Option<crate::keybinds::KeybindAction> {
+        use crate::keybinds::KeybindAction as K;
+        Some(match self {
+            FormatAction::NewSpeechDoc => K::NewSpeechDoc,
+            FormatAction::SendToSpeech => K::SendToSpeech,
+            FormatAction::SendToSpeechEnd => K::SendToSpeechEnd,
+            FormatAction::MarkSpeechDoc => K::MarkSpeechDoc,
+            FormatAction::ArrangeSpeechDoc => K::ArrangeSpeechDoc,
+            FormatAction::SaveSendDoc => K::SaveSendDoc,
+            FormatAction::SaveReadDoc => K::SaveReadDoc,
+            FormatAction::SaveMarkedCards => K::SaveMarkedCards,
+            FormatAction::DropMarker => K::DropMarker,
+            FormatAction::OpenShareRoom => K::OpenShareRoom,
+            _ => return None,
+        })
+    }
+}
+
+#[cfg(test)]
+mod speech_group_tests {
+    use super::{visible_rows, FormatAction, SPEECH_BUTTONS};
+
+    fn speech_rows() -> Vec<Vec<&'static str>> {
+        SPEECH_BUTTONS
+            .chunks(4)
+            .map(|row| row.iter().map(|b| b.0).collect())
+            .collect()
+    }
+
+    #[test]
+    fn hiding_every_speech_button_leaves_no_rows() {
+        let all: Vec<String> = SPEECH_BUTTONS.iter().map(|b| b.0.to_string()).collect();
+        assert!(visible_rows(&speech_rows(), &all).is_empty());
+        let row_one: Vec<String> = speech_rows()[0].iter().map(|l| l.to_string()).collect();
+        let rest = visible_rows(&speech_rows(), &row_one);
+        assert_eq!(rest.len(), 2);
+        assert_eq!(rest[0][0], "Arrange");
+    }
+
+    #[test]
+    fn a_hidden_label_outside_speech_changes_nothing() {
+        assert_eq!(
+            visible_rows(&speech_rows(), &["Bold".into()]),
+            speech_rows()
+        );
+    }
+
+    #[test]
+    fn every_speech_button_but_cite_request_runs_a_keybind_action() {
+        for (label, action, _) in SPEECH_BUTTONS {
+            assert_eq!(
+                action.speech_keybind().is_some(),
+                action != FormatAction::CiteRequest,
+                "{label}"
+            );
+        }
+        assert_eq!(
+            FormatAction::SaveSendDoc.speech_keybind(),
+            Some(crate::keybinds::KeybindAction::SaveSendDoc)
+        );
     }
 }

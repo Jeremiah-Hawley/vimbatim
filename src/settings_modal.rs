@@ -35,7 +35,61 @@ enum WordListTarget {
     Header,
     /// The one-line settings search field; writes nothing to `AppState`.
     SettingsSearch,
+    // One-line text settings (see `one_line`).
+    SpeechFolder,
+    SendPrefix,
+    ReadPrefix,
+    MarkedPrefix,
+    AutoOpenFolder,
+    QuickCardProfile,
+    TimerAlerts,
+    TimerProfiles,
+    Readers,
 }
+
+impl WordListTarget {
+    /// A one-line text setting's `(row label, help, element id)`; `None` for
+    /// the multi-line lists and the search field.
+    fn one_line(self) -> Option<(&'static str, &'static str, &'static str)> {
+        use WordListTarget::*;
+        Some(match self {
+            SpeechFolder => ("Speech folder", "Where new speech docs are created. Empty = next to the open file.", "speech-folder-box"),
+            SendPrefix => ("Send prefix", "The prefix added to copy file names made by Save Send Doc, e.g. SEND_.", "send-prefix-box"),
+            ReadPrefix => ("Read prefix", "The prefix added to copy file names made by Save Read Doc, e.g. READ_.", "read-prefix-box"),
+            MarkedPrefix => ("Marked prefix", "The prefix added to copy file names made by Save Marked Cards, e.g. MARKED_.", "marked-prefix-box"),
+            AutoOpenFolder => ("Auto-open folder", "New .docx files dropped in this folder open automatically. Empty = off.", "auto-open-folder-box"),
+            QuickCardProfile => ("Quick Card profile", "The folder Quick Cards are saved to and read from, e.g. Default.", "quick-card-profile-box"),
+            TimerAlerts => ("Timer alerts", "Seconds remaining at which the timer flashes, comma-separated, e.g. 60,30.", "timer-alerts-box"),
+            TimerProfiles => ("Timer profiles", "Name=speech1,speech2,speech3,prep minutes, separated by ;, e.g. College=9,3,6,10;HS=8,3,5,8.", "timer-profiles-box"),
+            Readers => ("Readers", "Name=wpm or Name=wpm/fast wpm (fast is for tags and cites), separated by ;, e.g. Me=250;Amy=200/300.", "readers-box"),
+            _ => return None,
+        })
+    }
+
+    fn one_line_value(self, p: &crate::preferences::Preferences) -> String {
+        use WordListTarget::*;
+        match self {
+            SpeechFolder => &p.speech_folder,
+            SendPrefix => &p.send_prefix,
+            ReadPrefix => &p.read_prefix,
+            MarkedPrefix => &p.marked_prefix,
+            AutoOpenFolder => &p.auto_open_folder,
+            QuickCardProfile => &p.quick_card_profile,
+            TimerAlerts => &p.timer_alerts,
+            TimerProfiles => &p.timer_profiles,
+            Readers => &p.readers,
+            _ => "",
+        }
+        .to_string()
+    }
+}
+
+/// Condense heading choices: `(settings.conf value, label)`.
+const CONDENSE_HEADING_CHOICES: [(&str, &str); 3] = [
+    ("respect", "Respect"),
+    ("strict", "Strict"),
+    ("demolish", "Demolish"),
+];
 
 /// Custom-dash choices: `(settings.conf value, label)`.
 const DASH_CHOICES: [(&str, &str); 5] = [
@@ -93,13 +147,15 @@ pub enum SettingsSection {
     Keybindings,
     ToggleFeatures,
     Timer,
+    SpeechDocs,
+    Files,
     Ai,
 }
 
 impl SettingsSection {
     /// Sidebar order, top to bottom. `ToggleFeatures` is deliberately last —
     /// the toggles belong at the bottom of the settings list.
-    fn all() -> [SettingsSection; 7] {
+    fn all() -> [SettingsSection; 9] {
         [
             SettingsSection::Appearance,
             SettingsSection::TextSettings,
@@ -107,6 +163,8 @@ impl SettingsSection {
             SettingsSection::Keybindings,
             SettingsSection::ToggleFeatures,
             SettingsSection::Timer,
+            SettingsSection::SpeechDocs,
+            SettingsSection::Files,
             SettingsSection::Ai,
         ]
     }
@@ -119,6 +177,8 @@ impl SettingsSection {
             SettingsSection::Keybindings => "Keybindings",
             SettingsSection::ToggleFeatures => "Toggle Features",
             SettingsSection::Timer => "Timer",
+            SettingsSection::SpeechDocs => "Speech Docs",
+            SettingsSection::Files => "Files",
             SettingsSection::Ai => "AI",
         }
     }
@@ -131,6 +191,8 @@ impl SettingsSection {
             SettingsSection::Keybindings => crate::icons::Icon::SettingsKeybindings,
             SettingsSection::ToggleFeatures => crate::icons::Icon::SettingsToggles,
             SettingsSection::Timer => crate::icons::Icon::Timer,
+            SettingsSection::SpeechDocs => crate::icons::Icon::FileDocx,
+            SettingsSection::Files => crate::icons::Icon::Folder,
             SettingsSection::Ai => crate::icons::Icon::Ai,
         }
     }
@@ -169,6 +231,9 @@ pub const SETTINGS_INDEX: &[(&str, SettingsSection)] = &[
     ("Change size", SettingsSection::TextSettings),
     ("Paste", SettingsSection::TextSettings),
     ("Condense by default", SettingsSection::TextSettings),
+    ("Normal text", SettingsSection::TextSettings),
+    ("Line spacing", SettingsSection::TextSettings),
+    ("Condense headings", SettingsSection::TextSettings),
     (
         "Mark collapsed newlines with ¶",
         SettingsSection::TextSettings,
@@ -191,20 +256,35 @@ pub const SETTINGS_INDEX: &[(&str, SettingsSection)] = &[
     ("Search From List", SettingsSection::ToggleFeatures),
     ("Whole words only", SettingsSection::ToggleFeatures),
     ("Command Palette", SettingsSection::ToggleFeatures),
-    ("Reopen Last Session", SettingsSection::ToggleFeatures),
     (
         "Navigation Menu Heading Fold Buttons",
         SettingsSection::ToggleFeatures,
     ),
     ("Card Numbers", SettingsSection::ToggleFeatures),
     ("Quote Extracted Undertags", SettingsSection::ToggleFeatures),
-    ("Print Header", SettingsSection::ToggleFeatures),
+    ("Paragraph integrity", SettingsSection::ToggleFeatures),
+    ("Show pilcrows", SettingsSection::ToggleFeatures),
     ("Spreading rate (wpm)", SettingsSection::ToggleFeatures),
     ("Speech button 1", SettingsSection::Timer),
     ("Speech button 2", SettingsSection::Timer),
     ("Speech button 3", SettingsSection::Timer),
     ("Prep time per team", SettingsSection::Timer),
     ("Timer Panel", SettingsSection::Timer),
+    ("Timer alerts", SettingsSection::Timer),
+    ("Timer profiles", SettingsSection::Timer),
+    ("Readers", SettingsSection::Timer),
+    ("Speech folder", SettingsSection::SpeechDocs),
+    ("Send prefix", SettingsSection::SpeechDocs),
+    ("Read prefix", SettingsSection::SpeechDocs),
+    ("Marked prefix", SettingsSection::SpeechDocs),
+    ("Print Header", SettingsSection::SpeechDocs),
+    ("Ribbon buttons", SettingsSection::SpeechDocs),
+    ("Autosave after idle", SettingsSection::Files),
+    ("Reopen Last Session", SettingsSection::Files),
+    ("Tub files", SettingsSection::Files),
+    ("Keep versions", SettingsSection::Files),
+    ("Auto-open folder", SettingsSection::Files),
+    ("Quick Card profile", SettingsSection::Files),
 ];
 
 /// Settings whose label contains every whitespace-separated word of `q`
@@ -298,6 +378,9 @@ pub struct SettingsModal {
     section: SettingsSection,
     /// Label of the row a search result jumped to, washed for about a second.
     flash: Option<&'static str>,
+    /// The Quick Card profile box holds a name `quick_cards::valid_name`
+    /// rejects; the saved profile is unchanged.
+    quick_card_profile_error: bool,
     ai_settings: Option<Entity<crate::ai::settings_view::AiSettingsView>>,
 }
 
@@ -324,6 +407,7 @@ impl SettingsModal {
             word_list_buffer: String::new(),
             section: SettingsSection::Appearance,
             flash: None,
+            quick_card_profile_error: false,
             ai_settings: crate::ai::store(cx)
                 .map(|store| cx.new(|cx| crate::ai::settings_view::AiSettingsView::new(store, cx))),
         }
@@ -349,7 +433,7 @@ impl SettingsModal {
                 let p = self.state.read(cx).preferences();
                 format!("{}\n{}", p.debater_name, p.school)
             }
-            WordListTarget::SettingsSearch => String::new(),
+            other => other.one_line_value(self.state.read(cx).preferences()),
         };
         self.editing_word_list = Some(target);
         self.focus_handle.clone().focus(window, cx);
@@ -359,6 +443,7 @@ impl SettingsModal {
     fn cancel_word_list_edit(&mut self) {
         self.editing_word_list = None;
         self.word_list_buffer.clear();
+        self.quick_card_profile_error = false;
     }
 
     /// Applies one keystroke to the word box. Enter inserts a real newline —
@@ -382,7 +467,13 @@ impl SettingsModal {
                 cx.notify();
                 return;
             }
-            "enter" if self.editing_word_list == Some(WordListTarget::SettingsSearch) => return,
+            "enter"
+                if self.editing_word_list.is_some_and(|t| {
+                    t == WordListTarget::SettingsSearch || t.one_line().is_some()
+                }) =>
+            {
+                return
+            }
             "enter" => self.word_list_buffer.push('\n'),
             "backspace" => {
                 self.word_list_buffer.pop();
@@ -404,16 +495,28 @@ impl SettingsModal {
             cx.notify();
             return;
         }
+        let mut profile_ok = true;
         self.state.update(cx, |s, cx| {
+            use WordListTarget::*;
             match target {
-                Some(WordListTarget::Autocorrect) => s.set_autocorrect_list(&text),
-                Some(WordListTarget::Acronyms) => s.set_acronym_rules(&text),
-                Some(WordListTarget::Tub) => s.set_tub_files(&text),
-                Some(WordListTarget::Header) => s.set_print_header_names(&text),
+                Some(Autocorrect) => s.set_autocorrect_list(&text),
+                Some(Acronyms) => s.set_acronym_rules(&text),
+                Some(Tub) => s.set_tub_files(&text),
+                Some(Header) => s.set_print_header_names(&text),
+                Some(SpeechFolder) => s.set_speech_folder(&text),
+                Some(SendPrefix) => s.set_send_prefix(&text),
+                Some(ReadPrefix) => s.set_read_prefix(&text),
+                Some(MarkedPrefix) => s.set_marked_prefix(&text),
+                Some(AutoOpenFolder) => s.set_auto_open_folder(&text),
+                Some(QuickCardProfile) => profile_ok = s.set_quick_card_profile(&text),
+                Some(TimerAlerts) => s.set_timer_alerts(&text),
+                Some(TimerProfiles) => s.set_timer_profiles(&text),
+                Some(Readers) => s.set_readers(&text),
                 _ => s.set_search_word_list(&text),
             }
             cx.notify();
         });
+        self.quick_card_profile_error = !profile_ok;
         cx.notify();
     }
 
@@ -842,7 +945,7 @@ impl SettingsModal {
                 let p = self.state.read(cx).preferences();
                 vec![p.debater_name.clone(), p.school.clone()]
             }
-            WordListTarget::SettingsSearch => Vec::new(),
+            _ => Vec::new(),
         };
         let editing = self.editing_word_list == Some(target);
         // While editing, paint the live buffer (which can hold a trailing
@@ -894,7 +997,7 @@ impl SettingsModal {
                         (WordListTarget::Acronyms, false) => {
                             "Acronym rules, one \"phrase = LETTERS\" per line (e.g. weapons of mass destruction = WMD). Click to edit."
                         }
-                        (WordListTarget::SettingsSearch, _) => "",
+                        _ => "",
                     }),
             )
             .child(
@@ -905,7 +1008,7 @@ impl SettingsModal {
                         WordListTarget::Acronyms => "acronym-rules-box",
                         WordListTarget::Tub => "tub-files-box",
                         WordListTarget::Header => "print-header-box",
-                        WordListTarget::SettingsSearch => "settings-search-box",
+                        _ => "settings-search-box",
                     })
                     .w_full()
                     .min_h(px(96.0))
@@ -1057,6 +1160,34 @@ impl SettingsModal {
                 Some(kind) => s.set_card_size_points(kind, points),
                 None => s.set_cite_size_points(points),
             }
+            cx.notify();
+        });
+        cx.notify();
+    }
+
+    fn adjust_normal_size(&mut self, delta: i32, cx: &mut Context<Self>) {
+        self.state.update(cx, |s, cx| {
+            let current = (s.preferences().normal_text_size_half_points / 2) as i32;
+            s.set_normal_size_points((current + delta).max(0) as u16);
+            cx.notify();
+        });
+        cx.notify();
+    }
+
+    /// Steps line spacing by 0.1 per click.
+    fn adjust_line_spacing(&mut self, delta: i32, cx: &mut Context<Self>) {
+        self.state.update(cx, |s, cx| {
+            let tenths = (s.preferences().line_spacing * 10.0).round() as i32 + delta;
+            s.set_line_spacing(tenths as f32 / 10.0);
+            cx.notify();
+        });
+        cx.notify();
+    }
+
+    fn adjust_keep_versions(&mut self, delta: i32, cx: &mut Context<Self>) {
+        self.state.update(cx, |s, cx| {
+            let next = (s.preferences().keep_versions as i32 + delta).max(0) as u32;
+            s.set_keep_versions(next);
             cx.notify();
         });
         cx.notify();
@@ -1923,7 +2054,14 @@ mod view;
 
 #[cfg(test)]
 mod tests {
-    use super::{search_settings, SETTINGS_INDEX};
+    use super::{search_settings, SettingsSection, SETTINGS_INDEX};
+
+    #[test]
+    fn search_finds_the_copy_prefixes_in_speech_docs() {
+        let hits = search_settings("prefix");
+        assert_eq!(hits.len(), 3, "{hits:?}");
+        assert!(hits.iter().all(|(_, s)| *s == SettingsSection::SpeechDocs));
+    }
 
     #[test]
     fn search_finds_a_setting_by_any_word_ignoring_case() {

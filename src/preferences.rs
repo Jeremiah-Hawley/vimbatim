@@ -90,6 +90,8 @@ pub struct Preferences {
     pub command_palette_enabled: bool,
     pub working_directory: Option<std::path::PathBuf>,
     pub expanded_dirs: Vec<std::path::PathBuf>,
+    /// Labels of SPEECH ribbon buttons the user hid in Settings -> Speech Docs.
+    pub hidden_ribbon_buttons: Vec<String>,
 }
 
 impl Default for Preferences {
@@ -165,6 +167,7 @@ impl Default for Preferences {
             command_palette_enabled: false,
             working_directory: None,
             expanded_dirs: Vec::new(),
+            hidden_ribbon_buttons: Vec::new(),
         }
     }
 }
@@ -324,6 +327,16 @@ impl Preferences {
                     .collect()
             })
             .unwrap_or_default();
+        p.hidden_ribbon_buttons = values
+            .get("hidden_ribbon_buttons")
+            .map(|v| {
+                v.split(',')
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .map(String::from)
+                    .collect()
+            })
+            .unwrap_or_default();
         Ok(p)
     }
 
@@ -409,6 +422,10 @@ impl Preferences {
                 "prep_remaining_team_2_seconds",
                 self.prep_remaining_team_2_seconds.to_string(),
             ),
+            (
+                "hidden_ribbon_buttons",
+                self.hidden_ribbon_buttons.join(","),
+            ),
         ] {
             Self::update(path, key, &value)?;
         }
@@ -432,6 +449,24 @@ mod tests {
         p.extract_undertag_quotes = true;
         p.save(&path).unwrap();
         assert!(Preferences::load(&path).unwrap().extract_undertag_quotes);
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn hidden_ribbon_buttons_default_empty_and_round_trip() {
+        let path = std::env::temp_dir().join(format!(
+            "vimbatim-pref-{}-hidden_ribbon_buttons.conf",
+            std::process::id()
+        ));
+        std::fs::write(&path, "").unwrap();
+        let mut p = Preferences::load(&path).unwrap();
+        assert!(p.hidden_ribbon_buttons.is_empty());
+        p.hidden_ribbon_buttons = vec!["Send to End".into(), "Cite Request".into()];
+        p.save(&path).unwrap();
+        assert_eq!(
+            Preferences::load(&path).unwrap().hidden_ribbon_buttons,
+            ["Send to End", "Cite Request"]
+        );
         std::fs::remove_file(&path).ok();
     }
 

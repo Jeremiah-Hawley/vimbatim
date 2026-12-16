@@ -15310,3 +15310,134 @@ fn toggle_show_formatting_flips_the_flag_and_leaves_the_document_alone() {
     s.toggle_show_formatting();
     assert!(!s.ui.show_formatting);
 }
+
+/// Runs `set` against a fresh settings.conf and reads the file back.
+fn settings_round_trip(
+    name: &str,
+    set: impl FnOnce(&mut AppState),
+) -> crate::preferences::Preferences {
+    let mut s = make_state("", 0, None);
+    s.settings_path = temp_test_dir(name).join("settings.conf");
+    std::fs::write(&s.settings_path, "").unwrap();
+    set(&mut s);
+    crate::preferences::Preferences::load(&s.settings_path).unwrap()
+}
+
+#[test]
+fn speech_folder_setter_round_trips() {
+    let p = settings_round_trip("set_speech_folder", |s| {
+        s.set_speech_folder("/tmp/speeches")
+    });
+    assert_eq!(p.speech_folder, "/tmp/speeches");
+}
+
+#[test]
+fn copy_prefix_setters_round_trip() {
+    let p = settings_round_trip("set_prefixes", |s| {
+        s.set_send_prefix("S_");
+        s.set_read_prefix("R_");
+        s.set_marked_prefix("M_");
+    });
+    assert_eq!(
+        (
+            p.send_prefix.as_str(),
+            p.read_prefix.as_str(),
+            p.marked_prefix.as_str()
+        ),
+        ("S_", "R_", "M_")
+    );
+}
+
+#[test]
+fn keep_versions_setter_round_trips_and_clamps() {
+    assert_eq!(
+        settings_round_trip("set_keep_versions", |s| s.set_keep_versions(7)).keep_versions,
+        7
+    );
+    assert_eq!(
+        settings_round_trip("set_keep_versions_max", |s| s.set_keep_versions(500)).keep_versions,
+        100
+    );
+}
+
+#[test]
+fn auto_open_folder_setter_round_trips() {
+    let p = settings_round_trip("set_auto_open", |s| s.set_auto_open_folder("/tmp/drop"));
+    assert_eq!(p.auto_open_folder, "/tmp/drop");
+}
+
+#[test]
+fn quick_card_profile_setter_round_trips() {
+    let p = settings_round_trip("set_qc_profile", |s| {
+        assert!(s.set_quick_card_profile("Aff"))
+    });
+    assert_eq!(p.quick_card_profile, "Aff");
+}
+
+#[test]
+fn quick_card_profile_rejects_an_invalid_name() {
+    let p = settings_round_trip("set_qc_profile_bad", |s| {
+        assert!(s.set_quick_card_profile("Aff"));
+        assert!(!s.set_quick_card_profile("a/b"));
+        assert!(!s.set_quick_card_profile(""));
+        assert_eq!(s.preferences.quick_card_profile, "Aff");
+    });
+    assert_eq!(p.quick_card_profile, "Aff");
+}
+
+#[test]
+fn normal_size_setter_round_trips_in_points_and_clamps() {
+    let p = settings_round_trip("set_normal_size", |s| s.set_normal_size_points(12));
+    assert_eq!(p.normal_text_size_half_points, 24);
+    let p = settings_round_trip("set_normal_size_max", |s| s.set_normal_size_points(99));
+    assert_eq!(p.normal_text_size_half_points, 96);
+}
+
+#[test]
+fn condense_heading_mode_setter_round_trips() {
+    let p = settings_round_trip("set_condense_mode", |s| {
+        s.set_condense_heading_mode("demolish")
+    });
+    assert_eq!(p.condense_heading_mode, "demolish");
+}
+
+#[test]
+fn timer_text_setters_round_trip() {
+    let p = settings_round_trip("set_timer_text", |s| {
+        s.set_timer_alerts("10,5");
+        s.set_timer_profiles("X=1,2,3,4");
+        s.set_readers("Amy=200/300");
+    });
+    assert_eq!(
+        (
+            p.timer_alerts.as_str(),
+            p.timer_profiles.as_str(),
+            p.readers.as_str()
+        ),
+        ("10,5", "X=1,2,3,4", "Amy=200/300")
+    );
+}
+
+#[test]
+fn paragraph_integrity_and_pilcrow_toggles_persist() {
+    let p = settings_round_trip("toggle_integrity_pilcrows", |s| {
+        s.toggle_paragraph_integrity();
+        s.toggle_pilcrows();
+    });
+    assert!(p.paragraph_integrity && p.pilcrows);
+}
+
+#[test]
+fn ribbon_button_visibility_hides_shows_and_persists() {
+    let p = settings_round_trip("ribbon_button_visible", |s| {
+        s.set_ribbon_button_visible("Send to End", false);
+        s.set_ribbon_button_visible("Share Room", false);
+        s.set_ribbon_button_visible("Send to End", false);
+    });
+    assert_eq!(p.hidden_ribbon_buttons, ["Send to End", "Share Room"]);
+    let p = settings_round_trip("ribbon_button_visible_again", |s| {
+        s.set_ribbon_button_visible("Send to End", false);
+        s.set_ribbon_button_visible("Send to End", true);
+    });
+    assert!(p.hidden_ribbon_buttons.is_empty());
+}
