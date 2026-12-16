@@ -24,6 +24,7 @@ spellbook = "0.4.2"
 ttf-parser = "0.25"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+arboard = "3"
 
 [dev-dependencies]
 gpui = { git = "https://github.com/zed-industries/zed", rev = "ced90fc636c4ede05402befc38a63bae7fd741bd", features = ["test-support"] }

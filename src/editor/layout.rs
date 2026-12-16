@@ -5,7 +5,8 @@ use std::rc::Rc;
 use crate::document_ops::paragraph_run_char_spans;
 use crate::docx_parser::{Drawing, ListKind, Paragraph, Run, OBJECT_CHAR};
 use crate::editor::style::{
-    char_drawing, effective_char_advance_ratio, effective_char_size_px, line_font_px, run_is_hidden,
+    char_drawing, char_note, effective_char_advance_ratio, effective_char_size_px, line_font_px,
+    note_mark_width_px, run_is_hidden,
 };
 
 const LINE_HEIGHT_RATIO: f32 = 20.0 / 14.0;
@@ -733,6 +734,17 @@ pub(crate) fn drawing_size_px(drawing: &Drawing, zoom: f32, max_width_px: f32) -
     }
 }
 
+/// The key a picture's decoded image is cached under: its relationship id,
+/// or for one inserted this session (no id until saved) its bytes' address.
+// ponytail: an address can be reused after the picture is dropped; key by a content hash if a stale image ever shows
+pub(crate) fn picture_key(drawing: &Drawing) -> Option<String> {
+    match (&drawing.embed, &drawing.new_media) {
+        (Some(id), _) => Some(id.clone()),
+        (None, Some(m)) => Some(format!("new:{:p}", std::sync::Arc::as_ptr(m))),
+        (None, None) => None,
+    }
+}
+
 /// The tallest picture on row `[row_start, row_end)` of `para`, if any.
 fn row_picture_height_px(
     para: Option<&Paragraph>,
@@ -822,7 +834,7 @@ pub(crate) fn split_object_spans(
     for &(start, end, run_idx) in run_spans {
         let is_picture_run = para
             .and_then(|p| p.runs.get(run_idx))
-            .is_some_and(|r| r.drawing.is_some());
+            .is_some_and(|r| r.drawing.is_some() || r.footnote.is_some());
         if !is_picture_run {
             out.push((start, end, run_idx));
             continue;
@@ -989,8 +1001,11 @@ fn char_advance_px(
     if let Some(drawing) = char_drawing(para, spans, char_idx) {
         return drawing_size_px(drawing, zoom, f32::INFINITY).0;
     }
-    effective_char_size_px(para, spans, char_idx, normal_size_px, zoom)
-        * effective_char_advance_ratio(para, spans, char_idx, body_font)
+    let size = effective_char_size_px(para, spans, char_idx, normal_size_px, zoom);
+    if char_note(para, spans, char_idx).is_some() {
+        return note_mark_width_px(size);
+    }
+    size * effective_char_advance_ratio(para, spans, char_idx, body_font)
 }
 
 // Pure horizontal and text-span coordinate transforms.

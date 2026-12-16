@@ -148,6 +148,7 @@ pub fn decode(metadata: &str, plain_text: &str) -> Option<(Vec<Run>, Vec<Paragra
             // Pictures don't travel through the clipboard: a copied one pastes
             // as a bare `OBJECT_CHAR`, which saving drops.
             drawing: None,
+            ..Default::default()
         });
         offset += len;
     }

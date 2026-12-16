@@ -24,24 +24,26 @@ use crate::keybinds::{
     read_mode_key, AddQuickCardAction, AnalyticAction, ArrangeSpeechDocAction, AutoCiteAction,
     BlockAction, BoldAction, CiteAction, ClearDropzoneAction, ClearFormattingAction,
     CloseTabAction, CommandPaletteAction, CondenseAction, CopyAction, CopyPreviousCiteAction,
-    CreateReferenceAction, CutAction, DeleteHeadingAction, DeleteTagsAction, DropMarkerAction,
-    EmphasisAction, EmphasizeAcronymAction, ExpandQuickCardAction, FindAction, FindReplaceAction,
-    HatAction, HighlightAcronymAction, HighlightAction, HighlightUnderlinedAction, ItalicAction,
-    LockHighlightingAction, ManageQuickCardsAction, MarkSpeechDocAction, MoveSectionToBottomAction,
-    NewFileAction, NewSpeechDocAction, NewTabAction, NextBlockAction, NextHatAction,
-    NextHeadingAction, NextPocketAction, NextTabAction, NextTagAction, NumberTagsAction,
-    OpenFileAction, OpenFolderAction, OpenStatsAction, PasteAction, PasteCondenseAction,
-    PasteSmartAction, PasteWithoutFormattingAction, PocketAction, PopOutTimerAction,
-    PrevBlockAction, PrevHatAction, PrevHeadingAction, PrevPocketAction, PrevTabAction,
-    PrevTagAction, ReadModeKey, RecoverPreviousVersionAction, RedoAction, RefreshFileTreeAction,
-    RegrowAction, ReopenClosedTabAction, RepairParagraphIntegrityAction, SaveAction, SaveAsAction,
+    CopyRichTextAction, CreateReferenceAction, CutAction, DeleteHeadingAction, DeleteTagsAction,
+    DropMarkerAction, EmphasisAction, EmphasizeAcronymAction, ExpandQuickCardAction, FindAction,
+    FindReplaceAction, HatAction, HighlightAcronymAction, HighlightAction,
+    HighlightUnderlinedAction, InsertPictureAction, ItalicAction, LockHighlightingAction,
+    ManageQuickCardsAction, MarkSpeechDocAction, MoveSectionToBottomAction, NewFileAction,
+    NewSpeechDocAction, NewTabAction, NextBlockAction, NextHatAction, NextHeadingAction,
+    NextPocketAction, NextTabAction, NextTagAction, NumberTagsAction, OpenFileAction,
+    OpenFolderAction, OpenStatsAction, PasteAction, PasteCondenseAction, PasteSmartAction,
+    PasteWithoutFormattingAction, PocketAction, PopOutTimerAction, PrevBlockAction, PrevHatAction,
+    PrevHeadingAction, PrevPocketAction, PrevTabAction, PrevTagAction, ReadModeKey,
+    RecoverPreviousVersionAction, RedoAction, RefreshFileTreeAction, RegrowAction,
+    ReopenClosedTabAction, RepairParagraphIntegrityAction, SaveAction, SaveAsAction,
     SaveMarkedCardsAction, SaveReadDocAction, SaveSendDocAction, SelectAllAction,
     SelectSimilarFormattingAction, SendToDropzoneAction, SendToSpeechAction, SendToSpeechEndAction,
     ShowRecentMessagesAction, ShrinkAction, ShrinkAllAction, ShrinkPilcrowsAction,
-    SmartShrinkAction, StartTimerAction, SwitchActivePaneAction, TagAction, TogglePaintbrushAction,
-    ToggleReadModeAction, ToggleSettingsAction, ToggleSidebarAction, ToggleSidebarModeAction,
-    ToggleUnderlineModeAction, UnderlineAcronymAction, UnderlineAction, UnderlineKeyAction,
-    UndoAction, UnshrinkAllAction, WikifiAction, ZoomInAction, ZoomOutAction, ZoomResetAction,
+    SmartShrinkAction, StartTimerAction, SubscriptAction, SuperscriptAction,
+    SwitchActivePaneAction, TagAction, TogglePaintbrushAction, ToggleReadModeAction,
+    ToggleSettingsAction, ToggleSidebarAction, ToggleSidebarModeAction, ToggleUnderlineModeAction,
+    UnderlineAcronymAction, UnderlineAction, UnderlineKeyAction, UndoAction, UnshrinkAllAction,
+    WikifiAction, ZoomInAction, ZoomOutAction, ZoomResetAction,
 };
 use crate::recovery_prompt::RecoveryPrompt;
 use crate::settings_modal::SettingsModal;
@@ -877,22 +879,59 @@ impl MainWindow {
             let Some(item) = cx.read_from_clipboard() else {
                 return;
             };
-            let Some(text) = item.text() else { return };
-            let rich = item
-                .metadata()
-                .and_then(|m| crate::rich_clipboard::decode(m, &text));
-            s.update(cx, |st, cx| {
-                match rich {
-                    Some((runs, paras)) => {
-                        st.insert_str_with_runs_and_paragraphs(&text, &runs, &paras)
+            // A copied picture (a screenshot, an image from a browser). Only
+            // when there's no text: Word can put a rendering of copied text
+            // on the clipboard beside the text itself.
+            let picture = item
+                .text()
+                .is_none()
+                .then(|| {
+                    item.entries().iter().find_map(|e| match e {
+                        ClipboardEntry::Image(img)
+                            if matches!(img.format, ImageFormat::Png | ImageFormat::Jpeg) =>
+                        {
+                            Some(img.bytes.clone())
+                        }
+                        _ => None,
+                    })
+                })
+                .flatten();
+            if let Some(bytes) = picture {
+                s.update(cx, |st, cx| {
+                    if let Err(msg) = st.insert_picture(bytes) {
+                        st.info(msg);
                     }
-                    // Foreign clipboard content: no formatting to restore, but
-                    // still a paste — the paste path is what leaves the line
-                    // it lands in with its own card style.
-                    None => st.insert_str_with_runs(&text, &[]),
-                }
+                    cx.notify();
+                });
+                return;
+            }
+            let Some(text) = item.text() else { return };
+            // HTML only when this isn't Vimbatim's own copy.
+            // ponytail: arboard errors (no display, no HTML flavor) read as no HTML
+            let html = item
+                .metadata()
+                .is_none()
+                .then(|| {
+                    arboard::Clipboard::new()
+                        .and_then(|mut c| c.get().html())
+                        .ok()
+                })
+                .flatten();
+            s.update(cx, |st, cx| {
+                st.paste_clipboard(&text, item.metadata().map(|m| m.as_str()), html.as_deref());
                 cx.notify();
             });
+        });
+
+        let s = state.clone();
+        cx.on_action(move |_: &CopyRichTextAction, cx| {
+            let Some((plain, html)) = s.read(cx).rich_text_for_copy() else {
+                return;
+            };
+            // ponytail: separate from Copy so Copy keeps Vimbatim's exact in-app metadata; one item with both flavors if GPUI gains HTML
+            if let Ok(mut c) = arboard::Clipboard::new() {
+                c.set().html(html, Some(plain)).ok();
+            }
         });
 
         let s = state.clone();
@@ -987,6 +1026,51 @@ impl MainWindow {
                 st.shrink_text();
                 cx.notify();
             });
+        });
+
+        let s = state.clone();
+        cx.on_action(move |_: &SuperscriptAction, cx| {
+            s.update(cx, |st, cx| {
+                st.superscript();
+                cx.notify();
+            });
+        });
+
+        let s = state.clone();
+        cx.on_action(move |_: &SubscriptAction, cx| {
+            s.update(cx, |st, cx| {
+                st.subscript();
+                cx.notify();
+            });
+        });
+
+        let s = state.clone();
+        cx.on_action(move |_: &InsertPictureAction, cx| {
+            let rx = cx.prompt_for_paths(PathPromptOptions {
+                files: true,
+                directories: false,
+                multiple: false,
+                prompt: None,
+            });
+            let s = s.clone();
+            cx.spawn(async move |cx| {
+                let Ok(Ok(Some(paths))) = rx.await else {
+                    return;
+                };
+                let Some(path) = paths.into_iter().next() else {
+                    return;
+                };
+                s.update(cx, |st, cx| {
+                    let result = std::fs::read(&path)
+                        .map_err(|e| format!("Couldn't read the picture: {e}"))
+                        .and_then(|bytes| st.insert_picture(bytes));
+                    if let Err(msg) = result {
+                        st.info(msg);
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
         });
 
         let s = state.clone();

@@ -67,6 +67,8 @@ fn rendered_lines_keep_their_height_without_a_cursor() {
                     None,
                     marker.then(|| gpui::div().child("•").into_any_element()),
                     f32::INFINITY,
+                    11.0,
+                    &|_| Default::default(),
                 );
                 assert_eq!(
                     line.style().flex_shrink,
@@ -3397,6 +3399,7 @@ fn picture(cx_px: u64, cy_px: u64) -> crate::docx_parser::Drawing {
         embed: Some("rId5".into()),
         cx: cx_px * 9525,
         cy: cy_px * 9525,
+        new_media: None,
     }
 }
 

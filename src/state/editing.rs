@@ -3,6 +3,7 @@ use super::*;
 use crate::app::command::AppCommand;
 use crate::app::repository::{SettingsRepository, WorkspaceRepository};
 use crate::app::store::SettingsStore;
+use crate::document::VertAlign;
 use crate::document_ops::{
     backspace_boundary, delete_boundary, is_structural, plain_blank_paragraph, remap_folds,
     BoundaryAction,
@@ -2362,6 +2363,16 @@ impl AppState {
         self.apply_formatting_to_selection(FormatOp::Strikethrough(true));
     }
 
+    /// Toggles superscript on the selection (`<w:vertAlign>`).
+    pub fn superscript(&mut self) {
+        self.apply_formatting_to_selection(FormatOp::VertAlign(VertAlign::Super));
+    }
+
+    /// Toggles subscript on the selection.
+    pub fn subscript(&mut self) {
+        self.apply_formatting_to_selection(FormatOp::VertAlign(VertAlign::Sub));
+    }
+
     /// Restores every run fully inside `[start, end)` that is sitting at
     /// Shrink's `small` size back to `normal`, leaving every other size alone.
     ///
@@ -3364,6 +3375,79 @@ impl AppState {
         if let Some(rec) = self.global_vim.vim_insertion_recording.as_mut() {
             rec.push_str(text);
         }
+    }
+
+    /// Paste from the system clipboard: Vimbatim's own metadata wins (HTML is
+    /// ignored, so nothing is formatted twice), then HTML from Word, Google
+    /// Docs or a browser, then plain text.
+    pub fn paste_clipboard(&mut self, text: &str, metadata: Option<&str>, html: Option<&str>) {
+        if let Some((runs, paras)) = metadata.and_then(|m| crate::rich_clipboard::decode(m, text)) {
+            return self.insert_str_with_runs_and_paragraphs(text, &runs, &paras);
+        }
+        match html.filter(|h| !h.trim().is_empty()) {
+            Some(h) => {
+                let size = self.effective_normal_size_half_points();
+                let (plain, runs, paras) = crate::html_paste::paragraphs_to_paste(
+                    &crate::html_paste::html_to_paragraphs(h, size),
+                );
+                self.insert_str_with_runs_and_paragraphs(&plain, &runs, &paras);
+            }
+            None => self.insert_str_with_runs(text, &[]),
+        }
+    }
+
+    /// `(plain text, HTML)` of the selection, else the cursor's card.
+    pub fn rich_text_for_copy(&self) -> Option<(String, String)> {
+        let paras = self.copy_source()?;
+        Some((
+            crate::html_paste::paragraphs_to_paste(&paras).0,
+            crate::html_paste::paragraphs_to_html(&paras),
+        ))
+    }
+
+    /// Inserts a PNG or JPEG at the cursor as one undo step, its width capped
+    /// to the page's text width. The bytes ride on the run (`NewMedia`) until
+    /// a save writes them into the file.
+    pub fn insert_picture(&mut self, bytes: Vec<u8>) -> Result<(), String> {
+        use crate::document::{Drawing, NewMedia, OBJECT_CHAR};
+        const REFUSED: &str = "Only PNG and JPEG pictures can be inserted";
+        let ext = crate::picture::image_ext(&bytes).ok_or(REFUSED)?;
+        let (w, h) = crate::picture::image_size(&bytes).ok_or(REFUSED)?;
+        // ponytail: Letter with 1in margins (6.5in at 96 DPI); read the file's sectPr if A4 users notice
+        let (cx, cy) = crate::picture::capped_extent(w, h, 624.0);
+        let tab = self
+            .workspace
+            .tabs
+            .get(self.workspace.active_tab)
+            .ok_or("No active tab")?;
+        let doc_pr = tab
+            .document
+            .paragraphs()
+            .iter()
+            .flat_map(|p| {
+                p.unsupported_xml.iter().map(|x| x.as_str()).chain(
+                    p.runs
+                        .iter()
+                        .filter_map(|r| Some(&*r.drawing.as_ref()?.xml)),
+                )
+            })
+            .map(crate::picture::max_doc_pr_id)
+            .max()
+            .unwrap_or(0)
+            + 1;
+        let run = Run {
+            text: OBJECT_CHAR.to_string(),
+            drawing: Some(Drawing {
+                xml: crate::picture::drawing_xml("", cx, cy, doc_pr).into(),
+                embed: None,
+                cx,
+                cy,
+                new_media: Some(std::sync::Arc::new(NewMedia { bytes, ext })),
+            }),
+            ..Run::default()
+        };
+        self.insert_str_with_runs_and_paragraphs(&OBJECT_CHAR.to_string(), &[run], &[]);
+        Ok(())
     }
 }
 

@@ -294,6 +294,9 @@ pub enum KeybindAction {
     Underline,
     Shrink,
     ClearFormatting,
+    Superscript,
+    Subscript,
+    InsertPicture,
     PasteSmart,
     Condense,
     Pocket,
@@ -337,6 +340,7 @@ pub enum KeybindAction {
     OpenStats,
     AutoCite,
     CopyPreviousCite,
+    CopyRichText,
     AiRepairText,
     AiRepairFormatting,
     AiTranslate,
@@ -402,6 +406,9 @@ impl KeybindAction {
             Underline,
             Shrink,
             ClearFormatting,
+            Superscript,
+            Subscript,
+            InsertPicture,
             PasteSmart,
             Condense,
             Pocket,
@@ -445,6 +452,7 @@ impl KeybindAction {
             OpenStats,
             AutoCite,
             CopyPreviousCite,
+            CopyRichText,
             AiRepairText,
             AiRepairFormatting,
             AiTranslate,
@@ -510,6 +518,9 @@ impl KeybindAction {
             Underline => "Underline",
             Shrink => "Shrink",
             ClearFormatting => "Clear Formatting",
+            Superscript => "Superscript",
+            Subscript => "Subscript",
+            InsertPicture => "Insert Picture",
             PasteSmart => "Paste (Smart)",
             Condense => "Condense",
             Pocket => "Pocket",
@@ -557,6 +568,7 @@ impl KeybindAction {
             OpenStats => "Word Count",
             AutoCite => "Auto Cite",
             CopyPreviousCite => "Copy Previous Cite",
+            CopyRichText => "Copy as Rich Text",
             AiRepairText => "Repair Text",
             AiRepairFormatting => "Repair Formatting",
             AiTranslate => "Translate",
@@ -640,8 +652,10 @@ impl KeybindAction {
                 C::General
             }
             Bold | Italic | Underline | Shrink | ShrinkAll | UnshrinkAll | SmartShrink | Regrow
-            | ShrinkPilcrows | PasteCondense | ClearFormatting | UnderlineAcronym
-            | UnderlineKey | ToggleUnderlineMode => C::TextFormatting,
+            | ShrinkPilcrows | PasteCondense | ClearFormatting | Superscript | Subscript
+            | InsertPicture | UnderlineAcronym | UnderlineKey | ToggleUnderlineMode => {
+                C::TextFormatting
+            }
             PasteSmart | Condense | Pocket | Hat | Block | Tag | Cite | Analytic | Emphasis
             | EmphasizeAcronym => C::CardStyles,
             Highlight | HighlightAcronym | HighlightUnderlined | LockHighlighting
@@ -652,6 +666,7 @@ impl KeybindAction {
             | OpenStats
             | AutoCite
             | CopyPreviousCite
+            | CopyRichText
             | AiRepairText
             | AiRepairFormatting
             | AiTranslate
@@ -692,6 +707,9 @@ impl KeybindAction {
             Underline => "underline",
             Shrink => "shrink",
             ClearFormatting => "clear",
+            Superscript => "superscript",
+            Subscript => "subscript",
+            InsertPicture => "insert_picture",
             PasteSmart => "paste",
             Condense => "condense",
             Pocket => "pocket_hotkey",
@@ -735,6 +753,7 @@ impl KeybindAction {
             OpenStats => "open_stats",
             AutoCite => "auto_cite",
             CopyPreviousCite => "copy_previous_cite",
+            CopyRichText => "copy_rich_text",
             AiRepairText => "ai_repair_text",
             AiRepairFormatting => "ai_repair_formatting",
             AiTranslate => "ai_translate",
@@ -811,6 +830,10 @@ impl KeybindAction {
             Underline => KeyCombo::new(true, false, false, "u"),
             Shrink => KeyCombo::new(false, false, true, "f3"),
             ClearFormatting => KeyCombo::new(false, false, false, "f12"),
+            Superscript => KeyCombo::new(true, true, false, "="),
+            // Ships unbound: Word's Ctrl+= is `ZoomIn` here.
+            Subscript => KeyCombo::new(false, false, false, ""),
+            InsertPicture => KeyCombo::new(false, false, false, ""),
             PasteSmart => KeyCombo::new(false, false, false, "f2"),
             Condense => KeyCombo::new(false, false, false, "f3"),
             Pocket => KeyCombo::new(false, false, false, "f4"),
@@ -855,6 +878,7 @@ impl KeybindAction {
             OpenStats => KeyCombo::new(true, true, false, "i"),
             AutoCite => KeyCombo::new(true, false, false, "f8"),
             CopyPreviousCite => KeyCombo::new(false, false, true, "f8"),
+            CopyRichText => KeyCombo::new(false, false, false, ""),
             AiRepairText => KeyCombo::new(false, false, false, ""),
             AiRepairFormatting => KeyCombo::new(false, false, false, ""),
             AiTranslate => KeyCombo::new(false, false, false, ""),
@@ -1225,6 +1249,9 @@ actions!(
         UnderlineAction,
         ShrinkAction,
         ClearFormattingAction,
+        SuperscriptAction,
+        SubscriptAction,
+        InsertPictureAction,
         PasteSmartAction,
         CondenseAction,
         PocketAction,
@@ -1268,6 +1295,7 @@ actions!(
         OpenStatsAction,
         AutoCiteAction,
         CopyPreviousCiteAction,
+        CopyRichTextAction,
         AiRepairTextAction,
         AiRepairFormattingAction,
         AiTranslateAction,
@@ -1382,6 +1410,9 @@ pub fn rebuild_keymap(cx: &mut App, keybinds: &Keybinds) {
     bindings.extend(bind_all(keybinds, Underline, UnderlineAction));
     bindings.extend(bind_all(keybinds, Shrink, ShrinkAction));
     bindings.extend(bind_all(keybinds, ClearFormatting, ClearFormattingAction));
+    bindings.extend(bind_all(keybinds, Superscript, SuperscriptAction));
+    bindings.extend(bind_all(keybinds, Subscript, SubscriptAction));
+    bindings.extend(bind_all(keybinds, InsertPicture, InsertPictureAction));
     bindings.extend(bind_all(keybinds, PasteSmart, PasteSmartAction));
     bindings.extend(bind_all(keybinds, Condense, CondenseAction));
     bindings.extend(bind_all(keybinds, Pocket, PocketAction));
@@ -1429,6 +1460,7 @@ pub fn rebuild_keymap(cx: &mut App, keybinds: &Keybinds) {
     bindings.extend(bind_all(keybinds, OpenStats, OpenStatsAction));
     bindings.extend(bind_all(keybinds, AutoCite, AutoCiteAction));
     bindings.extend(bind_all(keybinds, CopyPreviousCite, CopyPreviousCiteAction));
+    bindings.extend(bind_all(keybinds, CopyRichText, CopyRichTextAction));
     bindings.extend(bind_all(keybinds, AiRepairText, AiRepairTextAction));
     bindings.extend(bind_all(
         keybinds,
@@ -1523,6 +1555,9 @@ pub fn action_for(action: KeybindAction) -> Box<dyn Action> {
         Underline => Box::new(UnderlineAction),
         Shrink => Box::new(ShrinkAction),
         ClearFormatting => Box::new(ClearFormattingAction),
+        Superscript => Box::new(SuperscriptAction),
+        Subscript => Box::new(SubscriptAction),
+        InsertPicture => Box::new(InsertPictureAction),
         PasteSmart => Box::new(PasteSmartAction),
         Condense => Box::new(CondenseAction),
         Pocket => Box::new(PocketAction),
@@ -1566,6 +1601,7 @@ pub fn action_for(action: KeybindAction) -> Box<dyn Action> {
         OpenStats => Box::new(OpenStatsAction),
         AutoCite => Box::new(AutoCiteAction),
         CopyPreviousCite => Box::new(CopyPreviousCiteAction),
+        CopyRichText => Box::new(CopyRichTextAction),
         AiRepairText => Box::new(AiRepairTextAction),
         AiRepairFormatting => Box::new(AiRepairFormattingAction),
         AiTranslate => Box::new(AiTranslateAction),

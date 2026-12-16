@@ -8,9 +8,10 @@ use zip::write::SimpleFileOptions;
 use zip::ZipArchive;
 use zip::ZipWriter;
 
+use crate::document::NewMedia;
 pub use crate::document::{
-    Alignment, CardStyle, DocDefaults, Drawing, ListItem, ListKind, NewDocStyle, Paragraph, Run,
-    OBJECT_CHAR,
+    Alignment, CardStyle, DocDefaults, Drawing, FootnoteRef, ListItem, ListKind, NewDocStyle,
+    NoteKind, Paragraph, Run, VertAlign, OBJECT_CHAR,
 };
 
 /// Elements that represent real content `Paragraph`/`Run` can't model, so a
@@ -19,14 +20,8 @@ pub use crate::document::{
 /// Deliberately narrow — see `Paragraph::unsupported_xml`'s doc comment for
 /// why this must NOT be "anything not explicitly handled" (that would also
 /// catch harmless, common elements like bookmarks and proofing marks).
-const UNSUPPORTED_INLINE_TAGS: &[&[u8]] = &[
-    b"w:hyperlink",
-    b"w:drawing",
-    b"w:footnoteReference",
-    b"w:endnoteReference",
-    b"w:fldSimple",
-    b"w:instrText",
-];
+const UNSUPPORTED_INLINE_TAGS: &[&[u8]] =
+    &[b"w:hyperlink", b"w:drawing", b"w:fldSimple", b"w:instrText"];
 
 /// The save-time constants needed to reconstruct a real .docx file around
 /// whatever a tab's live `paragraphs` currently holds. `raw_zip` is the
@@ -59,6 +54,9 @@ pub struct DocxOrigin {
     /// Verbatim renders with the body font and size *it* declares rather than
     /// this app's settings. Empty for a document that declares none.
     pub doc_defaults: DocDefaults,
+    /// Footnote and endnote text by kind and id, shown read-only. The notes
+    /// parts themselves are copied verbatim on save.
+    pub notes: HashMap<(NoteKind, String), String>,
 }
 
 impl DocxOrigin {
@@ -97,12 +95,14 @@ impl DocxOrigin {
          * by `save` and `save_snapshot` so the two differ only in the
          * compression they ask for.
          */
-        let new_xml = rebuild_document_xml(&self.preamble, &self.sect_pr, paragraphs);
+        let media = plan_media_in_zip(&self.raw_zip, paragraphs)?;
+        let new_xml = rebuild_document_xml_with(&self.preamble, &self.sect_pr, paragraphs, &media);
         let numbering_xml = build_numbering_xml(paragraphs);
         write_docx(
             &self.raw_zip,
             &new_xml,
             numbering_xml.as_deref(),
+            &media,
             path,
             method,
         )
@@ -177,6 +177,25 @@ pub fn parse_docx(path: &Path) -> Result<(Vec<Paragraph>, DocxOrigin), Box<dyn s
 
     let paragraphs = parse_document_xml(&document_xml, &styles, &numbering)?;
 
+    // Note text for display only. A notes part that won't read just shows no
+    // text: it is still copied verbatim on save.
+    let mut notes = HashMap::new();
+    for (name, kind) in [
+        ("word/footnotes.xml", NoteKind::Footnote),
+        ("word/endnotes.xml", NoteKind::Endnote),
+    ] {
+        let mut xml = String::new();
+        if let Ok(mut file) = archive.by_name(name) {
+            if file.read_to_string(&mut xml).is_ok() {
+                notes.extend(
+                    parse_notes_xml(&xml, kind)
+                        .into_iter()
+                        .map(|(id, text)| ((kind, id), text)),
+                );
+            }
+        }
+    }
+
     // Extract the fragments we need for round-trip serialisation at parse
     // time so we can discard the full XML string afterwards.
     let preamble = extract_preamble(&document_xml).unwrap_or_else(fallback_preamble);
@@ -191,8 +210,123 @@ pub fn parse_docx(path: &Path) -> Result<(Vec<Paragraph>, DocxOrigin), Box<dyn s
             sect_pr,
             has_unsupported_blocks,
             doc_defaults,
+            notes,
         },
     ))
+}
+
+/// A picture inserted in Vimbatim, with the relationship id and media part
+/// it gets in the file being saved.
+struct NewPart {
+    media: std::sync::Arc<NewMedia>,
+    rel_id: String,
+    /// The zip entry, `word/media/vimbatimN.<ext>`.
+    name: String,
+}
+
+/// Ids and part names for every inserted picture the document still holds,
+/// chosen against the package's own relationships (`rels`) and entries
+/// (`names`), so nothing existing is overwritten. Picked fresh from the same
+/// template at every save, so saving again writes the same ids, never a
+/// second copy. A picture shared by two runs gets one part. One in a
+/// paragraph kept as raw XML is not written, so it gets nothing.
+///
+/// Errors, before anything is written, when `rels` or `content_types` have
+/// no place to add an entry.
+fn plan_media(
+    paragraphs: &[Paragraph],
+    rels: &str,
+    content_types: &str,
+    names: &[String],
+) -> Result<Vec<NewPart>, String> {
+    let (mut rels, mut names) = (rels.to_string(), names.to_vec());
+    let mut parts: Vec<NewPart> = Vec::new();
+    let runs = paragraphs
+        .iter()
+        .filter(|p| p.unsupported_xml.is_none())
+        .flat_map(|p| &p.runs);
+    for media in runs.filter_map(|r| r.drawing.as_ref()?.new_media.as_ref()) {
+        if parts
+            .iter()
+            .any(|p| std::sync::Arc::ptr_eq(&p.media, media))
+        {
+            continue;
+        }
+        let rel_id = crate::picture::next_rel_id(&rels);
+        let name = crate::picture::next_media_name(&names, media.ext);
+        rels = crate::picture::rels_with_image(&rels, &rel_id, &name["word/".len()..]);
+        names.push(name.clone());
+        parts.push(NewPart {
+            media: media.clone(),
+            rel_id,
+            name,
+        });
+    }
+    if !parts.is_empty()
+        && (!rels.contains("</Relationships>") || !content_types.contains("<Types"))
+    {
+        return Err(
+            "Can't add the picture: this file's package parts can't take a new entry".into(),
+        );
+    }
+    Ok(parts)
+}
+
+/// `plan_media` against the relationships, content types and entries of
+/// `raw_zip`. Reads nothing when the document has no new picture.
+fn plan_media_in_zip(raw_zip: &[u8], paragraphs: &[Paragraph]) -> Result<Vec<NewPart>, String> {
+    let has_new = paragraphs
+        .iter()
+        .flat_map(|p| &p.runs)
+        .any(|r| r.drawing.as_ref().is_some_and(|d| d.new_media.is_some()));
+    if !has_new {
+        return Ok(Vec::new());
+    }
+    let mut archive = ZipArchive::new(std::io::Cursor::new(raw_zip)).map_err(|e| e.to_string())?;
+    let mut read = |name: &str| {
+        let mut s = String::new();
+        archive.by_name(name).ok()?.read_to_string(&mut s).ok()?;
+        Some(s)
+    };
+    // ponytail: a package with no document.xml.rels refuses the picture; write a fresh rels part if one turns up
+    let rels = read("word/_rels/document.xml.rels").unwrap_or_default();
+    let content_types = read("[Content_Types].xml").unwrap_or_default();
+    let names: Vec<String> = archive.file_names().map(String::from).collect();
+    plan_media(paragraphs, &rels, &content_types, &names)
+}
+
+fn media_mime(ext: &str) -> &'static str {
+    if ext == "png" {
+        "image/png"
+    } else {
+        "image/jpeg"
+    }
+}
+
+/// `rels` with a relationship for each part of `media`.
+fn rels_with_media(rels: &str, media: &[NewPart]) -> String {
+    media.iter().fold(rels.to_string(), |acc, p| {
+        crate::picture::rels_with_image(&acc, &p.rel_id, &p.name["word/".len()..])
+    })
+}
+
+/// `content_types` with a `<Default>` for each extension in `media`.
+fn content_types_with_media(content_types: &str, media: &[NewPart]) -> String {
+    media.iter().fold(content_types.to_string(), |acc, p| {
+        crate::picture::content_types_with_default(&acc, p.media.ext, media_mime(p.media.ext))
+    })
+}
+
+/// Writes each inserted picture's bytes as its own part.
+fn write_media<W: Write + std::io::Seek>(
+    writer: &mut ZipWriter<W>,
+    media: &[NewPart],
+) -> Result<(), Box<dyn std::error::Error>> {
+    for p in media {
+        writer.start_file(&p.name, SimpleFileOptions::default())?;
+        writer.write_all(&p.media.bytes)?;
+    }
+    Ok(())
 }
 
 /// Writes `new_xml` into the .docx at `path`, replacing `word/document.xml`
@@ -230,6 +364,7 @@ fn write_docx(
     raw_zip: &[u8],
     new_xml: &str,
     numbering_xml: Option<&str>,
+    media: &[NewPart],
     path: &Path,
     document_compression: zip::CompressionMethod,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -246,7 +381,9 @@ fn write_docx(
      *    section).
      *  - For [Content_Types].xml / word/_rels/document.xml.rels: patch in
      *    the numbering override/relationship if the current document needs
-     *    one and the source doesn't already declare it.
+     *    one and the source doesn't already declare it, and the type and
+     *    relationship of each newly inserted picture (`media`, whose parts
+     *    are written after the loop).
      *  - For everything else: raw_copy_file copies the compressed bytes without
      *    decompressing, preserving the original compression level and metadata.
      *
@@ -282,7 +419,7 @@ fn write_docx(
                 // all: omit it (dropped, not copied) — matches
                 // `create_new_docx`'s "no list -> no numbering.xml" policy.
             }
-            "[Content_Types].xml" if numbering_xml.is_some() => {
+            "[Content_Types].xml" if numbering_xml.is_some() || !media.is_empty() => {
                 // `by_index_raw`'s `file` handle (bound above) yields the
                 // still-compressed bytes, meant for `raw_copy_file`, not
                 // text reading — re-open this same entry through the
@@ -290,25 +427,27 @@ fn write_docx(
                 drop(file);
                 let mut content = String::new();
                 std::io::Read::read_to_string(&mut archive.by_index(i)?, &mut content)?;
-                if !content.contains("wordprocessingml.numbering+xml") {
+                if numbering_xml.is_some() && !content.contains("wordprocessingml.numbering+xml") {
                     content = content.replace(
                         "</Types>",
                         "<Override PartName=\"/word/numbering.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.numbering+xml\"/></Types>",
                     );
                 }
+                let content = content_types_with_media(&content, media);
                 writer.start_file(&name, SimpleFileOptions::default())?;
                 writer.write_all(content.as_bytes())?;
             }
-            "word/_rels/document.xml.rels" if numbering_xml.is_some() => {
+            "word/_rels/document.xml.rels" if numbering_xml.is_some() || !media.is_empty() => {
                 drop(file);
                 let mut content = String::new();
                 std::io::Read::read_to_string(&mut archive.by_index(i)?, &mut content)?;
-                if !content.contains("relationships/numbering") {
+                if numbering_xml.is_some() && !content.contains("relationships/numbering") {
                     content = content.replace(
                         "</Relationships>",
                         "<Relationship Id=\"rIdVimbatimNumbering\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/numbering\" Target=\"numbering.xml\"/></Relationships>",
                     );
                 }
+                let content = rels_with_media(&content, media);
                 writer.start_file(&name, SimpleFileOptions::default())?;
                 writer.write_all(content.as_bytes())?;
             }
@@ -326,6 +465,7 @@ fn write_docx(
             writer.write_all(xml.as_bytes())?;
         }
     }
+    write_media(&mut writer, media)?;
 
     writer.finish()?;
     std::fs::rename(&tmp_path, path)?;
@@ -653,6 +793,78 @@ pub fn image_bytes(raw_zip: &[u8], embed: &str) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
+/// Note bodies by id, from `word/footnotes.xml` or `word/endnotes.xml`. Each
+/// note's `<w:t>` text, paragraphs joined by a space. Separator notes are skipped.
+// ponytail: character references (&#NN;) in note text are dropped
+pub fn parse_notes_xml(xml: &str, kind: NoteKind) -> HashMap<String, String> {
+    let note_tag: &[u8] = match kind {
+        NoteKind::Footnote => b"w:footnote",
+        NoteKind::Endnote => b"w:endnote",
+    };
+    let mut out = HashMap::new();
+    let mut reader = Reader::from_str(xml);
+    let mut current: Option<(String, String)> = None; // (id, text) of the open note
+    let mut in_t = false;
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(ref e)) if e.name().as_ref() == note_tag => {
+                let attr = |key: &[u8]| {
+                    e.attributes()
+                        .flatten()
+                        .find(|a| a.key.as_ref() == key)
+                        .map(|a| attr_value(&a))
+                };
+                let skip = matches!(
+                    attr(b"w:type").as_deref(),
+                    Some("separator" | "continuationSeparator")
+                );
+                if !skip {
+                    current = Some((attr(b"w:id").unwrap_or_default(), String::new()));
+                }
+            }
+            Ok(Event::Start(ref e)) if e.name().as_ref() == b"w:t" => in_t = true,
+            Ok(Event::End(ref e)) if e.name().as_ref() == b"w:t" => in_t = false,
+            Ok(Event::End(ref e)) if e.name().as_ref() == b"w:p" => {
+                if let Some((_, text)) = current.as_mut() {
+                    text.push(' ');
+                }
+            }
+            Ok(Event::End(ref e)) if e.name().as_ref() == note_tag => {
+                if let Some((id, text)) = current.take() {
+                    out.insert(id, text.trim().to_string());
+                }
+            }
+            Ok(Event::Text(ref e)) if in_t => {
+                if let (Some((_, text)), Ok(t)) = (current.as_mut(), e.decode()) {
+                    text.push_str(&t);
+                }
+            }
+            Ok(Event::GeneralRef(ref e)) if in_t => {
+                if let (Some((_, text)), Ok(name)) = (current.as_mut(), e.decode()) {
+                    if let Some(v) = quick_xml::escape::resolve_xml_entity(&name) {
+                        text.push_str(v);
+                    }
+                }
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The XML for a run that holds a note reference.
+pub fn note_reference_xml(r: &FootnoteRef) -> String {
+    let (style, tag) = match r.kind {
+        NoteKind::Footnote => ("FootnoteReference", "footnoteReference"),
+        NoteKind::Endnote => ("EndnoteReference", "endnoteReference"),
+    };
+    format!(
+        r#"<w:r><w:rPr><w:rStyle w:val="{style}"/></w:rPr><w:{tag} w:id="{}"/></w:r>"#,
+        escape_xml_attr(&r.id)
+    )
+}
+
 /// Reads what Vimbatim uses from inside a `<w:drawing>`: its display size
 /// (`<wp:extent>`) and the picture's relationship id (`<a:blip r:embed>`).
 fn read_drawing_attrs(e: &BytesStart, drawing: &mut Drawing) {
@@ -672,19 +884,41 @@ fn read_drawing_attrs(e: &BytesStart, drawing: &mut Drawing) {
     }
 }
 
-/// Adds a finished picture to `para` as its own run: one `OBJECT_CHAR` with
-/// `run`'s formatting. Any text `run` already collected comes first, so a
-/// run holding text and then a picture keeps that order.
-fn push_drawing_run(para: &mut Paragraph, run: &mut Run, drawing: Drawing) {
+/// Adds a picture or note reference to `para` as its own run: one
+/// `OBJECT_CHAR` with `run`'s formatting, then `set` fills in what it holds.
+/// Any text `run` already collected comes first, so a run holding text and
+/// then an object keeps that order.
+fn push_object_run(para: &mut Paragraph, run: &mut Run, set: impl FnOnce(&mut Run)) {
     if !run.text.is_empty() {
         para.runs.push(run.clone());
         run.text.clear();
     }
-    para.runs.push(Run {
+    let mut object = Run {
         text: OBJECT_CHAR.to_string(),
-        drawing: Some(drawing),
         ..run.clone()
-    });
+    };
+    set(&mut object);
+    para.runs.push(object);
+}
+
+/// A `<w:footnoteReference>`/`<w:endnoteReference>` as a `FootnoteRef`.
+/// `None` for one with a custom mark (`w:customMarkFollows`), whose mark text
+/// follows in the run: that paragraph stays raw XML, as before.
+fn note_ref(e: &BytesStart) -> Option<FootnoteRef> {
+    let kind = match e.name().as_ref() {
+        b"w:footnoteReference" => NoteKind::Footnote,
+        b"w:endnoteReference" => NoteKind::Endnote,
+        _ => return None,
+    };
+    let mut id = None;
+    for a in e.attributes().flatten() {
+        match a.key.as_ref() {
+            b"w:id" => id = Some(attr_value(&a)),
+            b"w:customMarkFollows" => return None,
+            _ => {}
+        }
+    }
+    Some(FootnoteRef { kind, id: id? })
 }
 
 fn parse_document_xml(
@@ -784,7 +1018,7 @@ fn parse_document_xml(
                     let (start, mut drawing) = open_drawing.take().expect("checked is_some above");
                     drawing.xml = xml[start..reader.buffer_position() as usize].into();
                     if let (Some(run), Some(para)) = (current_run.as_mut(), current_para.as_mut()) {
-                        push_drawing_run(para, run, drawing);
+                        push_object_run(para, run, |r| r.drawing = Some(drawing));
                     }
                 }
                 Event::Eof => break,
@@ -803,6 +1037,7 @@ fn parse_document_xml(
                         embed: None,
                         cx: 0,
                         cy: 0,
+                        new_media: None,
                     },
                 ));
                 buf.clear();
@@ -896,6 +1131,16 @@ fn parse_document_xml(
                             apply_run_character_style(e, run, styles);
                         }
                     }
+                    // A note reference becomes its own run (`push_object_run`),
+                    // so editing the paragraph keeps it.
+                    b"w:footnoteReference" | b"w:endnoteReference" => {
+                        match (note_ref(e), current_run.as_mut(), current_para.as_mut()) {
+                            (Some(note), Some(run), Some(para)) => {
+                                push_object_run(para, run, |r| r.footnote = Some(note))
+                            }
+                            _ => para_has_unsupported_content = true,
+                        }
+                    }
                     // Catch-all for run-property elements (w:b, w:u, etc.).
                     _ if in_rpr => {
                         if let Some(run) = current_run.as_mut() {
@@ -977,6 +1222,16 @@ fn parse_document_xml(
                             // so resolving it there would find nothing.
                             apply_run_style_marker(e, run);
                             apply_run_character_style(e, run, styles);
+                        }
+                    }
+                    // A note reference becomes its own run (`push_object_run`),
+                    // so editing the paragraph keeps it.
+                    b"w:footnoteReference" | b"w:endnoteReference" => {
+                        match (note_ref(e), current_run.as_mut(), current_para.as_mut()) {
+                            (Some(note), Some(run), Some(para)) => {
+                                push_object_run(para, run, |r| r.footnote = Some(note))
+                            }
+                            _ => para_has_unsupported_content = true,
                         }
                     }
                     _ if in_rpr => {
@@ -1376,6 +1631,10 @@ fn run_props_xml(run: &Run) -> String {
     if run.size > 0 {
         out.push_str(&format!("<w:sz w:val=\"{}\"/>", run.size));
     }
+    // After `<w:sz>` (and `<w:shd>`), per CT_RPr's order.
+    if let Some(v) = run.vert_align.docx_val() {
+        out.push_str(&format!("<w:vertAlign w:val=\"{v}\"/>"));
+    }
     if let Some(font) = &run.font {
         out.push_str(&format!(
             "<w:rFonts w:ascii=\"{}\"/>",
@@ -1508,6 +1767,13 @@ fn apply_run_prop(e: &BytesStart, run: &mut Run) {
                     if val != "auto" {
                         run.color = Some(val);
                     }
+                }
+            }
+        }
+        b"w:vertAlign" => {
+            for attr in e.attributes().flatten() {
+                if attr.key.as_ref() == b"w:val" {
+                    run.vert_align = VertAlign::from_docx_val(&attr_value(&attr));
                 }
             }
         }
@@ -1958,7 +2224,19 @@ fn build_numbering_xml(paragraphs: &[Paragraph]) -> Option<String> {
 /// Serialises `paragraphs` back to a `word/document.xml` string, using
 /// `preamble` (everything before `<w:body>`) and `sect_pr` (the `<w:sectPr>`
 /// block) extracted from the original file to preserve document-level settings.
+#[cfg(test)]
 fn rebuild_document_xml(preamble: &str, sect_pr: &str, paragraphs: &[Paragraph]) -> String {
+    rebuild_document_xml_with(preamble, sect_pr, paragraphs, &[])
+}
+
+/// `rebuild_document_xml`, with each inserted picture pointing at the
+/// relationship `media` gives it.
+fn rebuild_document_xml_with(
+    preamble: &str,
+    sect_pr: &str,
+    paragraphs: &[Paragraph],
+    media: &[NewPart],
+) -> String {
     /*
      * Structure of the emitted XML:
      *
@@ -2051,10 +2329,10 @@ fn rebuild_document_xml(preamble: &str, sect_pr: &str, paragraphs: &[Paragraph])
             out.push_str("</w:pPr>");
         }
         for run in &para.runs {
-            out.push_str("<w:r>");
             let has_props = run.bold || run.italic || run.underline || run.double_underline
                 || run.strikethrough || run.highlight || run.size > 0 || run.font.is_some()
                 || run.color.is_some()
+                || run.vert_align != VertAlign::Baseline
                 // A style marker alone is enough to need a `<w:rPr>` — an
                 // Analytic that happens to carry no direct formatting still
                 // has to say what it is. Only the markers that actually emit
@@ -2062,18 +2340,50 @@ fn rebuild_document_xml(preamble: &str, sect_pr: &str, paragraphs: &[Paragraph])
                 // formatting would open an empty `<w:rPr>` for nothing.
                 || run.style.and_then(|s| s.docx_rstyle_id()).is_some()
                 || run.emphasis || run.emphasis_boxed;
-            if has_props {
-                out.push_str("<w:rPr>");
-                out.push_str(&run_props_xml(run));
-                out.push_str("</w:rPr>");
+            let rpr = if has_props {
+                format!("<w:rPr>{}</w:rPr>", run_props_xml(run))
+            } else {
+                String::new()
+            };
+            // A note reference is written as its own whole run (Word's
+            // `FootnoteReference` style gives it the superscript). Text typed
+            // into its run goes out as plain runs on either side of it.
+            if let Some(note) = &run.footnote {
+                for (i, piece) in run.text.split(OBJECT_CHAR).enumerate() {
+                    if i > 0 {
+                        out.push_str(&note_reference_xml(note));
+                    }
+                    if !piece.is_empty() {
+                        out.push_str("<w:r>");
+                        out.push_str(&rpr);
+                        push_run_text(&mut out, piece);
+                        out.push_str("</w:r>");
+                    }
+                }
+                continue;
             }
+            out.push_str("<w:r>");
+            out.push_str(&rpr);
             match &run.drawing {
                 // A picture writes its original `<w:drawing>` where its
                 // object character sits.
                 Some(drawing) => {
+                    // An inserted picture's template has an empty `r:embed`
+                    // until this save gives it its relationship.
+                    let new_rel = drawing
+                        .new_media
+                        .as_ref()
+                        .and_then(|m| media.iter().find(|p| std::sync::Arc::ptr_eq(&p.media, m)));
+                    let xml = match new_rel {
+                        Some(p) => drawing
+                            .xml
+                            .replace("r:embed=\"\"", &format!("r:embed=\"{}\"", p.rel_id))
+                            .into(),
+                        None => std::borrow::Cow::Borrowed(&*drawing.xml),
+                    };
                     for (i, piece) in run.text.split(OBJECT_CHAR).enumerate() {
                         if i > 0 {
-                            out.push_str(&drawing.xml);
+                            out.push_str(&xml);
                         }
                         if !piece.is_empty() {
                             push_run_text(&mut out, piece);
@@ -2173,8 +2483,23 @@ pub fn create_new_docx(
      *     a corrupt file at `path`.
      */
     let preamble = fallback_preamble();
-    let document_xml = rebuild_document_xml(&preamble, "", paragraphs);
+    // rId2 is reserved for numbering (below, when present) — styles always
+    // gets rId3 regardless, so the two can never collide.
     let numbering_xml = build_numbering_xml(paragraphs);
+    let rels_numbering = if numbering_xml.is_some() {
+        "<Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/numbering\" Target=\"numbering.xml\"/>"
+    } else {
+        ""
+    };
+    let rels = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
+<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\
+<Relationship Id=\"rId3\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles\" Target=\"styles.xml\"/>\
+<Relationship Id=\"rId4\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/settings\" Target=\"settings.xml\"/>\
+{rels_numbering}</Relationships>"
+    );
+    let media = plan_media(paragraphs, &rels, "<Types", &[])?;
+    let document_xml = rebuild_document_xml_with(&preamble, "", paragraphs, &media);
     // Always built, unlike numbering_xml: `write_docx` (the resave path)
     // has no on-demand fallback for a missing word/styles.xml the way it
     // does for numbering (`wrote_numbering`), so a style applied *after*
@@ -2193,7 +2518,7 @@ pub fn create_new_docx(
         ""
     };
     writer.start_file("[Content_Types].xml", opts)?;
-    writer.write_all(format!(
+    writer.write_all(content_types_with_media(&format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
 <Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">\
 <Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>\
@@ -2205,7 +2530,7 @@ pub fn create_new_docx(
 <Override PartName=\"/docProps/app.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.extended-properties+xml\"/>\
 {content_types_numbering_override}\
 </Types>"
-    ).as_bytes())?;
+    ), &media).as_bytes())?;
 
     writer.start_file("_rels/.rels", opts)?;
     writer.write_all(
@@ -2223,21 +2548,9 @@ Target=\"docProps/app.xml\"/>\
 </Relationships>",
     )?;
 
-    // rId2 is reserved for numbering (below, when present) — styles always
-    // gets rId3 regardless, so the two can never collide.
-    let rels_numbering = if numbering_xml.is_some() {
-        "<Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/numbering\" Target=\"numbering.xml\"/>"
-    } else {
-        ""
-    };
     writer.start_file("word/_rels/document.xml.rels", opts)?;
-    writer.write_all(format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
-<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\
-<Relationship Id=\"rId3\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles\" Target=\"styles.xml\"/>\
-<Relationship Id=\"rId4\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/settings\" Target=\"settings.xml\"/>\
-{rels_numbering}</Relationships>"
-    ).as_bytes())?;
+    writer.write_all(rels_with_media(&rels, &media).as_bytes())?;
+    write_media(&mut writer, &media)?;
 
     // The optional parts Word supplies defaults for, but which every real
     // document carries — a Vimbatim file used to have five parts where a

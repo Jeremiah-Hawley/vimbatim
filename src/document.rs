@@ -355,6 +355,50 @@ impl ListKind {
     }
 }
 
+/// Superscript, subscript or neither (`<w:vertAlign>`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum VertAlign {
+    #[default]
+    Baseline,
+    Super,
+    Sub,
+}
+
+impl VertAlign {
+    /// The `<w:vertAlign w:val>` value, or `None` for baseline.
+    pub fn docx_val(self) -> Option<&'static str> {
+        match self {
+            VertAlign::Super => Some("superscript"),
+            VertAlign::Sub => Some("subscript"),
+            VertAlign::Baseline => None,
+        }
+    }
+
+    /// Reads a `<w:vertAlign w:val>` value; anything unknown is baseline.
+    pub fn from_docx_val(v: &str) -> VertAlign {
+        match v {
+            "superscript" => VertAlign::Super,
+            "subscript" => VertAlign::Sub,
+            _ => VertAlign::Baseline,
+        }
+    }
+}
+
+/// Footnote or endnote, as in `word/footnotes.xml` and `word/endnotes.xml`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum NoteKind {
+    Footnote,
+    Endnote,
+}
+
+/// A reference to a note in a run's text. The note body stays in the
+/// .docx's notes part and is looked up by `id`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FootnoteRef {
+    pub kind: NoteKind,
+    pub id: String,
+}
+
 /// A single formatting run within a paragraph — the smallest unit of text with
 /// consistent styling. Word documents split paragraphs into runs whenever
 /// formatting changes (e.g., switching from plain to bold text).
@@ -399,6 +443,10 @@ pub struct Run {
     /// An inline picture this run holds. Its place in the text is one
     /// `OBJECT_CHAR` in `text`; see `Drawing`.
     pub drawing: Option<Drawing>,
+    /// `<w:vertAlign>`: superscript or subscript (rich-text plan, Phase 9 Task 1a).
+    pub vert_align: VertAlign,
+    /// The note this run refers to (its text is one `OBJECT_CHAR`).
+    pub footnote: Option<FootnoteRef>,
 }
 
 /// Stands in for an inline picture in a paragraph's text — U+FFFC, Unicode's
@@ -423,6 +471,16 @@ pub struct Drawing {
     /// Display size from `<wp:extent>`, in EMUs (914,400 per inch).
     pub cx: u64,
     pub cy: u64,
+    /// Image bytes for a picture Vimbatim inserted itself. `None` for one read
+    /// from a .docx, whose bytes stay in the original `word/media/`.
+    pub new_media: Option<std::sync::Arc<NewMedia>>,
+}
+
+/// Image bytes for a picture inserted in Vimbatim, not yet written to a .docx.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NewMedia {
+    pub bytes: Vec<u8>,
+    pub ext: &'static str,
 }
 
 /// One paragraph of the document, composed of zero or more runs.
@@ -437,7 +495,7 @@ pub struct Paragraph {
     /// Raw inner XML (everything between `<w:p...>` and `</w:p>`), captured
     /// at parse time only when this paragraph contains one of a narrow,
     /// explicit list of elements the app doesn't model (hyperlinks, inline
-    /// drawings, footnote/endnote references, field codes) — see
+    /// drawings, field codes, custom-mark note references) — see
     /// `parse_document_xml`'s `UNSUPPORTED_INLINE_TAGS`. `Some` means
     /// `rebuild_document_xml` re-emits this verbatim instead of rebuilding
     /// from `runs`/`heading`/`alignment`. Cleared to `None` the instant this
@@ -529,6 +587,22 @@ impl Default for NewDocStyle {
     }
 }
 
+/// Footnote ids in document order, de-duplicated. A note's display number is
+/// its index + 1.
+pub fn note_numbers(paragraphs: &[Paragraph]) -> Vec<String> {
+    let mut ids: Vec<String> = Vec::new();
+    for r in paragraphs
+        .iter()
+        .flat_map(|p| &p.runs)
+        .filter_map(|r| r.footnote.as_ref())
+    {
+        if r.kind == NoteKind::Footnote && !ids.contains(&r.id) {
+            ids.push(r.id.clone());
+        }
+    }
+    ids
+}
+
 /// Document-model normalization shared by editing and OOXML parsing.
 pub mod normalize {
     use super::Run;
@@ -581,7 +655,11 @@ pub mod normalize {
             // A picture's run is never fused with anything: the merged run
             // would keep only one side's `drawing`.
             && runs[i].drawing.is_none()
-            && runs[i + 1].drawing.is_none();
+            && runs[i + 1].drawing.is_none()
+            && runs[i].vert_align == runs[i + 1].vert_align
+            // Same for a footnote reference: its run holds one object char.
+            && runs[i].footnote.is_none()
+            && runs[i + 1].footnote.is_none();
             if same_format {
                 let next_text = runs[i + 1].text.clone();
                 runs[i].text.push_str(&next_text);

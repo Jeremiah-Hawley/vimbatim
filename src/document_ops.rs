@@ -1,5 +1,5 @@
 pub(crate) use crate::document::normalize::merge_adjacent_same_format_runs;
-use crate::document::{Alignment, CardStyle, DocumentBuffer, Paragraph, Run};
+use crate::document::{Alignment, CardStyle, DocumentBuffer, Paragraph, Run, VertAlign};
 use std::cmp::Ordering;
 use std::collections::HashSet;
 
@@ -583,6 +583,7 @@ pub fn paragraph_run_char_spans(para: &Paragraph) -> Vec<(usize, usize, usize)> 
 /// `Italic`/`FontFamily`/`Color` per this feature's scope decision.
 #[derive(Clone, Debug, PartialEq)]
 pub enum FormatOp {
+    VertAlign(VertAlign),
     Bold(bool),
     Italic(bool),
     Underline(bool),
@@ -1005,6 +1006,7 @@ pub fn is_uniformly_active(
                 FormatOp::Strikethrough(true) => run.strikethrough,
                 FormatOp::Highlight(Some(color)) => run.highlight && run.highlight_color == *color,
                 FormatOp::Box(true) => run.box_format,
+                FormatOp::VertAlign(v) if *v != VertAlign::Baseline => run.vert_align == *v,
                 _ => false,
             };
             if !active {
@@ -1027,12 +1029,14 @@ pub fn toggled_off(op: &FormatOp) -> FormatOp {
         FormatOp::DoubleUnderline(_) => FormatOp::DoubleUnderline(false),
         FormatOp::Highlight(_) => FormatOp::Highlight(None),
         FormatOp::Box(_) => FormatOp::Box(false),
+        FormatOp::VertAlign(_) => FormatOp::VertAlign(VertAlign::Baseline),
         other => other.clone(),
     }
 }
 
 pub(crate) fn apply_format_op(run: &mut Run, op: &FormatOp) {
     match op {
+        FormatOp::VertAlign(v) => run.vert_align = *v,
         FormatOp::Bold(b) => run.bold = *b,
         FormatOp::Italic(b) => run.italic = *b,
         FormatOp::Underline(b) => run.underline = *b,
@@ -2768,5 +2772,29 @@ mod tests {
         assert_eq!(copy_section(&mut p, 0, 99), None);
         let mut inner = vec![hp("B", 3), hp("t", 4), hp("x", 0)];
         assert_eq!(copy_section(&mut inner, 0, 1), None); // inside itself
+    }
+
+    #[test]
+    fn vert_align_op_applies_toggles_and_keeps_runs_apart() {
+        let mut p = vec![para(vec![run("abcd")])];
+        apply_formatting(&mut p, 1, 3, FormatOp::VertAlign(VertAlign::Super));
+        let r: Vec<_> = p[0]
+            .runs
+            .iter()
+            .map(|r| (r.text.as_str(), r.vert_align))
+            .collect();
+        assert_eq!(
+            r,
+            [
+                ("a", VertAlign::Baseline),
+                ("bc", VertAlign::Super),
+                ("d", VertAlign::Baseline)
+            ]
+        );
+        let op = FormatOp::VertAlign(VertAlign::Super);
+        assert!(is_uniformly_active(&p, 1, 3, &op));
+        assert_eq!(toggled_off(&op), FormatOp::VertAlign(VertAlign::Baseline));
+        apply_formatting(&mut p, 1, 3, toggled_off(&op));
+        assert_eq!(p[0].runs.len(), 1); // runs fuse again once the formats match
     }
 }

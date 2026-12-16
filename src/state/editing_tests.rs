@@ -14844,3 +14844,135 @@ fn leaving_a_dive_restores_the_old_query() {
     assert!(st.dive.is_none());
     assert_eq!(st.query, "f aff");
 }
+
+#[test]
+fn superscript_command_toggles_off_on_a_second_press() {
+    use crate::document::VertAlign;
+    let mut s = make_state("x2", 0, Some((1, 2)));
+    s.superscript();
+    assert_eq!(
+        s.workspace.tabs[0].document.paragraphs()[0].runs[1].vert_align,
+        VertAlign::Super
+    );
+    s.superscript();
+    assert_eq!(s.workspace.tabs[0].document.paragraphs()[0].runs.len(), 1);
+}
+
+// ── Phase 9 Task 3b: insert picture ────────────────────────────────────────
+
+#[test]
+fn insert_picture_is_one_undo_step_and_refuses_other_formats() {
+    let mut s = make_state("ab", 1, None);
+    s.insert_picture(crate::picture::tests_tiny_png(8, 8))
+        .unwrap();
+    let runs = &s.workspace.tabs[0].document.paragraphs()[0].runs;
+    assert!(runs.iter().any(|r| r.drawing.is_some()));
+    s.undo();
+    assert_eq!(s.workspace.tabs[0].document.content(), "ab");
+    assert!(s.workspace.tabs[0].document.paragraphs()[0]
+        .runs
+        .iter()
+        .all(|r| r.drawing.is_none()));
+    assert!(s.insert_picture(b"GIF89a...".to_vec()).is_err());
+}
+
+#[test]
+fn an_undone_picture_writes_no_media() {
+    let mut s = make_state("ab", 1, None);
+    s.insert_picture(crate::picture::tests_tiny_png(8, 8))
+        .unwrap();
+    s.undo();
+    let path = std::env::temp_dir().join(format!("vimbatim-pic3-{}.docx", std::process::id()));
+    create_new_docx(
+        s.workspace.tabs[0].document.paragraphs(),
+        &path,
+        s.new_doc_style(),
+    )
+    .unwrap();
+    let z = zip::ZipArchive::new(std::fs::File::open(&path).unwrap()).unwrap();
+    assert_eq!(
+        z.file_names()
+            .filter(|n| n.starts_with("word/media/"))
+            .count(),
+        0
+    );
+    std::fs::remove_file(&path).ok();
+}
+
+/// The picture sits at the cursor, its width capped to the page's text
+/// width (6.5in at 96 DPI) with the proportions kept, and each new picture
+/// gets a `docPr` id no other drawing uses.
+#[test]
+fn insert_picture_caps_width_and_numbers_pictures() {
+    let mut s = make_state("ab", 1, None);
+    s.insert_picture(crate::picture::tests_tiny_png(1248, 100))
+        .unwrap();
+    s.insert_picture(crate::picture::tests_tiny_png(10, 10))
+        .unwrap();
+    let doc = &s.workspace.tabs[0].document;
+    let o = crate::document::OBJECT_CHAR;
+    assert_eq!(doc.content(), format!("a{o}{o}b"));
+    let drawings: Vec<_> = doc.paragraphs()[0]
+        .runs
+        .iter()
+        .filter_map(|r| r.drawing.as_ref())
+        .collect();
+    assert_eq!((drawings[0].cx, drawings[0].cy), (624 * 9525, 50 * 9525));
+    assert!(
+        drawings[0].xml.contains("<wp:docPr id=\"1\""),
+        "{}",
+        drawings[0].xml
+    );
+    assert!(
+        drawings[1].xml.contains("<wp:docPr id=\"2\""),
+        "{}",
+        drawings[1].xml
+    );
+    assert_eq!(drawings[0].new_media.as_ref().unwrap().ext, "png");
+}
+
+#[test]
+fn paste_uses_html_only_when_there_is_no_vimbatim_metadata() {
+    let html = "<h4>Tag</h4><p>body</p>";
+    let mut s = make_state("", 0, None);
+    s.paste_clipboard("Tag\nbody", None, Some(html));
+    let p = s.workspace.tabs[0].document.paragraphs();
+    assert_eq!((p[0].heading, p.len()), (4, 2));
+
+    // Vimbatim's own copy carries metadata: HTML is ignored (no double formatting).
+    let runs = vec![Run {
+        text: "Tag".into(),
+        bold: true,
+        ..Run::default()
+    }];
+    let meta = crate::rich_clipboard::encode_with_lengths(&runs, &[(0, Alignment::Left)]);
+    let mut s = make_state("", 0, None);
+    s.paste_clipboard("Tag", Some(&meta), Some("<h4>Other</h4>"));
+    assert_eq!(s.workspace.tabs[0].document.content(), "Tag");
+    assert_eq!(s.workspace.tabs[0].document.paragraphs()[0].heading, 0);
+}
+
+#[test]
+fn paste_with_neither_metadata_nor_html_is_plain_text() {
+    let mut s = make_state("", 0, None);
+    s.paste_clipboard("plain", None, None);
+    assert_eq!(s.workspace.tabs[0].document.content(), "plain");
+}
+
+#[test]
+fn smart_paste_is_one_undo_step() {
+    let mut s = make_state("", 0, None);
+    s.paste_clipboard("a\nb", None, Some("<p>a</p><p>b</p>"));
+    s.undo();
+    assert_eq!(s.workspace.tabs[0].document.content(), "");
+}
+
+#[test]
+fn rich_text_for_copy_uses_the_selection_or_the_card() {
+    let mut s = make_state_with_paragraphs(vec![tag_para("T1"), para_plain("b1")], 4);
+    let (plain, html) = s.rich_text_for_copy().unwrap();
+    assert_eq!(plain, "T1\nb1");
+    assert!(html.contains("T1") && html.contains("b1"));
+    s.workspace.tabs[0].selection = Some((3, 5));
+    assert_eq!(s.rich_text_for_copy().unwrap().0, "b1");
+}

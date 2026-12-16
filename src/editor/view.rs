@@ -7,6 +7,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use crate::auto_scroll::AutoScroller;
+use crate::document::{FootnoteRef, VertAlign};
 use crate::document_ops::paragraph_run_char_spans;
 use crate::docx_parser::{Paragraph, Run, OBJECT_CHAR};
 use crate::editor::geometry::{
@@ -16,7 +17,7 @@ use crate::editor::geometry::{
 use crate::editor::layout::{
     build_visual_rows_reusing, column_for_x_in_row, display_line, document_lines, drawing_size_px,
     expand_rows_for_display, hidden_wrap_rows, line_for_y, line_height_px, list_item_ordinal,
-    list_marker_text_for_level, nearest_wrap_row_for_display_row, paints_run_box,
+    list_marker_text_for_level, nearest_wrap_row_for_display_row, paints_run_box, picture_key,
     picture_placements, row_cache_is_valid_for, row_edge_target_col, row_slot_px,
     selection_span_for_line, split_object_spans, sub_cursor_for_run, text_line_box_px,
     visual_row_for_line_col, x_for_col_in_row, PicturePlacement, RowCache, RowEdge, WrapKey,
@@ -30,7 +31,10 @@ pub(crate) use crate::editor::style::{
     effective_char_size_px, imported_font_names, register_imported_font, render_font,
     run_is_hidden, unregister_imported_font, CURATED_SERIF_FONT, FONT_FAMILY,
 };
-use crate::editor::style::{heading_font_size_px, line_font_px, line_segments, SegmentStyle};
+use crate::editor::style::{
+    char_note, heading_font_size_px, is_script, line_font_px, line_segments, note_mark_width_px,
+    run_base_size_px, SegmentStyle, SCRIPT_SCALE,
+};
 #[cfg(test)]
 use crate::editor::style::{CHAR_ADVANCE_RATIO, SERIF_CHAR_ADVANCE_RATIO};
 use crate::keybinds::{CopyAction, CutAction, PasteAction};
@@ -265,11 +269,7 @@ impl UniformListDecoration for PictureDecoration {
                 .top(px(top))
                 .w(px(w))
                 .h(px(h));
-            let decoded = placement
-                .drawing
-                .embed
-                .as_ref()
-                .and_then(|id| self.decoded.get(id));
+            let decoded = picture_key(&placement.drawing).and_then(|k| self.decoded.get(&k));
             layer = layer.child(match decoded {
                 Some(image) => frame
                     .child(img(image.clone()).size_full())
@@ -1418,6 +1418,10 @@ fn render_line(
     // Pictures wider than this are shown scaled down to it — the gap this row
     // reserves for one has to match `PictureDecoration`'s drawing of it.
     max_picture_width_px: f32,
+    // The configured body size (unzoomed), for sizing superscripts.
+    normal_size_px: f32,
+    // A note reference's on-screen label (its number) and its text.
+    note_label: &dyn Fn(&FootnoteRef) -> (String, String),
 ) -> Div {
     /*
      * Renders one (visual-row-clipped) line of text. Splits into
@@ -1473,9 +1477,18 @@ fn render_line(
     // the most common case (a plain, single-run, unformatted list item).
     // A picture's object character must become a gap (below), which the
     // whole-row fast paths can't express.
-    let has_pictures = para.is_some_and(|p| p.runs.iter().any(|r| r.drawing.is_some()));
+    // Note references are object characters too: each becomes its number.
+    let has_pictures = para.is_some_and(|p| {
+        p.runs
+            .iter()
+            .any(|r| r.drawing.is_some() || r.footnote.is_some())
+    });
+    // Superscripts are wrapped in their own lifted span (below), which the
+    // fast paths can't express either.
+    let has_scripts = para.is_some_and(|p| p.runs.iter().any(is_script));
     if !hides_anything
         && !has_pictures
+        && !has_scripts
         && cursor_col.is_none()
         && selections.is_empty()
         && misspelled.is_empty()
@@ -1627,12 +1640,21 @@ fn render_line(
             // sitting past the last character (end of line) — render
             // it as a single space so the highlighted cell still has
             // visible width.
-            let text: String = if start == end {
-                " ".to_string()
-            } else {
-                chars[run_start + start..run_start + end].iter().collect()
+            let note = run
+                .and_then(|r| r.footnote.as_ref())
+                .filter(|_| start < end && chars[run_start + start] == OBJECT_CHAR);
+            let (text, note_text) = match note {
+                Some(note) => {
+                    let (label, text) = note_label(note);
+                    (label, Some(text))
+                }
+                None if start == end => (" ".to_string(), None),
+                None => (
+                    chars[run_start + start..run_start + end].iter().collect(),
+                    None,
+                ),
             };
-            spans.push(render_segment(
+            let segment = render_segment(
                 text,
                 run,
                 style,
@@ -1641,7 +1663,34 @@ fn render_line(
                 cursor_style,
                 is_misspelled.then_some(misspelled_color),
                 hidden,
-            ));
+            );
+            spans.push(match (run.filter(|r| is_script(r)), note.zip(note_text)) {
+                // A note number: as wide as wrapping measured it, with its
+                // text on hover. The id is the reference's address, unique
+                // per reference and stable until the paragraph is edited.
+                (Some(r), Some((note, note_text))) => {
+                    let size = run_base_size_px(para, Some(r), normal_size_px, zoom);
+                    script_span(para, r, normal_size_px, zoom)
+                        .w(px(note_mark_width_px(size * SCRIPT_SCALE)))
+                        .id(ElementId::named_usize(
+                            "note-ref",
+                            note as *const FootnoteRef as usize,
+                        ))
+                        .tooltip(move |_window, cx| {
+                            cx.new(|_| crate::formatting_ribbon::RibbonTooltip {
+                                label: note_text.clone().into(),
+                                palette: pal,
+                            })
+                            .into()
+                        })
+                        .child(segment)
+                        .into_any_element()
+                }
+                (Some(r), None) => script_span(para, r, normal_size_px, zoom)
+                    .child(segment)
+                    .into_any_element(),
+                _ => segment,
+            });
             emitted_any = true;
         }
     }
@@ -1730,6 +1779,23 @@ fn render_line(
             .child(div().flex_1().min_w_0().child(line_div)),
         true => line_div,
     }
+}
+
+/// The wrapper that shrinks a superscript, subscript or footnote number to
+/// `SCRIPT_SCALE` of its run's size and lifts (or drops) it off the baseline.
+/// The row's line height still cascades in, so the caret keeps the line's
+/// height. Wrapping measures the same size (`effective_char_size_px`).
+fn script_span(para: Option<&Paragraph>, run: &Run, normal_size_px: f32, zoom: f32) -> Div {
+    let size = run_base_size_px(para, Some(run), normal_size_px, zoom);
+    let lift = if run.vert_align == VertAlign::Sub {
+        -0.15
+    } else {
+        0.33
+    };
+    div()
+        .flex_shrink_0()
+        .text_size(px(size * SCRIPT_SCALE))
+        .mb(px(size * lift))
 }
 
 fn render_segment(
@@ -1948,7 +2014,8 @@ fn apply_run_style(el: Div, run: Option<&Run>, zoom: f32, pal: Palette) -> Div {
             crate::editor::color::run_colors(Some(run), pal.text, pal.editor_bg);
         el = el.bg(rgb(highlight_hex));
     }
-    if run.size > 0 {
+    // A script run's size is set by its `script_span` wrapper instead.
+    if run.size > 0 && !is_script(run) {
         el = el.text_size(px(run.size as f32 / 2.0 * zoom));
     }
     // `run.font` is only applied to rendering when it's one of
@@ -2241,6 +2308,9 @@ pub(crate) fn visual_rows_for_viewport(
             }
         }
         let size = effective_char_size_px(para, spans, char_idx, normal_size_px, zoom);
+        if ch == OBJECT_CHAR && char_note(para, spans, char_idx).is_some() {
+            return note_mark_width_px(size);
+        }
         let font_name = effective_char_font(para, spans, char_idx, body_font);
         // An imported font's measurement is built the first time a run
         // names it, and reused for the rest of this pass.

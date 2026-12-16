@@ -394,6 +394,12 @@ impl Render for TextEditor {
         let wrap_to_display = cache.wrap_to_display.clone();
         let picture_placements = cache.pictures.clone();
         let max_picture_width_px = cache.wrap_key.wrap_width_px;
+        // Footnote ids in order of appearance (a note's number is its index
+        // + 1), and the file's note text for the hover.
+        let note_ids = Rc::new(crate::document::note_numbers(&paragraphs));
+        let note_origin = idx
+            .and_then(|i| self.state.read(cx).workspace().tabs.get(i))
+            .and_then(|t| t.docx_origin.clone());
 
         // Each picture is decoded once per tab (`decoded_pictures`), from the
         // bytes in the original file. A picture that can't be decoded is
@@ -404,20 +410,26 @@ impl Render for TextEditor {
                 .and_then(|t| t.docx_origin.clone());
             let mut decoded = HashMap::new();
             for placement in picture_placements.iter() {
-                let Some(embed) = placement.drawing.embed.clone() else {
+                let Some(key) = crate::editor::layout::picture_key(&placement.drawing) else {
                     continue;
                 };
+                let drawing = &placement.drawing;
                 let entry = self
                     .decoded_pictures
-                    .entry((tab_id, embed.clone()))
+                    .entry((tab_id, key.clone()))
                     .or_insert_with(|| {
-                        let bytes =
-                            crate::docx_parser::image_bytes(&origin.as_ref()?.raw_zip, &embed)?;
+                        let bytes = match (&drawing.new_media, &drawing.embed) {
+                            (Some(m), _) => m.bytes.clone(),
+                            (None, Some(embed)) => {
+                                crate::docx_parser::image_bytes(&origin.as_ref()?.raw_zip, embed)?
+                            }
+                            (None, None) => return None,
+                        };
                         let format = picture_format(&bytes)?;
                         Some(Arc::new(Image::from_bytes(format, bytes)))
                     });
                 if let Some(image) = entry {
-                    decoded.insert(embed, image.clone());
+                    decoded.insert(key, image.clone());
                 }
             }
             Rc::new(decoded)
@@ -927,6 +939,23 @@ impl Render for TextEditor {
                             };
                             let fold_state = self.state.clone();
                             move |range: std::ops::Range<usize>, _window, _cx| {
+                                let note_label = |r: &crate::document::FootnoteRef| {
+                                    let label = match r.kind {
+                                        crate::document::NoteKind::Footnote => note_ids
+                                            .iter()
+                                            .position(|id| *id == r.id)
+                                            .map_or("?".to_string(), |i| (i + 1).to_string()),
+                                        // ponytail: endnotes show a mark, not
+                                        // Word's i, ii, iii numbering.
+                                        crate::document::NoteKind::Endnote => "*".to_string(),
+                                    };
+                                    let text = note_origin
+                                        .as_ref()
+                                        .and_then(|o| o.notes.get(&(r.kind, r.id.clone())))
+                                        .cloned()
+                                        .unwrap_or_else(|| "(note text not found)".to_string());
+                                    (label, text)
+                                };
                                 range
                                     .map(|display_idx| {
                                         // A `None` slot is a blank spacer reserved before an
@@ -1155,6 +1184,8 @@ impl Render for TextEditor {
                                             fold_toggle,
                                             list_marker,
                                             max_picture_width_px,
+                                            normal_size_px,
+                                            &note_label,
                                         );
                                         // Heading styles (spec 6.5): a paragraph-wide default
                                         // that per-run formatting (bold/size/etc., applied

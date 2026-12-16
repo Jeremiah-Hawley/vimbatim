@@ -397,10 +397,34 @@ pub(crate) fn effective_char_size_px(
     zoom: f32,
 ) -> f32 {
     let run = span_run(para, spans, char_idx);
-    if let Some(run) = run {
-        if run.size > 0 {
-            return run.size as f32 / 2.0 * zoom;
-        }
+    let size = run_base_size_px(para, run, normal_size_px, zoom);
+    if run.is_some_and(is_script) {
+        size * SCRIPT_SCALE
+    } else {
+        size
+    }
+}
+
+/// How much smaller superscript, subscript and footnote numbers paint than
+/// their run's size.
+pub(crate) const SCRIPT_SCALE: f32 = 0.65;
+
+/// A run painted small and off the baseline: superscript, subscript, or a
+/// footnote reference.
+pub(crate) fn is_script(run: &Run) -> bool {
+    run.vert_align != crate::document::VertAlign::Baseline || run.footnote.is_some()
+}
+
+/// The size `run` would paint at on the baseline: its own size, else the
+/// paragraph's heading size, else the body size. Already multiplied by `zoom`.
+pub(crate) fn run_base_size_px(
+    para: Option<&Paragraph>,
+    run: Option<&Run>,
+    normal_size_px: f32,
+    zoom: f32,
+) -> f32 {
+    if let Some(run) = run.filter(|r| r.size > 0) {
+        return run.size as f32 / 2.0 * zoom;
     }
     if let Some(size) = para.and_then(|p| heading_font_size_px(p.heading, zoom)) {
         return size;
@@ -415,6 +439,24 @@ pub(crate) fn char_drawing<'p>(
     spans: &[(usize, usize, usize)],
     char_idx: usize,
 ) -> Option<&'p crate::docx_parser::Drawing> {
+    char_object_run(para, spans, char_idx)?.drawing.as_ref()
+}
+
+/// The note reference `char_idx` stands for, if it's a note's `OBJECT_CHAR`.
+pub(crate) fn char_note<'p>(
+    para: Option<&'p Paragraph>,
+    spans: &[(usize, usize, usize)],
+    char_idx: usize,
+) -> Option<&'p crate::document::FootnoteRef> {
+    char_object_run(para, spans, char_idx)?.footnote.as_ref()
+}
+
+/// The run of the `OBJECT_CHAR` at `char_idx`, if that character is one.
+fn char_object_run<'p>(
+    para: Option<&'p Paragraph>,
+    spans: &[(usize, usize, usize)],
+    char_idx: usize,
+) -> Option<&'p Run> {
     let i = spans.partition_point(|&(_, end, _)| end <= char_idx);
     let &(start, _, _) = spans.get(i)?;
     let run = span_run(para, spans, char_idx)?;
@@ -422,7 +464,14 @@ pub(crate) fn char_drawing<'p>(
     // itself has to be the picture's — a picture run is a handful of
     // characters at most, so this scan is cheap.
     let is_object = run.text.chars().nth(char_idx - start) == Some(crate::docx_parser::OBJECT_CHAR);
-    run.drawing.as_ref().filter(|_| is_object)
+    is_object.then_some(run)
+}
+
+/// The width a note number takes on its row, at its painted size.
+// ponytail: fixed two-digit width; a note numbered 100+ overflows into its
+// neighbour. Measure the real label if documents get that many notes.
+pub(crate) fn note_mark_width_px(size_px: f32) -> f32 {
+    size_px * 2.0 * CHAR_ADVANCE_RATIO
 }
 
 /// The font family one character actually paints at — mirrors

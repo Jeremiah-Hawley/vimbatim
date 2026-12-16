@@ -3082,3 +3082,488 @@ fn test_image_bytes_is_none_for_external_or_missing_pictures() {
     assert_eq!(image_bytes(&zip, "rId5"), None, "media part missing");
     assert_eq!(image_bytes(b"not a zip", "rId5"), None);
 }
+
+// ── Phase 9 Task 1b: superscript and subscript ─────────────────────────────
+
+#[test]
+fn vert_align_round_trips_through_docx() {
+    let original = vec![Paragraph {
+        runs: vec![
+            Run {
+                text: "x".into(),
+                ..Run::default()
+            },
+            Run {
+                text: "2".into(),
+                vert_align: VertAlign::Super,
+                size: 22,
+                ..Run::default()
+            },
+            Run {
+                text: "i".into(),
+                vert_align: VertAlign::Sub,
+                ..Run::default()
+            },
+        ],
+        ..Paragraph::default()
+    }];
+    let xml = rebuild_document_xml("<w:document>", "", &original);
+    assert!(
+        xml.contains("<w:vertAlign w:val=\"superscript\"/>"),
+        "{xml}"
+    );
+    assert!(xml.contains("<w:vertAlign w:val=\"subscript\"/>"), "{xml}");
+    let back = parse_document_xml(&xml, &no_styles(), &no_numbering()).unwrap();
+    let aligns: Vec<_> = back[0].runs.iter().map(|r| r.vert_align).collect();
+    assert_eq!(
+        aligns,
+        [VertAlign::Baseline, VertAlign::Super, VertAlign::Sub]
+    );
+}
+
+#[test]
+fn vert_align_comes_after_size_in_the_run_properties() {
+    let xml = run_props_xml(&Run {
+        size: 22,
+        vert_align: VertAlign::Super,
+        ..Run::default()
+    });
+    assert!(
+        xml.find("<w:sz ").unwrap() < xml.find("<w:vertAlign").unwrap(),
+        "{xml}"
+    );
+}
+
+#[test]
+fn vert_align_survives_a_real_file_save_and_reload() {
+    let dir = std::env::temp_dir().join(format!("vimbatim_vert_align_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("sup.docx");
+    let para = |runs| Paragraph {
+        runs,
+        ..Paragraph::default()
+    };
+    create_new_docx(
+        &[para(vec![Run {
+            text: "x2".into(),
+            ..Run::default()
+        }])],
+        &path,
+        Default::default(),
+    )
+    .unwrap();
+    let (mut paragraphs, origin) = parse_docx(&path).unwrap();
+    paragraphs[0].runs = vec![
+        Run {
+            text: "x".into(),
+            ..Run::default()
+        },
+        Run {
+            text: "2".into(),
+            vert_align: VertAlign::Super,
+            ..Run::default()
+        },
+        Run {
+            text: "i".into(),
+            vert_align: VertAlign::Sub,
+            ..Run::default()
+        },
+    ];
+    origin.save(&paragraphs, &path).unwrap();
+    let (back, _) = parse_docx(&path).unwrap();
+    let got: Vec<_> = back[0]
+        .runs
+        .iter()
+        .map(|r| (r.text.as_str(), r.vert_align))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("x", VertAlign::Baseline),
+            ("2", VertAlign::Super),
+            ("i", VertAlign::Sub)
+        ]
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+// ── Phase 9 Task 2b: footnote references ───────────────────────────────────
+
+const FOOTNOTE_PARA: &str = "<w:document><w:body><w:p><w:r><w:t>Claim</w:t></w:r>\
+    <w:r><w:rPr><w:rStyle w:val=\"FootnoteReference\"/></w:rPr><w:footnoteReference w:id=\"2\"/></w:r>\
+    <w:r><w:t> more</w:t></w:r></w:p></w:body></w:document>";
+
+#[test]
+fn a_footnote_reference_parses_into_a_run_not_a_raw_paragraph() {
+    let p = parse_document_xml(FOOTNOTE_PARA, &no_styles(), &no_numbering()).unwrap();
+    assert!(p[0].unsupported_xml.is_none());
+    let r = p[0].runs.iter().find(|r| r.footnote.is_some()).unwrap();
+    assert_eq!(
+        r.footnote,
+        Some(FootnoteRef {
+            kind: NoteKind::Footnote,
+            id: "2".into()
+        })
+    );
+    assert_eq!(r.text, OBJECT_CHAR.to_string());
+}
+
+#[test]
+fn editing_a_paragraph_keeps_its_footnote_reference() {
+    let mut p = parse_document_xml(FOOTNOTE_PARA, &no_styles(), &no_numbering()).unwrap();
+    p[0].runs[0].text = "Claims".into(); // an edit elsewhere in the paragraph
+    let xml = rebuild_document_xml("<w:document>", "", &p);
+    assert!(xml.contains("<w:footnoteReference w:id=\"2\"/>"), "{xml}");
+    let back = parse_document_xml(&xml, &no_styles(), &no_numbering()).unwrap();
+    assert_eq!(
+        back[0].runs.iter().filter(|r| r.footnote.is_some()).count(),
+        1
+    );
+}
+
+#[test]
+fn footnote_text_is_read() {
+    let xml = "<w:footnotes><w:footnote w:type=\"separator\" w:id=\"-1\"><w:p/></w:footnote>\
+               <w:footnote w:id=\"1\"><w:p><w:r><w:t>Source</w:t></w:r></w:p><w:p><w:r><w:t>text</w:t></w:r></w:p></w:footnote></w:footnotes>";
+    let notes = parse_notes_xml(xml, NoteKind::Footnote);
+    assert_eq!(notes.get("1").map(String::as_str), Some("Source text"));
+    assert!(!notes.contains_key("-1"));
+}
+
+#[test]
+fn note_numbers_follow_order_of_appearance() {
+    let r = |id: &str| Run {
+        text: OBJECT_CHAR.to_string(),
+        footnote: Some(FootnoteRef {
+            kind: NoteKind::Footnote,
+            id: id.into(),
+        }),
+        ..Run::default()
+    };
+    let p = vec![Paragraph {
+        runs: vec![r("7"), r("3"), r("7")],
+        ..Paragraph::default()
+    }];
+    assert_eq!(crate::document::note_numbers(&p), ["7", "3"]);
+}
+
+#[test]
+fn parse_docx_exposes_footnote_text_on_the_origin() {
+    let bytes = zip_with(&[
+        ("word/document.xml", FOOTNOTE_PARA.as_bytes()),
+        ("word/footnotes.xml", b"<w:footnotes><w:footnote w:id=\"2\"><w:p><w:r><w:t>Note two</w:t></w:r></w:p></w:footnote></w:footnotes>"),
+    ]);
+    let path = std::env::temp_dir().join(format!("vimbatim-fn-{}.docx", std::process::id()));
+    std::fs::write(&path, bytes).unwrap();
+    let (_, origin) = parse_docx(&path).unwrap();
+    assert_eq!(
+        origin
+            .notes
+            .get(&(NoteKind::Footnote, "2".to_string()))
+            .map(String::as_str),
+        Some("Note two")
+    );
+    std::fs::remove_file(&path).ok();
+}
+
+#[test]
+fn saving_after_an_edit_keeps_the_reference_and_footnotes_xml_byte_identical() {
+    let footnotes: &[u8] = b"<w:footnotes><w:footnote w:type=\"separator\" w:id=\"-1\"><w:p/></w:footnote>\
+        <w:footnote w:id=\"2\"><w:p><w:r><w:t>Note &amp; two</w:t></w:r></w:p></w:footnote></w:footnotes>";
+    let endnotes: &[u8] = b"<w:endnotes><w:endnote w:id=\"1\"><w:p><w:r><w:t>End</w:t></w:r></w:p></w:endnote></w:endnotes>";
+    let doc = FOOTNOTE_PARA.replace(
+        "</w:p></w:body>",
+        "<w:r><w:endnoteReference w:id=\"1\"/></w:r></w:p></w:body>",
+    );
+    let bytes = zip_with(&[
+        ("word/document.xml", doc.as_bytes()),
+        ("word/footnotes.xml", footnotes),
+        ("word/endnotes.xml", endnotes),
+    ]);
+    let dir = std::env::temp_dir().join(format!("vimbatim-fn-save-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (src, out) = (dir.join("src.docx"), dir.join("out.docx"));
+    std::fs::write(&src, bytes).unwrap();
+
+    let (mut paragraphs, origin) = parse_docx(&src).unwrap();
+    assert_eq!(
+        origin
+            .notes
+            .get(&(NoteKind::Endnote, "1".to_string()))
+            .map(String::as_str),
+        Some("End")
+    );
+    paragraphs[0].runs[0].text = "Claims".into();
+    origin.save(&paragraphs, &out).unwrap();
+
+    let part = |path: &std::path::Path, name: &str| {
+        let mut zip = ZipArchive::new(std::fs::File::open(path).unwrap()).unwrap();
+        let mut v = Vec::new();
+        zip.by_name(name).unwrap().read_to_end(&mut v).unwrap();
+        v
+    };
+    assert_eq!(part(&out, "word/footnotes.xml"), footnotes);
+    assert_eq!(part(&out, "word/endnotes.xml"), endnotes);
+    let (back, origin2) = parse_docx(&out).unwrap();
+    let text: String = back[0].runs.iter().map(|r| r.text.as_str()).collect();
+    assert_eq!(text, format!("Claims{OBJECT_CHAR} more{OBJECT_CHAR}"));
+    let refs: Vec<_> = back[0]
+        .runs
+        .iter()
+        .filter_map(|r| r.footnote.clone())
+        .collect();
+    assert_eq!(
+        refs,
+        [
+            FootnoteRef {
+                kind: NoteKind::Footnote,
+                id: "2".into()
+            },
+            FootnoteRef {
+                kind: NoteKind::Endnote,
+                id: "1".into()
+            },
+        ]
+    );
+    assert_eq!(
+        origin2
+            .notes
+            .get(&(NoteKind::Footnote, "2".to_string()))
+            .map(String::as_str),
+        Some("Note & two")
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+// ── Phase 9 Task 3b: inserting new pictures ────────────────────────────────
+
+fn picture_para(bytes: Vec<u8>) -> Vec<Paragraph> {
+    use crate::document::{Drawing, NewMedia, OBJECT_CHAR};
+    vec![Paragraph {
+        runs: vec![Run {
+            text: OBJECT_CHAR.to_string(),
+            drawing: Some(Drawing {
+                xml: crate::picture::drawing_xml("", 9525, 9525, 1).into(),
+                embed: None,
+                cx: 9525,
+                cy: 9525,
+                new_media: Some(std::sync::Arc::new(NewMedia { bytes, ext: "png" })),
+            }),
+            ..Run::default()
+        }],
+        ..Paragraph::default()
+    }]
+}
+
+fn zip_entry(path: &Path, name: &str) -> Vec<u8> {
+    let mut z = zip::ZipArchive::new(std::fs::File::open(path).unwrap()).unwrap();
+    let mut out = Vec::new();
+    std::io::Read::read_to_end(&mut z.by_name(name).unwrap(), &mut out).unwrap();
+    out
+}
+
+fn media_names(path: &Path) -> Vec<String> {
+    let z = zip::ZipArchive::new(std::fs::File::open(path).unwrap()).unwrap();
+    let mut names: Vec<String> = z
+        .file_names()
+        .filter(|n| n.starts_with("word/media/"))
+        .map(String::from)
+        .collect();
+    names.sort();
+    names
+}
+
+/// Every element and attribute prefix in `xml` is declared, so Word won't
+/// call the file corrupt.
+fn assert_namespaces_resolve(xml: &str) {
+    use quick_xml::name::ResolveResult;
+    let mut r = quick_xml::NsReader::from_str(xml);
+    loop {
+        match r.read_event().unwrap() {
+            Event::Start(e) | Event::Empty(e) => {
+                let (ns, _) = r.resolver().resolve_element(e.name());
+                assert!(
+                    !matches!(ns, ResolveResult::Unknown(_)),
+                    "unbound element {:?}",
+                    e.name()
+                );
+                for a in e.attributes().flatten() {
+                    let (ns, _) = r.resolver().resolve_attribute(a.key);
+                    assert!(
+                        !matches!(ns, ResolveResult::Unknown(_)),
+                        "unbound attribute {:?}",
+                        a.key
+                    );
+                }
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn inserted_picture_survives_save_and_reopen() {
+    let path = std::env::temp_dir().join(format!("vimbatim-pic-{}.docx", std::process::id()));
+    let png = crate::picture::tests_tiny_png(8, 8);
+    create_new_docx(&picture_para(png.clone()), &path, NewDocStyle::default()).unwrap();
+    let (paras, origin) = parse_docx(&path).unwrap();
+    let d = paras[0].runs[0]
+        .drawing
+        .as_ref()
+        .expect("picture re-parsed");
+    let embed = d.embed.as_deref().unwrap();
+    assert_eq!(
+        image_bytes(&origin.raw_zip, embed).as_deref(),
+        Some(&png[..])
+    );
+    let z = zip::ZipArchive::new(std::fs::File::open(&path).unwrap()).unwrap();
+    assert!(z.file_names().any(|n| n == "word/media/vimbatim1.png"));
+    let ct = String::from_utf8(zip_entry(&path, "[Content_Types].xml")).unwrap();
+    assert!(
+        ct.contains("<Default Extension=\"png\" ContentType=\"image/png\"/>"),
+        "{ct}"
+    );
+    assert_namespaces_resolve(&String::from_utf8(zip_entry(&path, "word/document.xml")).unwrap());
+    std::fs::remove_file(&path).ok();
+}
+
+#[test]
+fn saving_twice_adds_media_once() {
+    let path = std::env::temp_dir().join(format!("vimbatim-pic2-{}.docx", std::process::id()));
+    create_new_docx(
+        &picture_para(crate::picture::tests_tiny_png(8, 8)),
+        &path,
+        NewDocStyle::default(),
+    )
+    .unwrap();
+    let (paras, origin) = parse_docx(&path).unwrap();
+    origin.save(&paras, &path).unwrap();
+    let z = zip::ZipArchive::new(std::fs::File::open(&path).unwrap()).unwrap();
+    assert_eq!(
+        z.file_names()
+            .filter(|n| n.starts_with("word/media/"))
+            .count(),
+        1
+    );
+    std::fs::remove_file(&path).ok();
+}
+
+/// A Word file with its own picture: inserting one adds a relationship and
+/// part that clash with nothing, keeps the original picture's bytes, and
+/// saving the same live document again (the tab keeps its original origin
+/// and `new_media`) still writes it once. A second insert after reopening
+/// gets the next free names.
+#[test]
+fn picture_added_to_a_file_that_has_one() {
+    let path = std::env::temp_dir().join(format!("vimbatim-pic4-{}.docx", std::process::id()));
+    let ct = r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Default Extension="jpeg" ContentType="image/jpeg"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#;
+    let doc = format!(
+        "<?xml version=\"1.0\"?><w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" \
+         xmlns:wp=\"http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing\" \
+         xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" \
+         xmlns:pic=\"http://schemas.openxmlformats.org/drawingml/2006/picture\" \
+         xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">\
+         <w:body><w:p><w:r>{PICTURE_XML}</w:r></w:p><w:sectPr/></w:body></w:document>"
+    );
+    std::fs::write(
+        &path,
+        zip_with(&[
+            ("[Content_Types].xml", ct.as_bytes()),
+            ("word/document.xml", doc.as_bytes()),
+            ("word/_rels/document.xml.rels", RELS.as_bytes()),
+            ("word/media/image1.png", b"old png"),
+            ("word/media/image2.jpeg", b"old jpeg"),
+        ]),
+    )
+    .unwrap();
+
+    let (mut paras, origin) = parse_docx(&path).unwrap();
+    let png = crate::picture::tests_tiny_png(8, 8);
+    paras.extend(picture_para(png.clone()));
+    origin.save(&paras, &path).unwrap();
+    origin.save(&paras, &path).unwrap();
+
+    let (reopened, origin2) = parse_docx(&path).unwrap();
+    let embeds: Vec<_> = reopened
+        .iter()
+        .flat_map(|p| &p.runs)
+        .filter_map(|r| r.drawing.as_ref()?.embed.clone())
+        .collect();
+    assert_eq!(embeds, ["rId5", "rIdVimbatim1"]);
+    assert_eq!(
+        image_bytes(&origin2.raw_zip, "rId5").as_deref(),
+        Some(&b"old png"[..])
+    );
+    assert_eq!(
+        image_bytes(&origin2.raw_zip, "rIdVimbatim1").as_deref(),
+        Some(&png[..])
+    );
+    assert_eq!(zip_entry(&path, "word/media/image2.jpeg"), b"old jpeg");
+    assert_eq!(
+        media_names(&path),
+        [
+            "word/media/image1.png",
+            "word/media/image2.jpeg",
+            "word/media/vimbatim1.png"
+        ]
+    );
+    let ct2 = String::from_utf8(zip_entry(&path, "[Content_Types].xml")).unwrap();
+    assert_eq!(ct2.matches("Extension=\"png\"").count(), 1, "{ct2}");
+    assert_eq!(ct2.matches("Extension=\"jpeg\"").count(), 1, "{ct2}");
+    let rels = String::from_utf8(zip_entry(&path, "word/_rels/document.xml.rels")).unwrap();
+    assert_eq!(rels.matches("rIdVimbatim1").count(), 1, "{rels}");
+
+    // Reopened, then a second insert: the next free id and name.
+    let mut paras = reopened;
+    let jpeg = vec![0xFF, 0xD8, 0xFF, 0xC0, 0, 17, 8, 0, 20, 0, 30, 3];
+    let mut more = picture_para(jpeg.clone());
+    let d = more[0].runs[0].drawing.as_mut().unwrap();
+    d.new_media = Some(std::sync::Arc::new(crate::document::NewMedia {
+        bytes: jpeg.clone(),
+        ext: "jpeg",
+    }));
+    paras.extend(more);
+    origin2.save(&paras, &path).unwrap();
+    let (_, origin3) = parse_docx(&path).unwrap();
+    assert_eq!(
+        image_bytes(&origin3.raw_zip, "rIdVimbatim1").as_deref(),
+        Some(&png[..])
+    );
+    assert_eq!(
+        image_bytes(&origin3.raw_zip, "rIdVimbatim2").as_deref(),
+        Some(&jpeg[..])
+    );
+    assert_eq!(
+        image_bytes(&origin3.raw_zip, "rId5").as_deref(),
+        Some(&b"old png"[..])
+    );
+    assert!(media_names(&path).contains(&"word/media/vimbatim1.jpeg".to_string()));
+    std::fs::remove_file(&path).ok();
+}
+
+/// A package whose relationships part can't take a new entry fails the save
+/// and leaves the file on disk untouched, rather than writing a picture that
+/// points at nothing.
+#[test]
+fn picture_save_refuses_a_package_it_cannot_patch() {
+    let path = std::env::temp_dir().join(format!("vimbatim-pic5-{}.docx", std::process::id()));
+    let original = zip_with(&[
+        ("[Content_Types].xml", b"<Types xmlns=\"x\"></Types>"),
+        (
+            "word/document.xml",
+            b"<w:document><w:body></w:body></w:document>",
+        ),
+        (
+            "word/_rels/document.xml.rels",
+            b"<Relationships xmlns=\"x\"/>",
+        ),
+    ]);
+    std::fs::write(&path, &original).unwrap();
+    let (_, origin) = parse_docx(&path).unwrap();
+    assert!(origin
+        .save(&picture_para(crate::picture::tests_tiny_png(8, 8)), &path)
+        .is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+    std::fs::remove_file(&path).ok();
+}
