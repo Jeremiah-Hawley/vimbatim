@@ -21,20 +21,24 @@ use crate::find_bar::FindBarView;
 use crate::font_import_modal::FontImportModal;
 use crate::formatting_ribbon::FormattingRibbon;
 use crate::keybinds::{
-    read_mode_key, AnalyticAction, ArrangeSpeechDocAction, BlockAction, BoldAction, CiteAction,
-    CiteFromLinkAction, ClearFormattingAction, CloseTabAction, CommandPaletteAction,
-    CondenseAction, CopyAction, CutAction, DeleteHeadingAction, DeleteTagsAction, EmphasisAction,
-    FindAction, FindReplaceAction, HatAction, HighlightAction, ItalicAction, MarkSpeechDocAction,
-    MoveSectionToBottomAction, NewFileAction, NewSpeechDocAction, NewTabAction, NextBlockAction,
-    NextHatAction, NextHeadingAction, NextPocketAction, NextTabAction, NextTagAction,
-    NumberTagsAction, OpenFileAction, OpenFolderAction, OpenStatsAction, PasteAction,
-    PasteSmartAction, PasteWithoutFormattingAction, PocketAction, PrevBlockAction, PrevHatAction,
-    PrevHeadingAction, PrevPocketAction, PrevTabAction, PrevTagAction, ReadModeKey, RedoAction,
-    RefreshFileTreeAction, ReopenClosedTabAction, SaveAction, SaveAsAction, SelectAllAction,
-    SelectSimilarFormattingAction, SendToSpeechAction, SendToSpeechEndAction,
-    ShowRecentMessagesAction, ShrinkAction, StartTimerAction, SwitchActivePaneAction, TagAction,
+    read_mode_key, AnalyticAction, ArrangeSpeechDocAction, AutoCiteAction, BlockAction, BoldAction,
+    CiteAction, ClearFormattingAction, CloseTabAction, CommandPaletteAction, CondenseAction,
+    CopyAction, CopyPreviousCiteAction, CreateReferenceAction, CutAction, DeleteHeadingAction,
+    DeleteTagsAction, EmphasisAction, EmphasizeAcronymAction, FindAction, FindReplaceAction,
+    HatAction, HighlightAcronymAction, HighlightAction, HighlightUnderlinedAction, ItalicAction,
+    LockHighlightingAction, MarkSpeechDocAction, MoveSectionToBottomAction, NewFileAction,
+    NewSpeechDocAction, NewTabAction, NextBlockAction, NextHatAction, NextHeadingAction,
+    NextPocketAction, NextTabAction, NextTagAction, NumberTagsAction, OpenFileAction,
+    OpenFolderAction, OpenStatsAction, PasteAction, PasteCondenseAction, PasteSmartAction,
+    PasteWithoutFormattingAction, PocketAction, PrevBlockAction, PrevHatAction, PrevHeadingAction,
+    PrevPocketAction, PrevTabAction, PrevTagAction, ReadModeKey, RedoAction, RefreshFileTreeAction,
+    RegrowAction, ReopenClosedTabAction, RepairParagraphIntegrityAction, SaveAction, SaveAsAction,
+    SelectAllAction, SelectSimilarFormattingAction, SendToSpeechAction, SendToSpeechEndAction,
+    ShowRecentMessagesAction, ShrinkAction, ShrinkAllAction, ShrinkPilcrowsAction,
+    SmartShrinkAction, StartTimerAction, SwitchActivePaneAction, TagAction, TogglePaintbrushAction,
     ToggleReadModeAction, ToggleSettingsAction, ToggleSidebarAction, ToggleSidebarModeAction,
-    UnderlineAction, UndoAction, WikifiAction, ZoomInAction, ZoomOutAction, ZoomResetAction,
+    ToggleUnderlineModeAction, UnderlineAcronymAction, UnderlineAction, UnderlineKeyAction,
+    UndoAction, UnshrinkAllAction, WikifiAction, ZoomInAction, ZoomOutAction, ZoomResetAction,
 };
 use crate::recovery_prompt::RecoveryPrompt;
 use crate::settings_modal::SettingsModal;
@@ -1175,8 +1179,152 @@ impl MainWindow {
             });
         });
 
-        cx.on_action(move |_: &CiteFromLinkAction, _cx| {
-            // println!("[Cite From Link] not yet implemented");
+        let s = state.clone();
+        cx.on_action(move |_: &AutoCiteAction, cx| {
+            s.update(cx, |st, cx| {
+                st.auto_cite();
+                cx.notify();
+            });
+        });
+
+        let s = state.clone();
+        cx.on_action(move |_: &CopyPreviousCiteAction, cx| {
+            s.update(cx, |st, cx| {
+                st.copy_previous_cite();
+                cx.notify();
+            });
+        });
+
+        let s = state.clone();
+        cx.on_action(move |_: &EmphasizeAcronymAction, cx| {
+            s.update(cx, |st, cx| {
+                st.emphasize_acronym();
+                cx.notify();
+            });
+        });
+
+        let s = state.clone();
+        cx.on_action(move |_: &HighlightAcronymAction, cx| {
+            s.update(cx, |st, cx| {
+                st.highlight_acronym();
+                cx.notify();
+            });
+        });
+
+        let s = state.clone();
+        cx.on_action(move |_: &UnderlineAcronymAction, cx| {
+            s.update(cx, |st, cx| {
+                st.underline_acronym();
+                cx.notify();
+            });
+        });
+
+        let s = state.clone();
+        cx.on_action(move |_: &HighlightUnderlinedAction, cx| {
+            s.update(cx, |st, cx| {
+                st.highlight_underlined();
+                cx.notify();
+            });
+        });
+
+        let s = state.clone();
+        cx.on_action(move |_: &RepairParagraphIntegrityAction, cx| {
+            s.update(cx, |st, cx| {
+                st.open_repair_integrity();
+                cx.notify();
+            });
+        });
+
+        let s = state.clone();
+        cx.on_action(move |_: &ToggleUnderlineModeAction, cx| {
+            s.update(cx, |st, cx| {
+                st.toggle_underline_mode();
+                cx.notify();
+            });
+        });
+
+        let s = state.clone();
+        cx.on_action(move |_: &TogglePaintbrushAction, cx| {
+            s.update(cx, |st, cx| {
+                st.toggle_paintbrush();
+                cx.notify();
+            });
+        });
+
+        let s = state.clone();
+        cx.on_action(move |_: &LockHighlightingAction, cx| {
+            s.update(cx, |st, cx| {
+                st.lock_highlighting();
+                cx.notify();
+            });
+        });
+
+        let s = state.clone();
+        cx.on_action(move |_: &ShrinkAllAction, cx| {
+            s.update(cx, |st, cx| {
+                st.shrink_all_cards();
+                cx.notify();
+            });
+        });
+
+        let s = state.clone();
+        cx.on_action(move |_: &UnshrinkAllAction, cx| {
+            s.update(cx, |st, cx| {
+                st.unshrink_all_cards();
+                cx.notify();
+            });
+        });
+
+        let s = state.clone();
+        cx.on_action(move |_: &SmartShrinkAction, cx| {
+            s.update(cx, |st, cx| {
+                st.smart_shrink_card();
+                cx.notify();
+            });
+        });
+
+        let s = state.clone();
+        cx.on_action(move |_: &RegrowAction, cx| {
+            s.update(cx, |st, cx| {
+                st.regrow_card();
+                cx.notify();
+            });
+        });
+
+        let s = state.clone();
+        cx.on_action(move |_: &ShrinkPilcrowsAction, cx| {
+            s.update(cx, |st, cx| {
+                st.shrink_pilcrows_target();
+                cx.notify();
+            });
+        });
+
+        let s = state.clone();
+        cx.on_action(move |_: &PasteCondenseAction, cx| {
+            if let Some(text) = cx.read_from_clipboard().and_then(|i| i.text()) {
+                s.update(cx, |st, cx| {
+                    st.paste_condensed(&text);
+                    cx.notify();
+                });
+            }
+        });
+
+        let s = state.clone();
+        cx.on_action(move |_: &UnderlineKeyAction, cx| {
+            s.update(cx, |st, cx| {
+                st.underline_key();
+                cx.notify();
+            });
+        });
+
+        let s = state.clone();
+        cx.on_action(move |_: &CreateReferenceAction, cx| {
+            s.update(cx, |st, cx| match st.create_reference() {
+                Some((text, meta)) => {
+                    cx.write_to_clipboard(ClipboardItem::new_string_with_metadata(text, meta))
+                }
+                None => st.info("Put the cursor in a card that has a cite"),
+            });
         });
 
         let s = state.clone();
@@ -1232,7 +1380,8 @@ impl Render for MainWindow {
         let split_view = self.state.read(cx).workspace().split_view;
         let split_ratio = self.state.read(cx).workspace().split_ratio;
         let sidebar_width = self.state.read(cx).sidebar_width();
-        let find_bar_visible = self.state.read(cx).ui().find_bar.is_some();
+        let find_bar_visible = self.state.read(cx).ui().find_bar.is_some()
+            || self.state.read(cx).ui().repair_integrity.is_some();
         let command_palette_visible = self.state.read(cx).ui().command_palette.is_some();
         let notification = self
             .state

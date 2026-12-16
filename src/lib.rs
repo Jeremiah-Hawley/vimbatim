@@ -22,6 +22,7 @@ mod case_converter;
 mod close_confirm;
 mod color_picker;
 mod command_palette;
+mod cutting;
 mod document;
 mod document_ops;
 mod docx_parser;

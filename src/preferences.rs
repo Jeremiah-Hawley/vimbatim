@@ -11,6 +11,12 @@ pub struct Preferences {
     pub highlight_color: String,
     pub analytic_color: String,
     pub spellcheck_enabled: bool,
+    /// Acronym rules, `phrase = LETTERS` per line (saved with `;` for newlines).
+    pub acronym_rules: String,
+    /// How Condense treats headings in the selection: `strict`, `respect` or `demolish`.
+    pub condense_heading_mode: String,
+    /// F9 applies the Emphasis style instead of Underline.
+    pub f9_applies_emphasis: bool,
     pub page_keys_jump_headings: bool,
     pub spellcheck_underline_color: String,
     pub smart_quotes: bool,
@@ -62,6 +68,9 @@ impl Default for Preferences {
             highlight_color: "yellow".into(),
             analytic_color: "0000ff".into(),
             spellcheck_enabled: true,
+            acronym_rules: String::new(),
+            condense_heading_mode: "respect".into(),
+            f9_applies_emphasis: false,
             page_keys_jump_headings: false,
             spellcheck_underline_color: "red".into(),
             smart_quotes: true,
@@ -135,6 +144,11 @@ impl Preferences {
         p.highlight_color = string("highlight_color", &p.highlight_color);
         p.analytic_color = string("analytic_color", &p.analytic_color);
         p.spellcheck_enabled = bool("spellcheck", p.spellcheck_enabled);
+        p.acronym_rules = values
+            .get("acronym_rules")
+            .map_or(String::new(), |v| v.replace(';', "\n"));
+        p.condense_heading_mode = string("condense_heading_mode", &p.condense_heading_mode);
+        p.f9_applies_emphasis = bool("f9_applies_emphasis", p.f9_applies_emphasis);
         p.page_keys_jump_headings = bool("page_keys_jump_headings", p.page_keys_jump_headings);
         p.spellcheck_underline_color =
             string("spellcheck_underline_color", &p.spellcheck_underline_color);
@@ -242,6 +256,9 @@ impl Preferences {
             ("highlight_color", self.highlight_color.clone()),
             ("analytic_color", self.analytic_color.clone()),
             ("spellcheck", self.spellcheck_enabled.to_string()),
+            ("acronym_rules", self.acronym_rules.replace('\n', ";")),
+            ("condense_heading_mode", self.condense_heading_mode.clone()),
+            ("f9_applies_emphasis", self.f9_applies_emphasis.to_string()),
             (
                 "page_keys_jump_headings",
                 self.page_keys_jump_headings.to_string(),
@@ -338,6 +355,54 @@ mod tests {
         p.page_keys_jump_headings = true;
         p.save(&path).unwrap();
         assert!(Preferences::load(&path).unwrap().page_keys_jump_headings);
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn condense_heading_mode_defaults_and_round_trips() {
+        let path = std::env::temp_dir().join(format!(
+            "vimbatim-pref-{}-condense_heading_mode.conf",
+            std::process::id()
+        ));
+        std::fs::write(&path, "").unwrap();
+        let mut p = Preferences::load(&path).unwrap();
+        assert_eq!(p.condense_heading_mode, "respect");
+        p.condense_heading_mode = "strict".into();
+        p.save(&path).unwrap();
+        assert_eq!(
+            Preferences::load(&path).unwrap().condense_heading_mode,
+            "strict"
+        );
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn acronym_rules_defaults_and_round_trips() {
+        let path = std::env::temp_dir().join(format!(
+            "vimbatim-pref-{}-acronym_rules.conf",
+            std::process::id()
+        ));
+        std::fs::write(&path, "").unwrap();
+        let mut p = Preferences::load(&path).unwrap();
+        assert_eq!(p.acronym_rules, "");
+        p.acronym_rules = "a b = AB".into();
+        p.save(&path).unwrap();
+        assert_eq!(Preferences::load(&path).unwrap().acronym_rules, "a b = AB");
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn f9_applies_emphasis_defaults_and_round_trips() {
+        let path = std::env::temp_dir().join(format!(
+            "vimbatim-pref-{}-f9_applies_emphasis.conf",
+            std::process::id()
+        ));
+        std::fs::write(&path, "").unwrap();
+        let mut p = Preferences::load(&path).unwrap();
+        assert!(!p.f9_applies_emphasis);
+        p.f9_applies_emphasis = true;
+        p.save(&path).unwrap();
+        assert!(Preferences::load(&path).unwrap().f9_applies_emphasis);
         std::fs::remove_file(&path).ok();
     }
 }

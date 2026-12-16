@@ -46,6 +46,30 @@ impl FindBarView {
             return;
         }
 
+        // Repair Paragraph Integrity (D7) borrows this panel: one phrase field.
+        if self.state.read(cx).ui().repair_integrity.is_some() {
+            match key {
+                "escape" => self.state.update(cx, |s, _| s.close_repair_integrity()),
+                "enter" => self.state.update(cx, |s, _| s.submit_repair_integrity()),
+                "backspace" => self.state.update(cx, |s, _| {
+                    s.edit_repair_phrase(|p| {
+                        p.pop();
+                    })
+                }),
+                _ => {
+                    let Some(ch) =
+                        crate::state::vim_find_target_char(key, shift, ks.key_char.as_deref())
+                    else {
+                        return;
+                    };
+                    self.state
+                        .update(cx, |s, _| s.edit_repair_phrase(|p| p.push(ch)));
+                }
+            }
+            cx.notify();
+            return;
+        }
+
         // Search From List mode has no text field: the words live in Settings.
         // The panel still claims focus every frame (below, in `render`) so
         // Enter/Shift+Enter reach it the way they do for a normal find — which
@@ -244,16 +268,53 @@ impl FindBarView {
 
 impl Render for FindBarView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let Some(bar) = self.state.read(cx).ui().find_bar.clone() else {
-            return div().into_any_element();
-        };
         let p = self.state.read(cx).current_palette();
+        let repair = self.state.read(cx).ui().repair_integrity.clone();
+        let bar = self.state.read(cx).ui().find_bar.clone();
+        if repair.is_none() && bar.is_none() {
+            return div().into_any_element();
+        }
 
         // The bar is only useful with the keyboard, and it opens in response
         // to a keybind — so it takes focus on the frame it appears.
         if !self.focus_handle.is_focused(window) {
             self.focus_handle.clone().focus(window, cx);
         }
+
+        if let Some(repair) = repair {
+            let hits = self
+                .state
+                .read(cx)
+                .workspace()
+                .tabs
+                .get(self.state.read(cx).workspace().active_tab)
+                .map_or(0, |t| t.similar_ranges.len());
+            let readout = match (repair.phrase.is_empty(), hits) {
+                (true, _) => "Type where a paragraph should start".to_string(),
+                (false, 1) => "\u{2713} Enter to break".to_string(),
+                (false, 0) => "No match in this card".to_string(),
+                (false, n) => format!("{n} matches"),
+            };
+            return div()
+                .id("repair-bar")
+                .track_focus(&self.focus_handle)
+                .on_key_down(cx.listener(Self::handle_key_down))
+                .on_mouse_down(MouseButton::Left, |_ev, _window, cx| cx.stop_propagation())
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(space::SM))
+                .p(px(space::SM))
+                .bg(rgb(p.chrome))
+                .border_1()
+                .border_color(rgb(p.border))
+                .rounded(px(radius::MD))
+                .shadow_lg()
+                .child(self.field("Repair", &repair.phrase, FindField::Query, true, p, cx))
+                .child(div().text_xs().text_color(rgb(p.text_muted)).child(readout))
+                .into_any_element();
+        }
+        let bar = bar.unwrap();
 
         let FindBarState {
             query,

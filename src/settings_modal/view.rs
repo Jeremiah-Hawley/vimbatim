@@ -159,7 +159,14 @@ impl SettingsModal {
         p: crate::theme::Palette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let (smart_quotes, curl_year_apostrophe, custom_dash, auto_capitalize_tags, page_keys) = {
+        let (
+            smart_quotes,
+            curl_year_apostrophe,
+            custom_dash,
+            auto_capitalize_tags,
+            page_keys,
+            f9_emphasis,
+        ) = {
             let prefs = self.state.read(cx).preferences();
             (
                 prefs.smart_quotes,
@@ -167,6 +174,7 @@ impl SettingsModal {
                 prefs.custom_dash.clone(),
                 prefs.auto_capitalize_tags,
                 prefs.page_keys_jump_headings,
+                prefs.f9_applies_emphasis,
             )
         };
         div()
@@ -251,6 +259,16 @@ impl SettingsModal {
                 p,
                 cx.listener(|this, _ev, _window, cx| this.toggle_page_keys_jump_headings(cx)),
             ))
+            .child(div().h(px(1.0)).bg(rgb(p.border_subtle)))
+            .child(Self::toggle_row(
+                "f9-applies-emphasis-toggle",
+                "F9 applies Emphasis",
+                "F9 applies your Emphasis style instead of plain underline.",
+                f9_emphasis,
+                p,
+                cx.listener(|this, _ev, _window, cx| this.toggle_f9_applies_emphasis(cx)),
+            ))
+            .child(self.render_word_list_box(WordListTarget::Acronyms, p, cx))
             .child(div().h(px(1.0)).bg(rgb(p.border_subtle)))
             // ── Typing aids ───────────────────────────────────────────────
             .child(

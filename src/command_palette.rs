@@ -79,8 +79,7 @@ pub fn registry(timer_panel_enabled: bool) -> Vec<PaletteCommand> {
 
     // ── 1. Bindable actions ────────────────────────────────────────────────
     for action in KeybindAction::all() {
-        // `CiteFromLink` is still a `println!` no-op, and the palette itself
-        // is not a thing to run from inside the palette.
+        // The palette itself is not a thing to run from inside the palette.
         if action.is_stub()
             || *action == KeybindAction::CommandPalette
             || *action == KeybindAction::ToggleSidebarMode
@@ -110,6 +109,14 @@ pub fn registry(timer_panel_enabled: bool) -> Vec<PaletteCommand> {
             AppState::convert_analytics_to_tags,
         ),
         ("Remove emphasis", AppState::remove_emphasis),
+        ("Reformat all cites", AppState::reformat_all_cites),
+        ("Fix formatting gaps", AppState::fix_formatting_gaps),
+        ("Fix fake tags", AppState::fix_fake_tags),
+        ("Flip quote direction", AppState::flip_quotes),
+        (
+            "Copy all cards with this cite",
+            AppState::copy_cards_with_cite_to_clipboard,
+        ),
         (
             "Remove non highlighted underlining",
             AppState::remove_non_highlighted_underlining,
@@ -430,6 +437,12 @@ impl CommandPaletteView {
             PaletteAction::State(run) => {
                 self.state.update(cx, |s, cx| {
                     run(s);
+                    // ponytail: menu commands that copy stage text in the vim mailbox
+                    if let Some((text, meta)) = s.take_pending_clipboard_sync() {
+                        cx.write_to_clipboard(gpui::ClipboardItem::new_string_with_metadata(
+                            text, meta,
+                        ));
+                    }
                     cx.notify();
                 });
             }

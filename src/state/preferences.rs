@@ -34,6 +34,17 @@ impl AppState {
         self.save_flag("spellcheck", self.preferences.spellcheck_enabled);
     }
 
+    pub fn toggle_f9_applies_emphasis(&mut self) {
+        self.preferences.f9_applies_emphasis = !self.preferences.f9_applies_emphasis;
+        self.save_flag("f9_applies_emphasis", self.preferences.f9_applies_emphasis);
+    }
+
+    /// Saves the acronym rules box; newlines are stored as `;` (one conf line).
+    pub fn set_acronym_rules(&mut self, text: &str) {
+        self.preferences.acronym_rules = text.to_string();
+        self.save_setting("acronym_rules", &text.replace('\n', ";"));
+    }
+
     pub fn toggle_page_keys_jump_headings(&mut self) {
         self.preferences.page_keys_jump_headings = !self.preferences.page_keys_jump_headings;
         self.save_flag(

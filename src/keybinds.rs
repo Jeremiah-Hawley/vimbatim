@@ -321,7 +321,24 @@ pub enum KeybindAction {
     NumberTags,
     StartTimer,
     OpenStats,
-    CiteFromLink,
+    AutoCite,
+    CopyPreviousCite,
+    EmphasizeAcronym,
+    HighlightAcronym,
+    UnderlineAcronym,
+    HighlightUnderlined,
+    LockHighlighting,
+    ToggleUnderlineMode,
+    TogglePaintbrush,
+    RepairParagraphIntegrity,
+    ShrinkAll,
+    UnshrinkAll,
+    SmartShrink,
+    Regrow,
+    ShrinkPilcrows,
+    PasteCondense,
+    CreateReference,
+    UnderlineKey,
     Wikifi,
     ZoomIn,
     ZoomOut,
@@ -397,7 +414,24 @@ impl KeybindAction {
             NumberTags,
             StartTimer,
             OpenStats,
-            CiteFromLink,
+            AutoCite,
+            CopyPreviousCite,
+            EmphasizeAcronym,
+            HighlightAcronym,
+            UnderlineAcronym,
+            HighlightUnderlined,
+            LockHighlighting,
+            ToggleUnderlineMode,
+            TogglePaintbrush,
+            RepairParagraphIntegrity,
+            ShrinkAll,
+            UnshrinkAll,
+            SmartShrink,
+            Regrow,
+            ShrinkPilcrows,
+            PasteCondense,
+            CreateReference,
+            UnderlineKey,
             Wikifi,
             ZoomIn,
             ZoomOut,
@@ -477,7 +511,24 @@ impl KeybindAction {
             // keybind nobody finds. The conf key stays `open_stats` so existing
             // settings.conf files keep working.
             OpenStats => "Word Count",
-            CiteFromLink => "Cite From Link",
+            AutoCite => "Auto Cite",
+            CopyPreviousCite => "Copy Previous Cite",
+            EmphasizeAcronym => "Emphasize Acronym",
+            HighlightAcronym => "Highlight Acronym",
+            UnderlineAcronym => "Underline Acronym",
+            HighlightUnderlined => "Highlight Underlined",
+            LockHighlighting => "Lock Highlighting",
+            ToggleUnderlineMode => "Toggle Underline Mode",
+            TogglePaintbrush => "Toggle Paintbrush",
+            RepairParagraphIntegrity => "Repair Paragraph Integrity",
+            ShrinkAll => "Shrink All",
+            UnshrinkAll => "Unshrink All",
+            SmartShrink => "Smart Shrink",
+            Regrow => "Regrow",
+            ShrinkPilcrows => "Shrink Pilcrows",
+            PasteCondense => "Paste Condensed",
+            CreateReference => "Create Reference",
+            UnderlineKey => "Underline (F9)",
             Wikifi => "Wikifi",
             ZoomIn => "Zoom In",
             ZoomOut => "Zoom Out",
@@ -529,12 +580,21 @@ impl KeybindAction {
             | PrevHeading
             | NumberTags => C::Editing,
             ToggleSidebarMode | ToggleAiSidebar | ShowRecentMessages => C::General,
-            Bold | Italic | Underline | Shrink | ClearFormatting => C::TextFormatting,
-            PasteSmart | Condense | Pocket | Hat | Block | Tag | Cite | Analytic | Emphasis => {
-                C::CardStyles
-            }
-            Highlight => C::Highlighting,
-            DeleteTags | StartTimer | OpenStats | CiteFromLink | Wikifi => C::CaselistTools,
+            Bold | Italic | Underline | Shrink | ShrinkAll | UnshrinkAll | SmartShrink | Regrow
+            | ShrinkPilcrows | PasteCondense | ClearFormatting | UnderlineAcronym
+            | UnderlineKey | ToggleUnderlineMode => C::TextFormatting,
+            PasteSmart | Condense | Pocket | Hat | Block | Tag | Cite | Analytic | Emphasis
+            | EmphasizeAcronym => C::CardStyles,
+            Highlight | HighlightAcronym | HighlightUnderlined | LockHighlighting
+            | TogglePaintbrush => C::Highlighting,
+            DeleteTags
+            | StartTimer
+            | OpenStats
+            | AutoCite
+            | CopyPreviousCite
+            | CreateReference
+            | Wikifi
+            | RepairParagraphIntegrity => C::CaselistTools,
         }
     }
 
@@ -598,7 +658,24 @@ impl KeybindAction {
             ArrangeSpeechDoc => "arrange_speech_doc",
             StartTimer => "start_timer",
             OpenStats => "open_stats",
-            CiteFromLink => "cite_from_link",
+            AutoCite => "auto_cite",
+            CopyPreviousCite => "copy_previous_cite",
+            EmphasizeAcronym => "emphasize_acronym",
+            HighlightAcronym => "highlight_acronym",
+            UnderlineAcronym => "underline_acronym",
+            HighlightUnderlined => "highlight_underlined",
+            LockHighlighting => "lock_highlighting",
+            ToggleUnderlineMode => "toggle_underline_mode",
+            TogglePaintbrush => "toggle_paintbrush",
+            RepairParagraphIntegrity => "repair_paragraph_integrity",
+            ShrinkAll => "shrink_all",
+            UnshrinkAll => "unshrink_all",
+            SmartShrink => "smart_shrink",
+            Regrow => "regrow",
+            ShrinkPilcrows => "shrink_pilcrows",
+            PasteCondense => "paste_condensed",
+            CreateReference => "create_reference",
+            UnderlineKey => "underline_key",
             Wikifi => "wikifi",
             ZoomIn => "zoom_in",
             ZoomOut => "zoom_out",
@@ -687,7 +764,24 @@ impl KeybindAction {
             ArrangeSpeechDoc => KeyCombo::new(false, false, false, ""),
             StartTimer => KeyCombo::new(true, true, false, "t"),
             OpenStats => KeyCombo::new(true, true, false, "i"),
-            CiteFromLink => KeyCombo::new(true, false, false, "f8"),
+            AutoCite => KeyCombo::new(true, false, false, "f8"),
+            CopyPreviousCite => KeyCombo::new(false, false, true, "f8"),
+            EmphasizeAcronym => KeyCombo::new(false, false, true, "f10"),
+            HighlightAcronym => KeyCombo::new(false, false, true, "f11"),
+            UnderlineAcronym => KeyCombo::new(false, false, false, ""),
+            HighlightUnderlined => KeyCombo::new(false, false, false, ""),
+            LockHighlighting
+            | ToggleUnderlineMode
+            | TogglePaintbrush
+            | RepairParagraphIntegrity => KeyCombo::new(false, false, false, ""),
+            ShrinkAll => KeyCombo::new(false, false, false, ""),
+            UnshrinkAll => KeyCombo::new(false, false, false, ""),
+            SmartShrink => KeyCombo::new(true, false, true, "8"),
+            Regrow => KeyCombo::new(true, true, false, "8"),
+            ShrinkPilcrows => KeyCombo::new(false, false, false, ""),
+            PasteCondense => KeyCombo::new(false, false, false, ""),
+            CreateReference => KeyCombo::new(false, false, false, ""),
+            UnderlineKey => KeyCombo::new(false, false, false, "f9"),
             Wikifi => KeyCombo::new(true, true, true, "w"),
             // "=" (not "+") so this fires without needing Shift on a US
             // layout — the same convention VS Code and most editors use.
@@ -723,16 +817,15 @@ impl KeybindAction {
         }
     }
 
-    /// True if this action has no real implementation yet (matches this
-    /// codebase's existing convention for unimplemented ribbon items like
-    /// Doc Menu / Card Menu — still fully bindable and shown in the UI, the
-    /// handler just logs instead of doing nothing silently).
+    /// No action is a stub any more; kept so the palette and Settings UI
+    /// still have their stub hooks. // ponytail: delete with its callers when convenient
     pub fn is_stub(&self) -> bool {
-        // SaveAs/Find/FindReplace/DeleteTags/StartTimer/OpenStats all shipped
-        // real functionality (`main_window.rs`'s own action handlers) since
-        // this list was written — Cite From Link is the one still genuinely a
-        // `println!` no-op.
-        matches!(self, KeybindAction::CiteFromLink)
+        false
+    }
+
+    /// Older conf key an action's binding may still be saved under.
+    fn legacy_conf_key(&self) -> Option<&'static str> {
+        matches!(self, KeybindAction::AutoCite).then_some("cite_from_link")
     }
 }
 
@@ -796,7 +889,10 @@ impl Keybinds {
         }
 
         for action in KeybindAction::all() {
-            let Some(raws) = values.get(action.conf_key()) else {
+            let Some(raws) = values
+                .get(action.conf_key())
+                .or_else(|| action.legacy_conf_key().and_then(|k| values.get(k)))
+            else {
                 continue;
             };
             // The key being present at all is authoritative, even if every
@@ -1066,7 +1162,24 @@ actions!(
         NumberTagsAction,
         StartTimerAction,
         OpenStatsAction,
-        CiteFromLinkAction,
+        AutoCiteAction,
+        CopyPreviousCiteAction,
+        EmphasizeAcronymAction,
+        HighlightAcronymAction,
+        UnderlineAcronymAction,
+        HighlightUnderlinedAction,
+        LockHighlightingAction,
+        ToggleUnderlineModeAction,
+        TogglePaintbrushAction,
+        RepairParagraphIntegrityAction,
+        ShrinkAllAction,
+        UnshrinkAllAction,
+        SmartShrinkAction,
+        RegrowAction,
+        ShrinkPilcrowsAction,
+        PasteCondenseAction,
+        CreateReferenceAction,
+        UnderlineKeyAction,
         WikifiAction,
         ZoomInAction,
         ZoomOutAction,
@@ -1191,7 +1304,36 @@ pub fn rebuild_keymap(cx: &mut App, keybinds: &Keybinds) {
     ));
     bindings.extend(bind_all(keybinds, StartTimer, StartTimerAction));
     bindings.extend(bind_all(keybinds, OpenStats, OpenStatsAction));
-    bindings.extend(bind_all(keybinds, CiteFromLink, CiteFromLinkAction));
+    bindings.extend(bind_all(keybinds, AutoCite, AutoCiteAction));
+    bindings.extend(bind_all(keybinds, CopyPreviousCite, CopyPreviousCiteAction));
+    bindings.extend(bind_all(keybinds, EmphasizeAcronym, EmphasizeAcronymAction));
+    bindings.extend(bind_all(keybinds, HighlightAcronym, HighlightAcronymAction));
+    bindings.extend(bind_all(keybinds, UnderlineAcronym, UnderlineAcronymAction));
+    bindings.extend(bind_all(
+        keybinds,
+        HighlightUnderlined,
+        HighlightUnderlinedAction,
+    ));
+    bindings.extend(bind_all(keybinds, LockHighlighting, LockHighlightingAction));
+    bindings.extend(bind_all(
+        keybinds,
+        ToggleUnderlineMode,
+        ToggleUnderlineModeAction,
+    ));
+    bindings.extend(bind_all(keybinds, TogglePaintbrush, TogglePaintbrushAction));
+    bindings.extend(bind_all(
+        keybinds,
+        RepairParagraphIntegrity,
+        RepairParagraphIntegrityAction,
+    ));
+    bindings.extend(bind_all(keybinds, ShrinkAll, ShrinkAllAction));
+    bindings.extend(bind_all(keybinds, UnshrinkAll, UnshrinkAllAction));
+    bindings.extend(bind_all(keybinds, SmartShrink, SmartShrinkAction));
+    bindings.extend(bind_all(keybinds, Regrow, RegrowAction));
+    bindings.extend(bind_all(keybinds, ShrinkPilcrows, ShrinkPilcrowsAction));
+    bindings.extend(bind_all(keybinds, PasteCondense, PasteCondenseAction));
+    bindings.extend(bind_all(keybinds, CreateReference, CreateReferenceAction));
+    bindings.extend(bind_all(keybinds, UnderlineKey, UnderlineKeyAction));
     bindings.extend(bind_all(keybinds, Wikifi, WikifiAction));
     bindings.extend(bind_all(keybinds, ZoomIn, ZoomInAction));
     bindings.extend(bind_all(keybinds, ZoomOut, ZoomOutAction));
@@ -1205,7 +1347,6 @@ pub fn rebuild_keymap(cx: &mut App, keybinds: &Keybinds) {
     bindings.extend(bind_all(keybinds, NewFile, NewFileAction));
     bindings.extend(bind_all(keybinds, RefreshFileTree, RefreshFileTreeAction));
     bindings.extend(bind_all(keybinds, ToggleReadMode, ToggleReadModeAction));
-    bindings.push(KeyBinding::new("f9", UnderlineAction, None));
     // A second, fixed binding for New Document — Ctrl+T is the
     // browser-tab convention, not user-configurable like NewTab's own
     // combo (Ctrl+N by default). Free: Start Timer owns Ctrl+Shift+T,
@@ -1281,7 +1422,24 @@ pub fn action_for(action: KeybindAction) -> Box<dyn Action> {
         NumberTags => Box::new(NumberTagsAction),
         StartTimer => Box::new(StartTimerAction),
         OpenStats => Box::new(OpenStatsAction),
-        CiteFromLink => Box::new(CiteFromLinkAction),
+        AutoCite => Box::new(AutoCiteAction),
+        CopyPreviousCite => Box::new(CopyPreviousCiteAction),
+        EmphasizeAcronym => Box::new(EmphasizeAcronymAction),
+        HighlightAcronym => Box::new(HighlightAcronymAction),
+        UnderlineAcronym => Box::new(UnderlineAcronymAction),
+        HighlightUnderlined => Box::new(HighlightUnderlinedAction),
+        LockHighlighting => Box::new(LockHighlightingAction),
+        ToggleUnderlineMode => Box::new(ToggleUnderlineModeAction),
+        TogglePaintbrush => Box::new(TogglePaintbrushAction),
+        RepairParagraphIntegrity => Box::new(RepairParagraphIntegrityAction),
+        ShrinkAll => Box::new(ShrinkAllAction),
+        UnshrinkAll => Box::new(UnshrinkAllAction),
+        SmartShrink => Box::new(SmartShrinkAction),
+        Regrow => Box::new(RegrowAction),
+        ShrinkPilcrows => Box::new(ShrinkPilcrowsAction),
+        PasteCondense => Box::new(PasteCondenseAction),
+        CreateReference => Box::new(CreateReferenceAction),
+        UnderlineKey => Box::new(UnderlineKeyAction),
         Wikifi => Box::new(WikifiAction),
         ZoomIn => Box::new(ZoomInAction),
         ZoomOut => Box::new(ZoomOutAction),
@@ -1344,14 +1502,22 @@ mod tests {
     }
 
     #[test]
-    fn is_stub_only_flags_cite_from_link() {
-        for action in KeybindAction::all() {
-            assert_eq!(
-                action.is_stub(),
-                *action == KeybindAction::CiteFromLink,
-                "{action:?} stub flag is stale"
-            );
-        }
+    fn no_action_is_a_stub() {
+        assert!(KeybindAction::all().iter().all(|a| !a.is_stub()));
+    }
+
+    #[test]
+    fn legacy_cite_from_link_key_still_loads_into_auto_cite() {
+        let dir = std::env::temp_dir().join(format!("vimbatim-kb-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.conf");
+        std::fs::write(&path, "cite_from_link=CTRL f9\n").unwrap();
+        let kb = Keybinds::load(&path);
+        assert_eq!(
+            kb.get(KeybindAction::AutoCite),
+            KeyCombo::new(true, false, false, "f9")
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

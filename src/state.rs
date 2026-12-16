@@ -875,6 +875,16 @@ pub struct UiState {
     pub show_message_log: bool,
     /// Window-scoped keybind dispatch requested by an app effect.
     pub pending_keybinds: Vec<crate::keybinds::KeybindAction>,
+    /// Underline Mode / Paintbrush: applied to each mouse selection on mouse-up.
+    pub brush: Option<crate::document_ops::FormatOp>,
+    /// Repair Paragraph Integrity (D7): the bar's card heading and phrase.
+    pub repair_integrity: Option<RepairState>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RepairState {
+    pub card: usize,
+    pub phrase: String,
 }
 
 impl Default for UiState {
@@ -901,6 +911,8 @@ impl Default for UiState {
             notifications: Vec::new(),
             show_message_log: false,
             pending_keybinds: Vec::new(),
+            brush: None,
+            repair_integrity: None,
         }
     }
 }

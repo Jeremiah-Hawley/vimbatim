@@ -220,6 +220,14 @@ impl TextEditor {
         // navigation keys it deliberately lets fall through (see its own
         // doc comment) — everything else it returns true for is fully
         // handled here and shouldn't reach the plain-editor logic below.
+        if key == "escape" && self.state.read(cx).ui().brush.is_some() {
+            self.state.update(cx, |state, _cx| {
+                let armed = state.ui().brush.clone().unwrap();
+                state.toggle_brush(armed); // same brush again disarms it
+            });
+            cx.notify();
+            return;
+        }
         if key == "escape" && self.state.read(cx).ui().show_message_log {
             self.state
                 .update(cx, |state, _cx| state.toggle_message_log());

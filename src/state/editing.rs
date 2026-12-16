@@ -14,6 +14,21 @@ impl Default for AppState {
     }
 }
 
+/// `(plain text, rich metadata)` for writing `paras` to the clipboard.
+fn clipboard_text(paras: &[Paragraph]) -> (String, String) {
+    let plain = paras
+        .iter()
+        .map(|p| p.runs.iter().map(|r| r.text.as_str()).collect::<String>())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let runs = crate::document_ops::runs_in_range(paras, 0, plain.len());
+    let attrs = crate::document_ops::paragraph_attrs_in_range(paras, 0, plain.len());
+    (
+        plain,
+        crate::rich_clipboard::encode_with_lengths(&runs, &attrs),
+    )
+}
+
 impl AppState {
     /// Inserts `paragraphs` before paragraph `at` of tab `tab` as one undo
     /// step there. A blank target is replaced rather than appended to.
@@ -52,6 +67,388 @@ impl AppState {
             t.selection = None;
         }
         true
+    }
+
+    /// Byte range cutting commands act on: a non-empty selection, else the
+    /// cursor's card.
+    pub fn cutting_target(&self) -> Option<(usize, usize)> {
+        let tab = self.workspace.tabs.get(self.workspace.active_tab)?;
+        match tab.selection.filter(|(a, b)| a != b) {
+            Some((a, b)) => Some((a.min(b), a.max(b))),
+            None => crate::cutting::card_byte_range(tab.document.paragraphs(), tab.cursor),
+        }
+    }
+
+    /// Runs `f` on a copy of the paragraphs over `cutting_target`; commits as
+    /// one undo step only when `f` returns true.
+    pub fn edit_target(&mut self, f: impl FnOnce(&mut [Paragraph], usize, usize) -> bool) {
+        let Some((start, end)) = self.cutting_target() else {
+            return self.info("Put the cursor in a card or select text");
+        };
+        self.edit_paragraphs(|p| f(p, start, end));
+    }
+
+    pub fn shrink_all_cards(&mut self) {
+        let small = self.preferences.small_size_half_points;
+        self.edit_paragraphs(|p| crate::cutting::shrink_all(p, small));
+    }
+
+    pub fn unshrink_all_cards(&mut self) {
+        let normal = self.preferences.normal_text_size_half_points;
+        self.edit_paragraphs(|p| crate::cutting::unshrink_all(p, normal));
+    }
+
+    pub fn smart_shrink_card(&mut self) {
+        let small = self.preferences.small_size_half_points;
+        self.edit_target(|p, s, e| {
+            let r = crate::cutting::para_range(p, s, e);
+            crate::cutting::smart_shrink(&mut p[r], small)
+        });
+    }
+
+    pub fn regrow_card(&mut self) {
+        let normal = self.preferences.normal_text_size_half_points;
+        self.edit_target(|p, s, e| {
+            let r = crate::cutting::para_range(p, s, e);
+            crate::cutting::regrow(&mut p[r], normal)
+        });
+    }
+
+    /// The whole document when the cursor is at the very start with no selection.
+    pub fn shrink_pilcrows_target(&mut self) {
+        let whole = self
+            .workspace
+            .tabs
+            .get(self.workspace.active_tab)
+            .is_some_and(|t| t.cursor == 0 && t.selection.is_none_or(|(a, b)| a == b));
+        if whole {
+            self.edit_paragraphs(|p| crate::cutting::shrink_pilcrows(p, 0, usize::MAX));
+        } else {
+            self.edit_target(crate::cutting::shrink_pilcrows);
+        }
+    }
+
+    /// Inserts `text` with its newlines condensed; one undo step (`insert_str`'s).
+    pub fn paste_condensed(&mut self, text: &str) {
+        self.insert_str(text);
+        if let Some(tab) = self.workspace.tabs.get(self.workspace.active_tab) {
+            let end = tab.cursor;
+            self.condense_range_raw(end - text.len(), end, CONDENSE_MARKER);
+        }
+    }
+
+    pub fn fix_fake_tags(&mut self) {
+        let (normal, tag) = (
+            self.preferences.normal_text_size_half_points,
+            self.card_size_half_points(CardStyleKind::Tag),
+        );
+        self.edit_paragraphs(|p| crate::cutting::fix_fake_tags(p, normal, tag) > 0);
+    }
+
+    pub fn flip_quotes(&mut self) {
+        self.edit_target(crate::cutting::flip_quotes_in_range);
+    }
+
+    pub fn fix_formatting_gaps(&mut self) {
+        self.edit_target(crate::cutting::fix_formatting_gaps);
+    }
+
+    pub fn auto_cite(&mut self) {
+        self.auto_cite_with_year(jiff::Zoned::now().year() as u16);
+    }
+
+    /// One Cite flow: the selection, else the cursor's paragraph.
+    pub fn auto_cite_with_year(&mut self, year: u16) {
+        use crate::cutting::{classify_cite_line, style_cite_spans, CiteLine};
+        let Some(tab) = self.workspace.tabs.get(self.workspace.active_tab) else {
+            return;
+        };
+        let content = tab.document.content();
+        let (base, end) = match tab.selection.filter(|(a, b)| a != b) {
+            Some((a, b)) => (a.min(b), a.max(b)),
+            None => (
+                content[..tab.cursor].rfind('\n').map_or(0, |i| i + 1),
+                content[tab.cursor..]
+                    .find('\n')
+                    .map_or(content.len(), |i| tab.cursor + i),
+            ),
+        };
+        match classify_cite_line(&content[base..end], year) {
+            CiteLine::Url(_) => self.info("Writing cites from links comes with AI commands"),
+            CiteLine::NotACite => self.info("Couldn't find a cite on this line"),
+            CiteLine::Spans(spans) => {
+                let size = self.preferences.cite_size_half_points;
+                // ponytail: spans shifted to absolute offsets and applied as paragraph 0
+                // (para_start(.., 0) == 0), so a selection or any paragraph works the same.
+                let abs: Vec<_> = spans.iter().map(|r| base + r.start..base + r.end).collect();
+                self.edit_paragraphs(|p| {
+                    style_cite_spans(p, 0, &abs, size);
+                    true
+                });
+            }
+        }
+    }
+
+    /// Runs `f` on a copy of the active tab's paragraphs; one undo step when it returns true.
+    fn edit_paragraphs(&mut self, f: impl FnOnce(&mut [Paragraph]) -> bool) {
+        let mut paras = self.workspace.tabs[self.workspace.active_tab]
+            .document
+            .paragraphs()
+            .to_vec();
+        if !f(&mut paras) {
+            return self.info("Nothing to change");
+        }
+        self.push_undo_snapshot();
+        let doc = &mut self.workspace.tabs[self.workspace.active_tab].document;
+        doc.replace_paragraphs(paras);
+        doc.is_modified = true;
+    }
+
+    /// Copies the nearest Cite paragraph above the cursor to the cursor.
+    pub fn copy_previous_cite(&mut self) {
+        let Some(tab) = self.workspace.tabs.get(self.workspace.active_tab) else {
+            return;
+        };
+        let paras = tab.document.paragraphs();
+        let at = tab.document.resolve_position(tab.cursor).0;
+        let Some(i) = crate::cutting::previous_cite(paras, at) else {
+            return self.info("No cite above the cursor");
+        };
+        let (id, copy) = (tab.id, paras[i].clone());
+        let at = self.cursor_insert_index(id);
+        self.insert_paragraphs_into(id, at, vec![copy]);
+    }
+
+    pub fn reformat_all_cites(&mut self) {
+        self.reformat_all_cites_with_year(jiff::Zoned::now().year() as u16);
+    }
+
+    pub fn reformat_all_cites_with_year(&mut self, year: u16) {
+        let (cite, normal) = (
+            self.preferences.cite_size_half_points,
+            self.preferences.normal_text_size_half_points,
+        );
+        self.edit_paragraphs(|p| crate::cutting::reformat_cites(p, year, cite, normal));
+    }
+
+    /// Applies `op` to the first letter of each word of the target (or the
+    /// letters a matching acronym rule picks).
+    fn mark_acronym(&mut self, op: FormatOp) {
+        let rules = crate::cutting::parse_acronym_rules(&self.preferences.acronym_rules);
+        self.edit_target(|p, start, end| {
+            let text: String = crate::document_ops::runs_in_range(p, start, end)
+                .iter()
+                .map(|r| r.text.as_str())
+                .collect();
+            let offsets = crate::cutting::acronym_offsets(&text, &rules);
+            for &o in &offsets {
+                let n = text[o..].chars().next().map_or(0, char::len_utf8);
+                apply_formatting(p, start + o, start + o + n, op.clone());
+            }
+            !offsets.is_empty()
+        });
+    }
+
+    pub fn emphasize_acronym(&mut self) {
+        self.mark_acronym(FormatOp::Emphasis(true));
+    }
+
+    pub fn highlight_acronym(&mut self) {
+        let color = self.preferences.highlight_color.clone();
+        self.mark_acronym(FormatOp::Highlight(Some(color)));
+    }
+
+    pub fn underline_acronym(&mut self) {
+        self.mark_acronym(FormatOp::Underline(true));
+    }
+
+    pub fn highlight_underlined(&mut self) {
+        let color = self.preferences.highlight_color.clone();
+        self.edit_target(|p, s, e| crate::cutting::highlight_underlined(p, s, e, &color));
+    }
+
+    pub fn lock_highlighting(&mut self) {
+        self.edit_target(crate::cutting::lock_highlighting);
+    }
+
+    /// `(plain, metadata)` for the clipboard: the cursor's card as a gray,
+    /// smaller reference copy under a `<<cite FOR REFERENCE>>` heading.
+    pub fn create_reference(&self) -> Option<(String, String)> {
+        let paras = self
+            .workspace
+            .tabs
+            .get(self.workspace.active_tab)?
+            .document
+            .paragraphs();
+        let h = self.cursor_heading()?;
+        let card = &paras[h..crate::document_ops::section_end(paras, h)?];
+        let cite = card
+            .iter()
+            .map(crate::cutting::cite_text)
+            .find(|c| !c.is_empty())?;
+        let normal = self.preferences.normal_text_size_half_points;
+        // ponytail: fixed 3pt shrink; make it a preference if anyone asks
+        Some(clipboard_text(&crate::cutting::reference_copy(
+            card,
+            cite.trim(),
+            6,
+            normal,
+        )))
+    }
+
+    /// Underline Mode / Paintbrush: arms `op` for every mouse selection, or
+    /// disarms it when it is already the brush.
+    pub fn toggle_brush(&mut self, op: FormatOp) {
+        self.ui.brush = (self.ui.brush.as_ref() != Some(&op)).then_some(op);
+    }
+
+    pub fn toggle_underline_mode(&mut self) {
+        self.toggle_brush(FormatOp::Underline(true));
+    }
+
+    pub fn toggle_paintbrush(&mut self) {
+        let color = self.preferences.highlight_color.clone();
+        self.toggle_brush(FormatOp::Highlight(Some(color)));
+    }
+
+    /// Mouse-up only: keyboard selections never reach this.
+    pub fn apply_brush_to_selection(&mut self) {
+        let Some(op) = self.ui.brush.clone() else {
+            return;
+        };
+        let tab = self.workspace.tabs.get(self.workspace.active_tab);
+        if tab.and_then(|t| t.selection).is_some_and(|(a, b)| a != b) {
+            self.apply_formatting_to_selection(op);
+        }
+    }
+
+    /// Repair Paragraph Integrity (D7): breaks the paragraph before `phrase`
+    /// when it occurs exactly once in the body of card `card`. One undo step.
+    pub fn repair_break_at(&mut self, card: usize, phrase: &str) -> bool {
+        let Some(tab) = self.workspace.tabs.get(self.workspace.active_tab) else {
+            return false;
+        };
+        let (text, parts) = crate::cutting::card_body(tab.document.paragraphs(), card);
+        let Ok(off) = crate::cutting::unique_match(&text, phrase) else {
+            return false;
+        };
+        let &(para, start, doc) = parts.iter().rev().find(|x| x.1 <= off).unwrap();
+        let mut paras = tab.document.paragraphs().to_vec();
+        if !crate::cutting::split_paragraph_at_offset(&mut paras, para, off - start) {
+            return false; // already starts a paragraph
+        }
+        let at = doc + off - start; // where the new `\n` goes
+        self.push_undo_snapshot();
+        let tab = &mut self.workspace.tabs[self.workspace.active_tab];
+        tab.document.replace_paragraphs(paras);
+        tab.document.is_modified = true;
+        if tab.cursor > at {
+            tab.cursor += 1;
+        }
+        tab.selection = None;
+        true
+    }
+
+    pub fn open_repair_integrity(&mut self) {
+        let Some(card) = self.cursor_heading() else {
+            return self.info("Put the cursor in a card");
+        };
+        self.ui.find_bar = None; // they share one panel
+        self.ui.repair_integrity = Some(RepairState {
+            card,
+            phrase: String::new(),
+        });
+        self.refresh_repair_matches();
+    }
+
+    pub fn close_repair_integrity(&mut self) {
+        self.ui.repair_integrity = None;
+        self.clear_similar_selection();
+        self.workspace.pending_focus_editor = Some(self.workspace.focused_pane);
+    }
+
+    /// Every match of the bar's phrase in its card body, drawn through
+    /// `similar_ranges` like "Select similar formatting".
+    pub fn refresh_repair_matches(&mut self) {
+        let Some(RepairState { card, phrase }) = self.ui.repair_integrity.clone() else {
+            return;
+        };
+        let Some(tab) = self.workspace.tabs.get_mut(self.workspace.active_tab) else {
+            return;
+        };
+        let (text, parts) = crate::cutting::card_body(tab.document.paragraphs(), card);
+        let needle = phrase.to_ascii_lowercase();
+        // ponytail: non-overlapping, so "aa" in "aaa" shows one hit where
+        // `unique_match` counts two; the bar just won't show a check there.
+        tab.similar_ranges = if needle.is_empty() {
+            Vec::new()
+        } else {
+            text.to_ascii_lowercase()
+                .match_indices(&needle)
+                .map(|(off, _)| {
+                    let &(_, start, doc) = parts.iter().rev().find(|x| x.1 <= off).unwrap();
+                    (doc + off - start, doc + off - start + needle.len())
+                })
+                .collect()
+        };
+    }
+
+    /// A keystroke in the repair bar's phrase field.
+    pub fn edit_repair_phrase(&mut self, f: impl FnOnce(&mut String)) {
+        if let Some(r) = self.ui.repair_integrity.as_mut() {
+            f(&mut r.phrase);
+        }
+        self.refresh_repair_matches();
+    }
+
+    /// Enter in the repair bar: break before the phrase, then clear it.
+    pub fn submit_repair_integrity(&mut self) {
+        let Some(RepairState { card, phrase }) = self.ui.repair_integrity.clone() else {
+            return;
+        };
+        if self.repair_break_at(card, &phrase) {
+            if let Some(r) = self.ui.repair_integrity.as_mut() {
+                r.phrase.clear();
+            }
+        } else {
+            self.info("Type until exactly one match in the card body");
+        }
+        self.refresh_repair_matches();
+    }
+
+    /// F9: Underline, or the Emphasis style when `f9_applies_emphasis` is on.
+    pub fn underline_key(&mut self) {
+        if self.preferences.f9_applies_emphasis {
+            self.apply_emphasis_style();
+        } else {
+            self.apply_formatting_to_selection(FormatOp::Underline(true));
+        }
+    }
+
+    /// Menu entry for `copy_cards_with_cite`: stages the text for the caller to
+    /// write to the clipboard (see `take_pending_clipboard_sync`).
+    pub fn copy_cards_with_cite_to_clipboard(&mut self) {
+        match self.copy_cards_with_cite() {
+            Some(c) => self.global_vim.pending_clipboard_sync = Some(c),
+            None => self.info("Put the cursor in a card that has a cite"),
+        }
+    }
+
+    /// `(plain text, rich metadata)` of every card sharing the cursor card's cite.
+    pub fn copy_cards_with_cite(&self) -> Option<(String, String)> {
+        let tab = self.workspace.tabs.get(self.workspace.active_tab)?;
+        let paras = tab.document.paragraphs();
+        let h = self.cursor_heading()?;
+        let e = crate::document_ops::section_end(paras, h)?;
+        let cite = paras[h..e]
+            .iter()
+            .map(crate::cutting::cite_text)
+            .find(|c| !c.is_empty())?;
+        let mut out: Vec<Paragraph> = Vec::new();
+        for (s, e) in crate::cutting::cards_with_cite(paras, &cite) {
+            out.extend_from_slice(&paras[s..e]);
+        }
+        Some(clipboard_text(&out))
     }
 
     /// Paragraph index a send into `tab` lands at: the cursor's nearest boundary.
@@ -1309,6 +1706,8 @@ impl AppState {
         let color = self.preferences.highlight_color.clone();
         let repaints = |run: &Run| {
             run.highlight
+                // Custom (shaded) colors are not highlighting, so Lock Highlighting survives.
+                && crate::docx_parser::WORD_HIGHLIGHT_NAMES.contains(&run.highlight_color.as_str())
                 && run.highlight_color != color
                 && except.is_none_or(|e| run.highlight_color != e)
         };
@@ -1384,40 +1783,60 @@ impl AppState {
             return;
         };
         let Some((a, f)) = tab.selection else { return };
-
         let (start, end) = (a.min(f), a.max(f));
-        if start >= end {
+        let content = tab.document.content();
+        if start >= end || !content[start..end].contains('\n') {
             return;
         }
-
-        let selected_text = tab.document.content()[start..end].to_string();
-        let condensed = selected_text.replace('\n', replacement);
-
-        if condensed == selected_text {
-            return;
+        let skip = crate::cutting::heading_newlines(tab.document.paragraphs(), start, end);
+        let ranges = match self.preferences.condense_heading_mode.as_str() {
+            "demolish" => vec![(start, end)],
+            _ if skip.is_empty() => vec![(start, end)],
+            "strict" => {
+                return self.info("Selection contains a heading; Condense is set to strict")
+            }
+            _ => crate::cutting::split_around(start, end, &skip),
+        };
+        self.push_undo_snapshot();
+        let mut new_end = end;
+        // Last to first, so earlier offsets stay valid.
+        for &(s, e) in ranges.iter().rev() {
+            let newlines = content[s..e].matches('\n').count();
+            if self.condense_range_raw(s, e, replacement) {
+                new_end = new_end + newlines * replacement.len() - newlines;
+            }
         }
+        if let Some(tab) = self.workspace.tabs.get_mut(self.workspace.active_tab) {
+            tab.cursor = start;
+            tab.selection = Some((start, new_end));
+            tab.document.is_modified = true;
+        }
+    }
 
-        // `runs_in_range` emits a dedicated unformatted `"\n"` run for every
-        // paragraph boundary the selection crosses (same contract copy/paste
-        // relies on) — replacing `\n` inside each run's own text turns those
-        // into the replacement too, matching `condensed`, without touching any
-        // real run's formatting.
-        let condensed_runs: Vec<Run> = runs_in_range(tab.document.paragraphs(), start, end)
+    /// Replaces every `\n` in `[start, end)` with `replacement`, keeping each
+    /// character's formatting. No snapshot; false when there was no newline.
+    fn condense_range_raw(&mut self, start: usize, end: usize, replacement: &str) -> bool {
+        let Some(tab) = self.workspace.tabs.get_mut(self.workspace.active_tab) else {
+            return false;
+        };
+        let text = tab.document.content()[start..end].to_string();
+        if !text.contains('\n') {
+            return false;
+        }
+        // `runs_in_range` emits an unformatted "\n" run per paragraph boundary, so
+        // replacing inside each run matches the condensed text.
+        let runs: Vec<Run> = runs_in_range(tab.document.paragraphs(), start, end)
             .into_iter()
             .map(|mut r| {
                 r.text = r.text.replace('\n', replacement);
                 r
             })
             .collect();
-
-        self.push_undo_snapshot();
-        if let Some(tab) = self.workspace.tabs.get_mut(self.workspace.active_tab) {
-            buffer_delete_range(&mut tab.document, start, end);
-            buffer_insert_str_with_runs(&mut tab.document, start, &condensed, &condensed_runs);
-            tab.cursor = start;
-            tab.selection = Some((start, start + condensed.len()));
-            tab.document.is_modified = true;
-        }
+        let condensed = text.replace('\n', replacement);
+        buffer_delete_range(&mut tab.document, start, end);
+        buffer_insert_str_with_runs(&mut tab.document, start, &condensed, &runs);
+        tab.document.is_modified = true;
+        true
     }
 
     /// Card Menu → "Uncondense": undoes condensing by turning each marker it

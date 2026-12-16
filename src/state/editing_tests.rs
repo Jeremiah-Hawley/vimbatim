@@ -13716,3 +13716,404 @@ fn copy_heading_section_with_a_bad_target_pushes_no_undo_step() {
     assert!(s.copy_heading_section(0, 0).is_none());
     assert!(s.workspace.tabs[0].document.undo_stack.is_empty());
 }
+
+// ── Phase 4: cutting tools ──────────────────────────────────────────────
+
+#[test]
+fn cutting_target_prefers_selection_then_card() {
+    let paras = vec![
+        tag_para("T1"),
+        para_plain("b1"),
+        tag_para("T2"),
+        para_plain("b2"),
+    ];
+    let mut s = make_state_with_paragraphs(paras, 4);
+    assert_eq!(s.cutting_target(), Some((0, "T1\nb1".len())));
+    s.workspace.tabs[0].selection = Some((1, 3));
+    assert_eq!(s.cutting_target(), Some((1, 3)));
+    s.workspace.tabs[0].selection = Some((3, 3)); // empty selection falls back
+    assert_eq!(s.cutting_target(), Some((0, 5)));
+}
+
+#[test]
+fn edit_target_that_changes_nothing_leaves_no_undo_step() {
+    let mut s = make_state_with_paragraphs(vec![tag_para("T"), para_plain("b")], 1);
+    s.edit_target(|_, _, _| false);
+    assert!(s.workspace.tabs[0].document.undo_stack.is_empty());
+    assert!(!s.workspace.tabs[0].document.is_modified);
+    assert_eq!(
+        s.ui.notifications.last().unwrap().message,
+        "Nothing to change"
+    );
+}
+
+#[test]
+fn edit_target_that_changes_pushes_one_undo_step() {
+    let mut s = make_state_with_paragraphs(vec![tag_para("T"), para_plain("b")], 1);
+    s.edit_target(|p, _, _| {
+        p[1].runs[0].bold = true;
+        true
+    });
+    assert!(s.workspace.tabs[0].document.paragraphs()[1].runs[0].bold);
+    assert!(s.workspace.tabs[0].document.is_modified);
+    s.undo();
+    assert!(!s.workspace.tabs[0].document.paragraphs()[1].runs[0].bold);
+}
+
+#[test]
+fn edit_target_with_no_card_and_no_selection_says_so() {
+    let mut s = make_state_with_paragraphs(vec![para_plain("intro")], 0);
+    s.edit_target(|_, _, _| panic!("must not run"));
+    assert!(!s.ui.notifications.is_empty());
+}
+
+fn cite_para(text: &str) -> Paragraph {
+    let mut p = para_plain("");
+    p.runs = vec![Run {
+        text: text.into(),
+        bold: true,
+        size: 26,
+        style: Some(CardStyle::Cite),
+        ..Run::default()
+    }];
+    p
+}
+
+#[test]
+fn copy_previous_cite_inserts_a_formatted_copy() {
+    let paras = vec![
+        tag_para("T1"),
+        cite_para("Smith 19"),
+        para_plain("body"),
+        tag_para("T2"),
+        para_plain(""),
+    ];
+    let cursor = "T1\nSmith 19\nbody\nT2\n".len();
+    let mut s = make_state_with_paragraphs(paras, cursor);
+    s.copy_previous_cite();
+    let p = s.workspace.tabs[0].document.paragraphs();
+    assert_eq!(p.len(), 6);
+    assert_eq!(p[4].runs[0].text, "Smith 19");
+    assert_eq!(p[4].runs[0].style, Some(CardStyle::Cite));
+    s.undo();
+    assert_eq!(s.workspace.tabs[0].document.paragraphs().len(), 5);
+}
+
+#[test]
+fn auto_cite_styles_the_cursor_line_in_one_undo_step() {
+    let mut s = make_state_with_paragraphs(vec![para_plain("Smith, prof, 2019")], 0);
+    s.auto_cite_with_year(2026);
+    let r = &s.workspace.tabs[0].document.paragraphs()[0].runs;
+    assert_eq!(r[0].text, "Smith");
+    assert_eq!(r[0].style, Some(CardStyle::Cite));
+    s.undo();
+    assert_eq!(s.workspace.tabs[0].document.paragraphs()[0].runs.len(), 1);
+}
+
+#[test]
+fn auto_cite_on_a_non_cite_line_changes_nothing_and_says_so() {
+    let mut s = make_state_with_paragraphs(vec![para_plain("just words")], 0);
+    s.auto_cite_with_year(2026);
+    assert!(s.workspace.tabs[0].document.undo_stack.is_empty());
+    assert_eq!(
+        s.ui.notifications.last().unwrap().message,
+        "Couldn't find a cite on this line"
+    );
+}
+
+#[test]
+fn auto_cite_on_a_url_line_says_ai_commands_are_coming() {
+    let mut s = make_state_with_paragraphs(vec![para_plain("https://example.com/a")], 0);
+    s.auto_cite_with_year(2026);
+    assert!(s.workspace.tabs[0].document.undo_stack.is_empty());
+    assert!(s
+        .ui
+        .notifications
+        .last()
+        .unwrap()
+        .message
+        .contains("AI commands"));
+}
+
+#[test]
+fn reformat_all_cites_is_one_undo_step() {
+    let paras = vec![tag_para("T"), cite_para("Smith, prof, 2019")];
+    let mut s = make_state_with_paragraphs(paras, 0);
+    s.reformat_all_cites_with_year(2026);
+    assert_eq!(
+        s.workspace.tabs[0].document.paragraphs()[1].runs[0].text,
+        "Smith"
+    );
+    s.undo();
+    assert_eq!(s.workspace.tabs[0].document.paragraphs()[1].runs.len(), 1);
+}
+
+#[test]
+fn copy_cards_with_cite_returns_both_cards() {
+    let paras = vec![
+        tag_para("T1"),
+        cite_para("Smith 19"),
+        tag_para("T2"),
+        cite_para("Jones 20"),
+        tag_para("T3"),
+        cite_para("Smith 19"),
+    ];
+    let s = make_state_with_paragraphs(paras, "T1\nSm".len());
+    let (plain, meta) = s.copy_cards_with_cite().unwrap();
+    assert!(plain.contains("T1") && plain.contains("T3") && !plain.contains("T2"));
+    assert!(!meta.is_empty());
+}
+
+#[test]
+fn emphasize_acronym_applies_to_first_letters_of_the_selection() {
+    let mut s = make_state("United States", 0, Some((0, 13)));
+    s.emphasize_acronym();
+    let runs = &s.workspace.tabs[0].document.paragraphs()[0].runs;
+    let marked: String = runs
+        .iter()
+        .filter(|r| r.emphasis)
+        .map(|r| r.text.as_str())
+        .collect();
+    assert_eq!(marked, "US");
+    s.undo();
+    assert!(s.workspace.tabs[0].document.paragraphs()[0]
+        .runs
+        .iter()
+        .all(|r| !r.emphasis));
+}
+
+#[test]
+fn lock_highlighting_then_standardize_leaves_the_gray() {
+    let mut para = para_plain("hl");
+    para.runs[0].highlight = true;
+    para.runs[0].highlight_color = "yellow".into();
+    let mut s = make_state_with_paragraphs(vec![tag_para("T"), para], 3);
+    s.lock_highlighting();
+    assert_eq!(
+        s.workspace.tabs[0].document.paragraphs()[1].runs[0].highlight_color,
+        "D9D9D9"
+    );
+    s.standardize_highlighting();
+    assert_eq!(
+        s.workspace.tabs[0].document.paragraphs()[1].runs[0].highlight_color,
+        "D9D9D9"
+    );
+}
+
+#[test]
+fn lock_highlighting_with_no_card_and_no_selection_does_nothing() {
+    let mut s = make_state_with_paragraphs(vec![para_plain("intro")], 0);
+    s.lock_highlighting();
+    assert!(s.workspace.tabs[0].document.undo_stack.is_empty());
+}
+
+#[test]
+fn create_reference_returns_clipboard_text_with_the_header() {
+    let paras = vec![tag_para("T"), cite_para("Smith 19"), para_plain("body")];
+    let s = make_state_with_paragraphs(paras, 5);
+    let (plain, _meta) = s.create_reference().unwrap();
+    assert!(plain.starts_with("<<Smith 19 FOR REFERENCE>>"));
+    assert!(plain.contains("body"));
+}
+
+#[test]
+fn underline_key_applies_emphasis_when_the_preference_is_on() {
+    let mut s = make_state("word", 0, Some((0, 4)));
+    s.preferences.f9_applies_emphasis = true;
+    s.underline_key();
+    assert!(s.workspace.tabs[0].document.paragraphs()[0]
+        .runs
+        .iter()
+        .any(|r| r.emphasis));
+    let mut s = make_state("word", 0, Some((0, 4)));
+    s.underline_key();
+    assert!(s.workspace.tabs[0].document.paragraphs()[0].runs[0].underline);
+}
+
+// ── Phase 4: shrink and condense variants, cleanup ──────────────────────
+
+#[test]
+fn condense_demolish_merges_a_tag_into_its_body_as_today() {
+    let mut s = make_state_with_paragraphs(vec![tag_para("T"), para_plain("b")], 0);
+    s.preferences.condense_heading_mode = "demolish".into();
+    s.workspace.tabs[0].selection = Some((0, 3));
+    s.condense_selection();
+    assert_eq!(s.workspace.tabs[0].document.paragraphs().len(), 1);
+    assert_eq!(
+        s.workspace.tabs[0].document.content(),
+        format!("T{}b", crate::state::CONDENSE_MARKER)
+    );
+}
+
+#[test]
+fn condense_respect_keeps_the_heading_on_its_own_line() {
+    let paras = vec![tag_para("T"), para_plain("a"), para_plain("b")];
+    let mut s = make_state_with_paragraphs(paras, 0);
+    s.workspace.tabs[0].selection = Some((0, 5)); // "T\na\nb"
+    s.condense_selection(); // default "respect"
+    let p = s.workspace.tabs[0].document.paragraphs();
+    assert_eq!(p.len(), 2);
+    assert_eq!(p[0].heading, 4);
+    assert_eq!(
+        p[1].runs
+            .iter()
+            .map(|r| r.text.as_str())
+            .collect::<String>(),
+        format!("a{}b", crate::state::CONDENSE_MARKER)
+    );
+    s.undo();
+    assert_eq!(s.workspace.tabs[0].document.paragraphs().len(), 3); // one undo step
+}
+
+#[test]
+fn condense_strict_refuses_a_selection_with_a_heading() {
+    let mut s = make_state_with_paragraphs(vec![tag_para("T"), para_plain("a")], 0);
+    s.preferences.condense_heading_mode = "strict".into();
+    s.workspace.tabs[0].selection = Some((0, 3));
+    s.condense_selection();
+    assert_eq!(s.workspace.tabs[0].document.paragraphs().len(), 2);
+    assert!(!s.ui.notifications.is_empty());
+}
+
+#[test]
+fn paste_condense_merges_only_what_was_pasted() {
+    let mut s = make_state("xy", 1, None);
+    s.paste_condensed("a\nb");
+    assert_eq!(
+        s.workspace.tabs[0].document.content(),
+        format!("xa{}by", crate::state::CONDENSE_MARKER)
+    );
+}
+
+#[test]
+fn shrink_all_is_one_undo_step_over_every_card() {
+    let mut body = para_plain("x");
+    body.runs[0].size = 22;
+    let paras = vec![tag_para("T1"), body.clone(), tag_para("T2"), body];
+    let mut s = make_state_with_paragraphs(paras, 0);
+    s.shrink_all_cards();
+    let p = s.workspace.tabs[0].document.paragraphs();
+    assert_eq!((p[1].runs[0].size, p[3].runs[0].size), (12, 12));
+    assert_eq!(s.workspace.tabs[0].document.undo_stack.len(), 1);
+    s.undo();
+    assert_eq!(
+        s.workspace.tabs[0].document.paragraphs()[1].runs[0].size,
+        22
+    );
+}
+
+#[test]
+fn smart_shrink_and_regrow_work_on_the_cursor_card() {
+    let mut body = para_plain("filler text");
+    body.runs[0].size = 22;
+    let mut s = make_state_with_paragraphs(vec![tag_para("T"), body], 3);
+    s.smart_shrink_card();
+    assert_eq!(
+        s.workspace.tabs[0].document.paragraphs()[1].runs[0].size,
+        10
+    );
+    s.regrow_card();
+    assert_eq!(
+        s.workspace.tabs[0].document.paragraphs()[1].runs[0].size,
+        22
+    );
+}
+
+#[test]
+fn fix_fake_tags_wrapper_is_one_undo_step() {
+    let mut p = para_plain("Fake");
+    p.runs[0].bold = true;
+    p.runs[0].size = 40;
+    let mut s = make_state_with_paragraphs(vec![p, para_plain("body")], 0);
+    s.fix_fake_tags();
+    assert_eq!(s.workspace.tabs[0].document.paragraphs()[0].heading, 4);
+    s.undo();
+    assert_eq!(s.workspace.tabs[0].document.paragraphs()[0].heading, 0);
+}
+
+#[test]
+fn flip_quotes_wrapper_needs_a_target() {
+    let mut s = make_state("‘a’", 0, Some((0, 7)));
+    s.flip_quotes();
+    assert_eq!(s.workspace.tabs[0].document.content(), "’a‘");
+}
+
+#[test]
+fn brush_applies_on_mouse_selection_and_survives_until_cleared() {
+    let mut s = make_state("hello world", 0, None);
+    s.toggle_brush(FormatOp::Underline(true));
+    s.workspace.tabs[0].selection = Some((0, 5));
+    s.apply_brush_to_selection();
+    assert!(s.workspace.tabs[0].document.paragraphs()[0].runs[0].underline);
+    assert!(s.ui.brush.is_some());
+    s.workspace.tabs[0].selection = Some((6, 11));
+    s.apply_brush_to_selection();
+    let runs = &s.workspace.tabs[0].document.paragraphs()[0].runs;
+    // The space between the two drags was never selected.
+    assert!(runs.iter().all(|r| r.underline == (r.text != " ")));
+}
+
+#[test]
+fn toggling_the_same_brush_clears_it_and_a_different_one_replaces_it() {
+    let mut s = make_state("a", 0, None);
+    s.toggle_brush(FormatOp::Underline(true));
+    s.toggle_brush(FormatOp::Underline(true));
+    assert!(s.ui.brush.is_none());
+    s.toggle_brush(FormatOp::Underline(true));
+    s.toggle_brush(FormatOp::Highlight(Some("yellow".into())));
+    assert_eq!(s.ui.brush, Some(FormatOp::Highlight(Some("yellow".into()))));
+}
+
+#[test]
+fn apply_brush_with_no_brush_or_no_selection_is_a_noop() {
+    let mut s = make_state("hello", 0, Some((0, 5)));
+    s.apply_brush_to_selection();
+    assert!(s.workspace.tabs[0].document.undo_stack.is_empty());
+    s.toggle_brush(FormatOp::Underline(true));
+    s.workspace.tabs[0].selection = None;
+    s.apply_brush_to_selection();
+    assert!(s.workspace.tabs[0].document.undo_stack.is_empty());
+}
+
+#[test]
+fn repair_break_inserts_a_paragraph_break_before_the_phrase() {
+    let paras = vec![tag_para("Tag"), para_plain("First part. Second part.")];
+    let mut s = make_state_with_paragraphs(paras, 5);
+    assert!(s.repair_break_at(0, "Second"));
+    let p = s.workspace.tabs[0].document.paragraphs();
+    assert_eq!(p.len(), 3);
+    assert_eq!(p[2].runs[0].text, "Second part.");
+}
+
+#[test]
+fn repair_break_never_matches_the_tag_and_needs_a_unique_match() {
+    let paras = vec![tag_para("Second tag"), para_plain("a Second b Second c")];
+    let mut s = make_state_with_paragraphs(paras, 12);
+    assert!(!s.repair_break_at(0, "Second")); // twice in the body
+    assert!(!s.repair_break_at(0, "tag")); // only in the tag
+    assert!(s.workspace.tabs[0].document.undo_stack.is_empty());
+}
+
+#[test]
+fn two_breaks_then_undo_removes_only_the_second() {
+    let paras = vec![tag_para("T"), para_plain("aaa bbb ccc")];
+    let mut s = make_state_with_paragraphs(paras, 3);
+    assert!(s.repair_break_at(0, "bbb"));
+    s.workspace.tabs[0].document.last_edit_at = None; // not coalesced
+    assert!(s.repair_break_at(0, "ccc"));
+    assert_eq!(s.workspace.tabs[0].document.paragraphs().len(), 4);
+    s.undo();
+    assert_eq!(s.workspace.tabs[0].document.paragraphs().len(), 3);
+}
+
+#[test]
+fn repair_bar_highlights_every_body_match() {
+    let paras = vec![tag_para("Tag"), para_plain("First part. Second part.")];
+    let mut s = make_state_with_paragraphs(paras, 5);
+    s.open_repair_integrity();
+    s.ui.repair_integrity.as_mut().unwrap().phrase = "PART".into();
+    s.refresh_repair_matches();
+    assert_eq!(s.workspace.tabs[0].similar_ranges, vec![(10, 14), (23, 27)]);
+    s.close_repair_integrity();
+    assert!(s.workspace.tabs[0].similar_ranges.is_empty());
+}

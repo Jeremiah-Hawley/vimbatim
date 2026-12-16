@@ -65,8 +65,8 @@ impl VimKeybinds {
     /// was asked to avoid. Also absent, for lack of a clean mnemonic or
     /// because they're already single-keypress-reachable: `ToggleSettings`,
     /// `SelectSimilarFormatting`, `Shrink`, `PasteSmart`, the seven Card
-    /// Styles (already on F-key defaults), and `CiteFromLink` (still a
-    /// `println!` stub, no point defaulting a binding to a no-op). All of
+    /// Styles (already on F-key defaults), and `AutoCite` (already
+    /// on Ctrl+F8). All of
     /// these remain fully capturable manually through the Settings UI.
     pub fn defaults() -> VimKeybinds {
         use KeybindAction::*;

@@ -1199,6 +1199,10 @@ impl FormattingRibbon {
                         Some(AppState::convert_analytics_to_tags),
                     ),
                     ("Remove emphasis", Some(AppState::remove_emphasis)),
+                    ("Reformat all cites", Some(AppState::reformat_all_cites)),
+                    ("Fix formatting gaps", Some(AppState::fix_formatting_gaps)),
+                    ("Fix fake tags", Some(AppState::fix_fake_tags)),
+                    ("Flip quote direction", Some(AppState::flip_quotes)),
                     (
                         "Remove non highlighted underlining",
                         Some(AppState::remove_non_highlighted_underlining),
@@ -1286,6 +1290,10 @@ impl FormattingRibbon {
                     (
                         "Standardize highlighting with exception",
                         Some(AppState::standardize_highlighting_with_exception),
+                    ),
+                    (
+                        "Copy all cards with this cite",
+                        Some(AppState::copy_cards_with_cite_to_clipboard),
                     ),
                 ],
                 p,
@@ -1806,6 +1814,14 @@ impl FormattingRibbon {
                             if let Some(run) = action {
                                 this.state.update(cx, |state, cx| {
                                     run(state);
+                                    if let Some((text, meta)) = state.take_pending_clipboard_sync()
+                                    {
+                                        cx.write_to_clipboard(
+                                            gpui::ClipboardItem::new_string_with_metadata(
+                                                text, meta,
+                                            ),
+                                        );
+                                    }
                                     cx.notify();
                                 });
                             }

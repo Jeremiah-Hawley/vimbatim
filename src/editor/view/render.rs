@@ -90,6 +90,7 @@ impl Render for TextEditor {
         // surface too, not just the frame around it.
         let p = state.current_palette();
         let theme_mode = state.preferences().theme_mode;
+        let brush_armed = state.ui().brush.is_some();
         let cursor_style = if state.global_vim().vim_enabled {
             CursorStyle::Block
         } else {
@@ -515,6 +516,7 @@ impl Render for TextEditor {
                     // scroll position per unique element ID (requires Stateful<Div>).
                     .id("text-editor")
                     .key_context("TextEditor")
+                    .when(brush_armed, |d| d.cursor_crosshair())
                     .track_focus(&self.focus_handle)
                     .on_key_down(cx.listener(Self::handle_key_down))
                     // Clicking the editor area claims keyboard focus and moves the
@@ -804,8 +806,21 @@ impl Render for TextEditor {
                     // to stop it.
                     .on_mouse_up(
                         MouseButton::Left,
-                        cx.listener(|this, _ev, _window, _cx| {
+                        cx.listener(|this, _ev, _window, cx| {
                             this.auto_scroller.stop();
+                            // Underline Mode / Paintbrush (C3, C6): only a mouse
+                            // selection reaches this, never Shift+arrows or vim
+                            // visual. ponytail: a drag released outside the editor
+                            // (on_mouse_up_out) isn't brushed; that handler also fires
+                            // for clicks elsewhere, which would brush keyboard selections.
+                            if !this.scrollbar_pressed.get() && !cx.has_active_drag() {
+                                this.state.update(cx, |s, cx| {
+                                    if s.ui().brush.is_some() {
+                                        s.apply_brush_to_selection();
+                                        cx.notify();
+                                    }
+                                });
+                            }
                             this.scrollbar_pressed.set(false);
                         }),
                     )

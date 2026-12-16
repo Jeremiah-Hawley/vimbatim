@@ -29,6 +29,7 @@ fn default_settings_path() -> std::path::PathBuf {
 enum WordListTarget {
     Search,
     Autocorrect,
+    Acronyms,
 }
 
 /// Custom-dash choices: `(settings.conf value, label)`.
@@ -234,6 +235,7 @@ impl SettingsModal {
         self.word_list_buffer = match target {
             WordListTarget::Search => self.state.read(cx).search_word_list_text(),
             WordListTarget::Autocorrect => self.state.read(cx).autocorrect_list_text(),
+            WordListTarget::Acronyms => self.state.read(cx).preferences().acronym_rules.clone(),
         };
         self.editing_word_list = Some(target);
         self.focus_handle.clone().focus(window, cx);
@@ -286,6 +288,7 @@ impl SettingsModal {
         self.state.update(cx, |s, cx| {
             match target {
                 Some(WordListTarget::Autocorrect) => s.set_autocorrect_list(&text),
+                Some(WordListTarget::Acronyms) => s.set_acronym_rules(&text),
                 _ => s.set_search_word_list(&text),
             }
             cx.notify();
@@ -574,6 +577,14 @@ impl SettingsModal {
         cx.notify();
     }
 
+    fn toggle_f9_applies_emphasis(&mut self, cx: &mut Context<Self>) {
+        self.state.update(cx, |s, cx| {
+            s.toggle_f9_applies_emphasis();
+            cx.notify();
+        });
+        cx.notify();
+    }
+
     fn toggle_page_keys_jump_headings(&mut self, cx: &mut Context<Self>) {
         self.state.update(cx, |s, cx| {
             s.toggle_page_keys_jump_headings();
@@ -650,6 +661,14 @@ impl SettingsModal {
                 .iter()
                 .map(|(from, to)| format!("{from} -> {to}"))
                 .collect(),
+            WordListTarget::Acronyms => self
+                .state
+                .read(cx)
+                .preferences()
+                .acronym_rules
+                .lines()
+                .map(ToString::to_string)
+                .collect(),
         };
         let editing = self.editing_word_list == Some(target);
         // While editing, paint the live buffer (which can hold a trailing
@@ -683,6 +702,12 @@ impl SettingsModal {
                         (WordListTarget::Autocorrect, false) => {
                             "One \"from -> to\" per line, applied when you type a space or punctuation. Click to edit."
                         }
+                        (WordListTarget::Acronyms, true) => {
+                            "One \"phrase = LETTERS\" per line. Enter starts a new line; Esc when you're done."
+                        }
+                        (WordListTarget::Acronyms, false) => {
+                            "Acronym rules, one \"phrase = LETTERS\" per line (e.g. weapons of mass destruction = WMD). Click to edit."
+                        }
                     }),
             )
             .child(
@@ -690,6 +715,7 @@ impl SettingsModal {
                     .id(match target {
                         WordListTarget::Search => "search-word-list-box",
                         WordListTarget::Autocorrect => "autocorrect-list-box",
+                        WordListTarget::Acronyms => "acronym-rules-box",
                     })
                     .w_full()
                     .min_h(px(96.0))
