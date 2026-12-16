@@ -97,6 +97,13 @@ pub struct FileExplorer {
     /// `focus_handle`/`track_focus`/`on_key_down` trio `tab_bar.rs` uses for
     /// its own inline tab rename — see `handle_rename_key`.
     rename_focus: FocusHandle,
+    /// Nav search (E11): the query typed above the outline, the "in text"
+    /// toggle (also match inside each section), and the input's focus.
+    nav_query: String,
+    nav_search_text: bool,
+    nav_focus: FocusHandle,
+    /// The tab the query was typed against; switching tabs clears it.
+    nav_query_tab: Option<crate::document::TabId>,
 }
 
 impl FileExplorer {
@@ -113,6 +120,10 @@ impl FileExplorer {
             nav_collapsed: HashSet::new(),
             nav_max_level: None,
             rename_focus: cx.focus_handle(),
+            nav_query: String::new(),
+            nav_search_text: false,
+            nav_focus: cx.focus_handle(),
+            nav_query_tab: None,
         }
     }
 
@@ -167,6 +178,33 @@ impl FileExplorer {
             }
             cx.notify();
         });
+        cx.notify();
+    }
+
+    /// Key handler for the nav search input, the same state machine as
+    /// `handle_rename_key`: Escape clears, Backspace pops, the rest types.
+    fn handle_nav_search_key(
+        &mut self,
+        event: &KeyDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ks = &event.keystroke;
+        match ks.key.as_str() {
+            "escape" => self.nav_query.clear(),
+            "backspace" => {
+                self.nav_query.pop();
+            }
+            _ => {
+                if let Some(c) = crate::state::vim_find_target_char(
+                    &ks.key,
+                    ks.modifiers.shift,
+                    ks.key_char.as_deref(),
+                ) {
+                    self.nav_query.push(c);
+                }
+            }
+        }
         cx.notify();
     }
 
@@ -1230,6 +1268,19 @@ impl FileExplorer {
         }
     }
 
+    /// Same for a Ctrl-drag copy: headings at or past the copy shift down by
+    /// its length.
+    fn follow_section_copy(&mut self, copied: Option<std::ops::Range<usize>>) {
+        if let Some(r) = copied {
+            let n = r.len();
+            self.nav_collapsed = self
+                .nav_collapsed
+                .iter()
+                .map(|&line| if line >= r.start { line + n } else { line })
+                .collect();
+        }
+    }
+
     /// Renders the Nav mode's heading outline: every line in the active tab
     /// whose `Paragraph.heading` is 1–4 (Pocket/Hat/Block/Tag — set by
     /// `AppState::apply_card_style`), nested by actual document structure
@@ -1257,19 +1308,13 @@ impl FileExplorer {
         // `nav_max_level` (the "Show Heading Level N" filter) is applied right
         // here, before any tree building — see the field's own doc comment for
         // why it isn't expressed as a bulk collapse instead.
-        let max_level = self.nav_max_level.unwrap_or(4);
-        let headings: Vec<(usize, u8, String)> = tab
-            .document
-            .content()
-            .split('\n')
-            .enumerate()
-            .filter_map(|(line_idx, line_text)| {
-                let heading = tab.document.paragraphs().get(line_idx)?.heading;
-                (1..=max_level)
-                    .contains(&heading)
-                    .then(|| (line_idx, heading, line_text.to_string()))
-            })
-            .collect();
+        let headings = nav_headings(
+            &tab.document.content(),
+            tab.document.paragraphs(),
+            self.nav_max_level.unwrap_or(4),
+            &self.nav_query,
+            self.nav_search_text,
+        );
 
         // Right-click on empty Nav space — offers only the "Show Heading
         // Level" rows, since there's no heading under the cursor to act on.
@@ -1297,7 +1342,9 @@ impl FileExplorer {
                 .text_sm()
                 .text_color(rgb(p.text_faint))
                 .on_mouse_down(MouseButton::Right, background_right_click)
-                .child(if self.nav_max_level.is_some() {
+                .child(if !self.nav_query.is_empty() {
+                    "No matches"
+                } else if self.nav_max_level.is_some() {
                     "No headings at this level"
                 } else {
                     "No headings yet"
@@ -1369,17 +1416,22 @@ impl FileExplorer {
                     .drag_over::<NavHeadingDrag>(move |style, _drag, _window, _cx| {
                         style.border_t_2().border_color(rgb(p.accent))
                     })
-                    .on_drop(
-                        cx.listener(move |this, drag: &NavHeadingDrag, _window, cx| {
-                            let moved = this.state.update(cx, |s, cx| {
-                                let moved = s.move_heading_section(drag.line_idx, line_idx);
-                                cx.notify();
-                                moved
-                            });
-                            this.follow_section_move(moved);
+                    .on_drop(cx.listener(move |this, drag: &NavHeadingDrag, window, cx| {
+                        // ponytail: no "+" drag preview; add it if users ask.
+                        let copy = window.modifiers().secondary();
+                        let (moved, copied) = this.state.update(cx, |s, cx| {
+                            let r = if copy {
+                                (None, s.copy_heading_section(drag.line_idx, line_idx))
+                            } else {
+                                (s.move_heading_section(drag.line_idx, line_idx), None)
+                            };
                             cx.notify();
-                        }),
-                    )
+                            r
+                        });
+                        this.follow_section_move(moved);
+                        this.follow_section_copy(copied);
+                        cx.notify();
+                    }))
                     // Right-click a heading: the Select/Copy/Cut/Delete
                     // "Heading and Contents" items, plus the level rows.
                     // stop_propagation so the list's own background
@@ -1462,13 +1514,20 @@ impl FileExplorer {
                     .drag_over::<NavHeadingDrag>(move |style, _drag, _window, _cx| {
                         style.border_t_2().border_color(rgb(p.accent))
                     })
-                    .on_drop(cx.listener(|this, drag: &NavHeadingDrag, _window, cx| {
-                        let moved = this.state.update(cx, |s, cx| {
-                            let moved = s.move_heading_section_to_end(drag.line_idx);
+                    .on_drop(cx.listener(|this, drag: &NavHeadingDrag, window, cx| {
+                        let copy = window.modifiers().secondary();
+                        let (moved, copied) = this.state.update(cx, |s, cx| {
+                            let r = if copy {
+                                // Past the end clamps to "append".
+                                (None, s.copy_heading_section(drag.line_idx, usize::MAX))
+                            } else {
+                                (s.move_heading_section_to_end(drag.line_idx), None)
+                            };
                             cx.notify();
-                            moved
+                            r
                         });
                         this.follow_section_move(moved);
+                        this.follow_section_copy(copied);
                         cx.notify();
                     })),
             )
@@ -1555,8 +1614,75 @@ fn build_nav_entries(
     entries
 }
 
+/// Nav search filter: the `line_idx` values to show for `query` — matches
+/// plus their ancestors, so each match stays in context. With `content`, a
+/// heading also matches when its section body contains `query`. Empty query
+/// shows everything. See `build_nav_entries` for the heading list shape.
+fn nav_filter(
+    headings: &[(usize, u8, String)],
+    content: Option<&[crate::document::Paragraph]>,
+    query: &str,
+) -> HashSet<usize> {
+    let query = query.to_ascii_lowercase();
+    if query.is_empty() {
+        return headings.iter().map(|(line_idx, _, _)| *line_idx).collect();
+    }
+    let mut keep = HashSet::new();
+    for (i, (line_idx, level, text)) in headings.iter().enumerate() {
+        let in_body = content.is_some_and(|paras| {
+            let end = crate::document_ops::section_end(paras, *line_idx).unwrap_or(*line_idx);
+            (line_idx + 1..end).any(|p| {
+                paras[p]
+                    .runs
+                    .iter()
+                    .map(|r| r.text.as_str())
+                    .collect::<String>()
+                    .to_ascii_lowercase()
+                    .contains(&query)
+            })
+        });
+        if !(text.to_ascii_lowercase().contains(&query) || in_body) {
+            continue;
+        }
+        keep.insert(*line_idx);
+        let mut bound = *level;
+        for (anc_idx, anc_level, _) in headings[..i].iter().rev() {
+            if *anc_level < bound {
+                keep.insert(*anc_idx);
+                bound = *anc_level;
+            }
+        }
+    }
+    keep
+}
+
+/// The outline rows to show: headings at or above `max_level`, narrowed by
+/// `nav_filter` for `query` (both filters apply). `search_text` also
+/// searches inside each section. `content` and `paragraphs` are 1:1.
+fn nav_headings(
+    content: &str,
+    paragraphs: &[crate::document::Paragraph],
+    max_level: u8,
+    query: &str,
+    search_text: bool,
+) -> Vec<(usize, u8, String)> {
+    let mut headings: Vec<(usize, u8, String)> = content
+        .split('\n')
+        .enumerate()
+        .filter_map(|(line_idx, line_text)| {
+            let heading = paragraphs.get(line_idx)?.heading;
+            (1..=max_level)
+                .contains(&heading)
+                .then(|| (line_idx, heading, line_text.to_string()))
+        })
+        .collect();
+    let shown = nav_filter(&headings, search_text.then_some(paragraphs), query);
+    headings.retain(|h| shown.contains(&h.0));
+    headings
+}
+
 impl Render for FileExplorer {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         /*
          * Renders the sidebar as a fixed-width 240px panel with two modes
          * (AppState.sidebar_mode), both toggled by the same Files/Nav
@@ -1571,6 +1697,15 @@ impl Render for FileExplorer {
          * scroll state is tracked per-element-ID in GPUI.
          */
         let state = self.state.read(cx);
+        let active_tab_id = state
+            .workspace()
+            .tabs
+            .get(state.workspace().active_tab)
+            .map(|t| t.id);
+        if active_tab_id != self.nav_query_tab {
+            self.nav_query_tab = active_tab_id;
+            self.nav_query.clear();
+        }
         let p = state.current_palette();
         let sidebar_mode = state.sidebar_mode();
         let dir_name = state
@@ -1820,6 +1955,91 @@ impl Render for FileExplorer {
                         })),
                 )
             })
+            // ── Nav search (E11): query field and "in text" toggle ───────────
+            // Styled like the find bar's field; it draws its own caret since
+            // GPUI has no text input.
+            .when(sidebar_mode == SidebarMode::Nav, |d| {
+                let focused = self.nav_focus.is_focused(window);
+                let search_text = self.nav_search_text;
+                d.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(space::XS))
+                        .px(px(space::MD))
+                        .py(px(space::XS))
+                        .border_b_1()
+                        .border_color(rgb(p.border))
+                        .child(
+                            div()
+                                .id("nav-search")
+                                .flex_1()
+                                .min_w_0()
+                                .h(px(22.0))
+                                .px(px(space::SM))
+                                .flex()
+                                .items_center()
+                                .overflow_hidden()
+                                .rounded(px(radius::MD))
+                                .bg(rgb(p.editor_bg))
+                                .border_1()
+                                .border_color(rgb(if focused { p.accent } else { p.border_subtle }))
+                                .cursor_text()
+                                .text_xs()
+                                .text_color(rgb(if self.nav_query.is_empty() && !focused {
+                                    p.text_faint
+                                } else {
+                                    p.text
+                                }))
+                                .track_focus(&self.nav_focus)
+                                .on_key_down(cx.listener(Self::handle_nav_search_key))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _ev, window, cx| {
+                                        this.nav_focus.clone().focus(window, cx);
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(if self.nav_query.is_empty() && !focused {
+                                    "Search headings".to_string()
+                                } else {
+                                    self.nav_query.clone()
+                                })
+                                .when(focused, |d| {
+                                    d.child(div().w(px(1.0)).h(px(14.0)).ml(px(1.0)).bg(rgb(p.text)))
+                                }),
+                        )
+                        .child(
+                            div()
+                                .id("nav-search-text")
+                                .flex_none()
+                                .h(px(22.0))
+                                .px(px(space::XS))
+                                .flex()
+                                .items_center()
+                                .rounded(px(radius::SM))
+                                .cursor_pointer()
+                                .text_xs()
+                                .border_1()
+                                .when(search_text, |d| {
+                                    d.bg(rgb(p.accent_wash))
+                                        .text_color(rgb(p.text))
+                                        .border_color(rgb(p.accent_muted))
+                                })
+                                .when(!search_text, |d| {
+                                    d.text_color(rgb(p.text_muted))
+                                        .border_color(rgb(p.border_subtle))
+                                        .hover(move |s| s.bg(rgb(p.chrome_hover)))
+                                })
+                                .on_click(cx.listener(|this, _ev, _window, cx| {
+                                    this.nav_search_text = !this.nav_search_text;
+                                    cx.notify();
+                                }))
+                                .child("in text"),
+                        ),
+                )
+            })
             // ── Body: file tree or heading outline, depending on sidebar_mode ──
             // `.id()` must come before `.overflow_y_scroll()` because GPUI tracks
             // scroll position per unique element ID.
@@ -1906,7 +2126,7 @@ mod tests {
     // attribute macro (for async GPUI tests) that shadows std's `#[test]`
     // and sends the test-attribute expansion into infinite recursion if
     // it's in scope here (same fix as text_editor.rs's own test module).
-    use super::{build_nav_entries, current_nav_line_idx};
+    use super::{build_nav_entries, current_nav_line_idx, nav_filter, nav_headings};
     use std::collections::HashSet;
 
     /// (line_idx, heading_level, text) shorthand matching build_nav_entries'
@@ -2068,5 +2288,78 @@ mod tests {
             "the Tag row is collapsed away"
         );
         assert_eq!(current_nav_line_idx(&entries, 9), Some(4));
+    }
+
+    fn para(t: &str, heading: u8) -> crate::document::Paragraph {
+        crate::document::Paragraph {
+            runs: vec![crate::document::Run {
+                text: t.into(),
+                ..Default::default()
+            }],
+            heading,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn nav_filter_keeps_ancestors_of_matches() {
+        let headings = vec![h(0, 3, "Econ"), h(1, 4, "growth good"), h(2, 4, "other")];
+        let shown = nav_filter(&headings, None, "growth");
+        assert_eq!(shown, [0, 1].into_iter().collect::<HashSet<usize>>());
+    }
+
+    #[test]
+    fn nav_filter_searches_inside_sections_when_asked() {
+        let content = vec![
+            para("Econ", 3),
+            para("tag", 4),
+            para("body mentions inflation", 0),
+            para("other", 4),
+        ];
+        let headings = vec![h(0, 3, "Econ"), h(1, 4, "tag"), h(3, 4, "other")];
+        assert!(nav_filter(&headings, None, "inflation").is_empty());
+        let shown = nav_filter(&headings, Some(&content), "inflation");
+        assert_eq!(shown, [0, 1].into_iter().collect::<HashSet<usize>>());
+    }
+
+    #[test]
+    fn nav_filter_empty_query_shows_everything() {
+        let headings = vec![h(0, 3, "A"), h(1, 4, "b")];
+        assert_eq!(nav_filter(&headings, None, "").len(), 2);
+    }
+
+    #[test]
+    fn nav_filter_ignores_case() {
+        let headings = vec![h(0, 4, "Growth")];
+        assert_eq!(nav_filter(&headings, None, "GROW").len(), 1);
+    }
+
+    // Review Focus 4: the level filter and the search both apply.
+    #[test]
+    fn nav_headings_applies_level_filter_and_query() {
+        let paras = vec![
+            para("Econ", 3),
+            para("growth tag", 4),
+            para("Politics", 3),
+            para("growth body", 0),
+        ];
+        let content = "Econ\ngrowth tag\nPolitics\ngrowth body";
+        let lines = |v: Vec<(usize, u8, String)>| v.into_iter().map(|h| h.0).collect::<Vec<_>>();
+        assert_eq!(
+            lines(nav_headings(content, &paras, 4, "growth", false)),
+            [0, 1]
+        );
+        assert_eq!(
+            lines(nav_headings(content, &paras, 3, "growth", false)),
+            Vec::<usize>::new()
+        );
+        assert_eq!(
+            lines(nav_headings(content, &paras, 3, "growth", true)),
+            [0, 2]
+        );
+        assert_eq!(
+            lines(nav_headings(content, &paras, 4, "", false)),
+            [0, 1, 2]
+        );
     }
 }

@@ -1188,6 +1188,12 @@ impl FormattingRibbon {
                 &[
                     ("Delete tags", Some(AppState::delete_tags)),
                     ("Delete analytics", Some(AppState::delete_analytics)),
+                    ("Number tags", Some(AppState::number_tags)),
+                    (
+                        "Alphabetize headings in selection",
+                        Some(AppState::alphabetize_selection),
+                    ),
+                    ("Remove tag numbers", Some(AppState::denumber_tags)),
                     (
                         "Convert analytics to tags",
                         Some(AppState::convert_analytics_to_tags),

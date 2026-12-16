@@ -590,6 +590,19 @@ impl TextEditor {
             return;
         }
 
+        // PageUp/PageDown jump between headings when the preference is on
+        // (only non-Ctrl keys reach here; read mode pages in `read_mode_key`).
+        if (key == "pagedown" || key == "pageup")
+            && self.state.read(cx).preferences().page_keys_jump_headings
+        {
+            self.state.update(cx, |state, cx| {
+                state.jump_heading(None, key == "pagedown");
+                cx.notify();
+            });
+            self.scroll_to_cursor(cx);
+            return;
+        }
+
         // Home/End, reached here rather than above precisely when vim is
         // disabled or in Insert mode — the vim-Normal/Visual case is
         // already handled above (same visual-row logic, see

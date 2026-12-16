@@ -13640,3 +13640,79 @@ fn look_behind_steps_over_multibyte_characters() {
     s.insert_char('-');
     assert_eq!(s.workspace.tabs[0].document.content(), "é—");
 }
+
+#[test]
+fn jump_heading_lands_on_the_next_tag_and_asks_for_a_scroll() {
+    let paras = vec![tag_para("T1"), para_plain("b1"), tag_para("T2")];
+    let mut s = make_state_with_paragraphs(paras, 4); // inside "b1"
+    s.jump_heading(Some(4), true);
+    assert_eq!(s.workspace.tabs[0].cursor, "T1\nb1\n".len());
+    assert!(s.workspace.tabs[0].pending_scroll_to_cursor);
+    s.jump_heading(Some(4), false);
+    assert_eq!(s.workspace.tabs[0].cursor, 0);
+}
+
+#[test]
+fn jump_heading_with_no_target_does_nothing() {
+    let mut s = make_state_with_paragraphs(vec![para_plain("a"), tag_para("T")], 0);
+    s.jump_heading(Some(4), false);
+    assert_eq!(s.workspace.tabs[0].cursor, 0);
+    assert!(!s.workspace.tabs[0].pending_scroll_to_cursor);
+}
+
+#[test]
+fn number_tags_is_one_undo_step_and_a_second_run_pushes_nothing() {
+    let mut s = make_state_with_paragraphs(vec![tag_para("a"), tag_para("b")], 0);
+    s.number_tags();
+    assert_eq!(s.workspace.tabs[0].document.content(), "1. a\n2. b");
+    let steps = s.workspace.tabs[0].document.undo_stack.len();
+    s.number_tags(); // same result, so no new step
+    assert_eq!(s.workspace.tabs[0].document.undo_stack.len(), steps);
+    s.undo();
+    assert_eq!(s.workspace.tabs[0].document.content(), "a\nb");
+}
+
+#[test]
+fn denumber_tags_wrapper_undoes_in_one_step() {
+    let mut s = make_state_with_paragraphs(vec![tag_para("1. a")], 0);
+    s.denumber_tags();
+    assert_eq!(s.workspace.tabs[0].document.content(), "a");
+    s.undo();
+    assert_eq!(s.workspace.tabs[0].document.content(), "1. a");
+}
+
+#[test]
+fn alphabetize_selection_is_one_undo_step_and_noop_pushes_none() {
+    let paras = vec![tag_para("Z"), tag_para("A")];
+    let mut s = make_state_with_paragraphs(paras, 0);
+    s.workspace.tabs[0].selection = Some((0, 3)); // both lines
+    s.alphabetize_selection();
+    assert_eq!(s.workspace.tabs[0].document.content(), "A\nZ");
+    s.undo();
+    assert_eq!(s.workspace.tabs[0].document.content(), "Z\nA");
+    let mut s = make_state_with_paragraphs(vec![tag_para("A")], 0);
+    s.workspace.tabs[0].selection = Some((0, 1));
+    s.alphabetize_selection();
+    assert!(s.workspace.tabs[0].document.undo_stack.is_empty());
+}
+
+#[test]
+fn copy_heading_section_is_one_undo_step_and_lands_on_the_copy() {
+    let paras = vec![tag_para("a"), para_plain("body"), tag_para("b")];
+    let mut s = make_state_with_paragraphs(paras, 0);
+    assert_eq!(s.copy_heading_section(0, 2), Some(2..4));
+    assert_eq!(
+        s.workspace.tabs[0].document.content(),
+        "a\nbody\na\nbody\nb"
+    );
+    assert_eq!(s.workspace.tabs[0].cursor, "a\nbody\n".len());
+    s.undo();
+    assert_eq!(s.workspace.tabs[0].document.content(), "a\nbody\nb");
+}
+
+#[test]
+fn copy_heading_section_with_a_bad_target_pushes_no_undo_step() {
+    let mut s = make_state_with_paragraphs(vec![para_plain("x")], 0);
+    assert!(s.copy_heading_section(0, 0).is_none());
+    assert!(s.workspace.tabs[0].document.undo_stack.is_empty());
+}

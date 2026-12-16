@@ -339,6 +339,61 @@ impl AppState {
         )
     }
 
+    /// Sorts the selected sections (at the first heading's level) by heading
+    /// text with natural number order, one undo step; a no-op pushes none.
+    pub fn alphabetize_selection(&mut self) {
+        let Some(tab) = self.workspace.tabs.get(self.workspace.active_tab) else {
+            return;
+        };
+        let (a, b) = tab.selection.unwrap_or((tab.cursor, tab.cursor));
+        let (first, last) = (a.min(b), a.max(b));
+        let (first, last) = (
+            tab.document.resolve_position(first).0,
+            tab.document.resolve_position(last).0,
+        );
+        let mut sorted = tab.document.paragraphs().to_vec();
+        if !crate::document_ops::alphabetize_sections(&mut sorted, first, last) {
+            return;
+        }
+        self.push_undo_snapshot();
+        let tab = &mut self.workspace.tabs[self.workspace.active_tab];
+        tab.document.edit_structure(|p| *p = sorted);
+        tab.document.is_modified = true;
+        tab.selection = None;
+        // The count is unchanged, so folds don't clear themselves.
+        tab.folded_headings.clear();
+        tab.fold_version += 1;
+    }
+
+    /// Numbers every tag "1. ", "2. " (restarting under each block), one undo step.
+    pub fn number_tags(&mut self) {
+        self.rewrite_tags(crate::document_ops::number_tags);
+    }
+
+    /// Strips the "1. " style numbers from every tag, one undo step.
+    pub fn denumber_tags(&mut self) {
+        self.rewrite_tags(crate::document_ops::denumber_tags);
+    }
+
+    /// Runs `f` on a copy of the paragraphs; only a real change pushes an undo step.
+    fn rewrite_tags(&mut self, f: fn(&mut [Paragraph])) {
+        let Some(tab) = self.workspace.tabs.get(self.workspace.active_tab) else {
+            return;
+        };
+        let mut new = tab.document.paragraphs().to_vec();
+        f(&mut new);
+        if new == tab.document.paragraphs() {
+            return;
+        }
+        self.push_undo_snapshot();
+        let tab = &mut self.workspace.tabs[self.workspace.active_tab];
+        tab.document.paragraphs_mut_slice().clone_from_slice(&new);
+        let content = tab.document.content();
+        tab.cursor = clamp_to_char_boundary(&content, tab.cursor.min(content.len()));
+        tab.selection = None;
+        tab.document.is_modified = true;
+    }
+
     /// Delete whole tag paragraphs and tagged runs within mixed paragraphs.
     pub fn delete_tags(&mut self) {
         let is_tag = Self::tag_paragraph_test();

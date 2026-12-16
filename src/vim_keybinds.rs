@@ -98,6 +98,8 @@ impl VimKeybinds {
             (ClearFormatting, "zc"),
             (Highlight, "zH"),
             (DeleteTags, "zD"),
+            (NextHeading, "]]"),
+            (PrevHeading, "[["),
             (StartTimer, "zT"),
             (OpenStats, "zi"),
             (Wikifi, "zw"),

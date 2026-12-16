@@ -11,6 +11,7 @@ pub struct Preferences {
     pub highlight_color: String,
     pub analytic_color: String,
     pub spellcheck_enabled: bool,
+    pub page_keys_jump_headings: bool,
     pub spellcheck_underline_color: String,
     pub smart_quotes: bool,
     pub curl_year_apostrophe: bool,
@@ -61,6 +62,7 @@ impl Default for Preferences {
             highlight_color: "yellow".into(),
             analytic_color: "0000ff".into(),
             spellcheck_enabled: true,
+            page_keys_jump_headings: false,
             spellcheck_underline_color: "red".into(),
             smart_quotes: true,
             curl_year_apostrophe: true,
@@ -133,6 +135,7 @@ impl Preferences {
         p.highlight_color = string("highlight_color", &p.highlight_color);
         p.analytic_color = string("analytic_color", &p.analytic_color);
         p.spellcheck_enabled = bool("spellcheck", p.spellcheck_enabled);
+        p.page_keys_jump_headings = bool("page_keys_jump_headings", p.page_keys_jump_headings);
         p.spellcheck_underline_color =
             string("spellcheck_underline_color", &p.spellcheck_underline_color);
         p.smart_quotes = bool("smart_quotes", p.smart_quotes);
@@ -240,6 +243,10 @@ impl Preferences {
             ("analytic_color", self.analytic_color.clone()),
             ("spellcheck", self.spellcheck_enabled.to_string()),
             (
+                "page_keys_jump_headings",
+                self.page_keys_jump_headings.to_string(),
+            ),
+            (
                 "spellcheck_underline_color",
                 self.spellcheck_underline_color.clone(),
             ),
@@ -316,6 +323,21 @@ mod tests {
         let q = Preferences::load(&path).unwrap();
         assert!(!q.smart_quotes && !q.curl_year_apostrophe && q.auto_capitalize_tags);
         assert_eq!(q.custom_dash, "em");
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn page_keys_jump_headings_defaults_and_round_trips() {
+        let path = std::env::temp_dir().join(format!(
+            "vimbatim-pref-{}-page_keys_jump_headings.conf",
+            std::process::id()
+        ));
+        std::fs::write(&path, "").unwrap();
+        let mut p = Preferences::load(&path).unwrap();
+        assert!(!p.page_keys_jump_headings);
+        p.page_keys_jump_headings = true;
+        p.save(&path).unwrap();
+        assert!(Preferences::load(&path).unwrap().page_keys_jump_headings);
         std::fs::remove_file(&path).ok();
     }
 }

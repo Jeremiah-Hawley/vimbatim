@@ -782,6 +782,20 @@ impl AppState {
         }
     }
 
+    /// Moves the cursor to the next/previous heading (`level` None = any),
+    /// scrolling to it. Does nothing when there is none.
+    pub fn jump_heading(&mut self, level: Option<u8>, forward: bool) {
+        let Some(tab) = self.workspace.tabs.get(self.workspace.active_tab) else {
+            return;
+        };
+        let from = tab.document.resolve_position(tab.cursor).0;
+        if let Some(i) =
+            crate::document_ops::next_heading(tab.document.paragraphs(), from, level, forward)
+        {
+            self.jump_to_line(i);
+        }
+    }
+
     /// The byte range a Nav heading "and its contents" spans: from the start
     /// of `line` to the start of the next heading at an equal-or-shallower
     /// level (i.e. `1..=level`), or the end of the document.
@@ -861,6 +875,30 @@ impl AppState {
             tab.cursor = end;
             tab.pending_scroll_to_cursor = true;
         }
+    }
+
+    /// Nav Ctrl-drag: duplicates heading `line`'s section above paragraph
+    /// `before` (clamped to the end), one undo step, and moves the cursor to the
+    /// copy. Returns the copy's paragraph range; `None` (and no undo step)
+    /// when the target is invalid.
+    pub fn copy_heading_section(
+        &mut self,
+        line: usize,
+        before: usize,
+    ) -> Option<std::ops::Range<usize>> {
+        let tab = self.workspace.tabs.get(self.workspace.active_tab)?;
+        let before = before.min(tab.document.paragraphs().len());
+        let mut probe = tab.document.paragraphs().to_vec();
+        crate::document_ops::copy_section(&mut probe, line, before)?;
+        self.push_undo_snapshot();
+        let tab = &mut self.workspace.tabs[self.workspace.active_tab];
+        let range = tab
+            .document
+            .edit_structure(|p| crate::document_ops::copy_section(p, line, before));
+        tab.document.is_modified = true;
+        let r = range?;
+        self.jump_to_line(r.start);
+        Some(r)
     }
 
     /// Nav drag: moves heading `line`'s whole section to sit directly above

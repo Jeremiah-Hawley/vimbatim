@@ -574,6 +574,14 @@ impl SettingsModal {
         cx.notify();
     }
 
+    fn toggle_page_keys_jump_headings(&mut self, cx: &mut Context<Self>) {
+        self.state.update(cx, |s, cx| {
+            s.toggle_page_keys_jump_headings();
+            cx.notify();
+        });
+        cx.notify();
+    }
+
     fn toggle_smart_quotes(&mut self, cx: &mut Context<Self>) {
         self.state.update(cx, |s, cx| {
             s.toggle_smart_quotes();

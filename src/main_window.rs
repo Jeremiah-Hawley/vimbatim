@@ -25,9 +25,11 @@ use crate::keybinds::{
     CiteFromLinkAction, ClearFormattingAction, CloseTabAction, CommandPaletteAction,
     CondenseAction, CopyAction, CutAction, DeleteHeadingAction, DeleteTagsAction, EmphasisAction,
     FindAction, FindReplaceAction, HatAction, HighlightAction, ItalicAction, MarkSpeechDocAction,
-    MoveSectionToBottomAction, NewFileAction, NewSpeechDocAction, NewTabAction, NextTabAction,
-    OpenFileAction, OpenFolderAction, OpenStatsAction, PasteAction, PasteSmartAction,
-    PasteWithoutFormattingAction, PocketAction, PrevTabAction, ReadModeKey, RedoAction,
+    MoveSectionToBottomAction, NewFileAction, NewSpeechDocAction, NewTabAction, NextBlockAction,
+    NextHatAction, NextHeadingAction, NextPocketAction, NextTabAction, NextTagAction,
+    NumberTagsAction, OpenFileAction, OpenFolderAction, OpenStatsAction, PasteAction,
+    PasteSmartAction, PasteWithoutFormattingAction, PocketAction, PrevBlockAction, PrevHatAction,
+    PrevHeadingAction, PrevPocketAction, PrevTabAction, PrevTagAction, ReadModeKey, RedoAction,
     RefreshFileTreeAction, ReopenClosedTabAction, SaveAction, SaveAsAction, SelectAllAction,
     SelectSimilarFormattingAction, SendToSpeechAction, SendToSpeechEndAction,
     ShowRecentMessagesAction, ShrinkAction, StartTimerAction, SwitchActivePaneAction, TagAction,
@@ -1092,6 +1094,28 @@ impl MainWindow {
             });
         });
 
+        macro_rules! jump {
+            ($act:ty, $lvl:expr, $fwd:expr) => {{
+                let s = state.clone();
+                cx.on_action(move |_: &$act, cx| {
+                    s.update(cx, |st, cx| {
+                        st.jump_heading($lvl, $fwd);
+                        cx.notify();
+                    });
+                });
+            }};
+        }
+        jump!(NextPocketAction, Some(1), true);
+        jump!(PrevPocketAction, Some(1), false);
+        jump!(NextHatAction, Some(2), true);
+        jump!(PrevHatAction, Some(2), false);
+        jump!(NextBlockAction, Some(3), true);
+        jump!(PrevBlockAction, Some(3), false);
+        jump!(NextTagAction, Some(4), true);
+        jump!(PrevTagAction, Some(4), false);
+        jump!(NextHeadingAction, None, true);
+        jump!(PrevHeadingAction, None, false);
+
         let s = state.clone();
         cx.on_action(move |_: &DeleteHeadingAction, cx| {
             s.update(cx, |st, cx| {
@@ -1104,6 +1128,14 @@ impl MainWindow {
         cx.on_action(move |_: &ShowRecentMessagesAction, cx| {
             s.update(cx, |st, cx| {
                 st.toggle_message_log();
+                cx.notify();
+            });
+        });
+
+        let s = state.clone();
+        cx.on_action(move |_: &NumberTagsAction, cx| {
+            s.update(cx, |st, cx| {
+                st.number_tags();
                 cx.notify();
             });
         });

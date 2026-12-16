@@ -159,13 +159,14 @@ impl SettingsModal {
         p: crate::theme::Palette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let (smart_quotes, curl_year_apostrophe, custom_dash, auto_capitalize_tags) = {
+        let (smart_quotes, curl_year_apostrophe, custom_dash, auto_capitalize_tags, page_keys) = {
             let prefs = self.state.read(cx).preferences();
             (
                 prefs.smart_quotes,
                 prefs.curl_year_apostrophe,
                 prefs.custom_dash.clone(),
                 prefs.auto_capitalize_tags,
+                prefs.page_keys_jump_headings,
             )
         };
         div()
@@ -241,6 +242,15 @@ impl SettingsModal {
                         )
                     }),
             )
+            .child(div().h(px(1.0)).bg(rgb(p.border_subtle)))
+            .child(Self::toggle_row(
+                "page-keys-jump-headings-toggle",
+                "PageUp/PageDown jump headings",
+                "PageUp and PageDown move the cursor to the previous or next heading instead of doing nothing.",
+                page_keys,
+                p,
+                cx.listener(|this, _ev, _window, cx| this.toggle_page_keys_jump_headings(cx)),
+            ))
             .child(div().h(px(1.0)).bg(rgb(p.border_subtle)))
             // ── Typing aids ───────────────────────────────────────────────
             .child(

@@ -34,6 +34,14 @@ impl AppState {
         self.save_flag("spellcheck", self.preferences.spellcheck_enabled);
     }
 
+    pub fn toggle_page_keys_jump_headings(&mut self) {
+        self.preferences.page_keys_jump_headings = !self.preferences.page_keys_jump_headings;
+        self.save_flag(
+            "page_keys_jump_headings",
+            self.preferences.page_keys_jump_headings,
+        );
+    }
+
     pub fn toggle_smart_quotes(&mut self) {
         self.preferences.smart_quotes = !self.preferences.smart_quotes;
         self.save_flag("smart_quotes", self.preferences.smart_quotes);

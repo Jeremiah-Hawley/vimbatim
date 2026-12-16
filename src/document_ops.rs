@@ -1,5 +1,6 @@
 pub(crate) use crate::document::normalize::merge_adjacent_same_format_runs;
 use crate::document::{Alignment, CardStyle, DocumentBuffer, Paragraph, Run};
+use std::cmp::Ordering;
 use std::collections::HashSet;
 
 /// Resolves a byte offset into `content` (the flat string vim-mode and the
@@ -182,6 +183,25 @@ pub fn move_section(
         len,
         to,
     })
+}
+
+/// Nav Ctrl-drag: copies `heading`'s section (`section_end`) so it sits
+/// directly above paragraph `before`. Returns the copy's range. `None` when
+/// `heading` isn't a heading, `before` is out of range, or `before` is strictly
+/// inside the section. `before == heading` copies above the original.
+pub fn copy_section(
+    p: &mut Vec<Paragraph>,
+    heading: usize,
+    before: usize,
+) -> Option<std::ops::Range<usize>> {
+    let end = section_end(p, heading)?;
+    if before > p.len() || (heading < before && before < end) {
+        return None;
+    }
+    let copy: Vec<Paragraph> = p[heading..end].to_vec();
+    let len = copy.len();
+    p.splice(before..before, copy);
+    Some(before..before + len)
 }
 
 /// Keeps `paragraphs` in sync with inserting `ch` at `byte_offset` into the
@@ -1110,6 +1130,148 @@ pub fn remap_folds(folded: &HashSet<usize>, at: usize, inserted: bool) -> HashSe
             _ => Some(i),
         })
         .collect()
+}
+
+/// Next or previous heading from `from`, excluding `from`. `level: None`
+/// matches any heading 1-4; `Some(n)` matches exactly `n`.
+pub fn next_heading(
+    p: &[Paragraph],
+    from: usize,
+    level: Option<u8>,
+    forward: bool,
+) -> Option<usize> {
+    let hit = |i: usize| match level {
+        None => (1..=4).contains(&p[i].heading),
+        Some(n) => p[i].heading == n,
+    };
+    if forward {
+        (from + 1..p.len()).find(|&i| hit(i))
+    } else {
+        (0..from.min(p.len())).rev().find(|&i| hit(i))
+    }
+}
+
+/// Concatenated text of a paragraph's runs.
+fn plain(para: &Paragraph) -> String {
+    para.runs.iter().map(|r| r.text.as_str()).collect()
+}
+
+/// Numbers each tag `"{n}. "`, restarting under each pocket, hat or block.
+/// De-numbers first, so running it twice doesn't double-number.
+pub fn number_tags(p: &mut [Paragraph]) {
+    denumber_tags(p);
+    let mut n = 0;
+    for para in p.iter_mut() {
+        match para.heading {
+            1..=3 => n = 0,
+            4 if !plain(para).is_empty() => {
+                n += 1;
+                para.runs[0].text.insert_str(0, &format!("{n}. "));
+                para.unsupported_xml = None;
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Strips a leading `1.`, `(2)`, `3:` or `4-` (and the spaces after it) from
+/// each tag. Only a prefix ending in `.):-` counts, so `12.5% rise` keeps its
+/// statistic. This deliberately differs from Verbatim's DeNumberTags, which
+/// would strip it.
+// ponytail: reads the first run only; a number split across runs is missed. Match across runs if that shows up.
+pub fn denumber_tags(p: &mut [Paragraph]) {
+    const NUM: &str = "0123456789.():-";
+    for para in p.iter_mut().filter(|q| q.heading == 4) {
+        let Some(run) = para.runs.first_mut() else {
+            continue;
+        };
+        // The prefix is ASCII, so its char count is its byte length.
+        let n = run
+            .text
+            .chars()
+            .take(5)
+            .take_while(|c| NUM.contains(*c))
+            .count();
+        if !run.text[..n].ends_with(['.', ')', ':', '-']) {
+            continue;
+        }
+        let spaces = run.text[n..].len() - run.text[n..].trim_start_matches(' ').len();
+        run.text.drain(..n + spaces);
+        para.unsupported_xml = None;
+    }
+}
+
+fn take_digits(it: &mut std::iter::Peekable<std::str::Chars<'_>>) -> String {
+    let mut s = String::new();
+    while let Some(c) = it.next_if(char::is_ascii_digit) {
+        s.push(c);
+    }
+    s
+}
+
+/// Case-insensitive; runs of ASCII digits compare by value, then by length.
+pub fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    let (a, b) = (a.to_lowercase(), b.to_lowercase());
+    let (mut x, mut y) = (a.chars().peekable(), b.chars().peekable());
+    loop {
+        let o = match (x.peek().copied(), y.peek().copied()) {
+            (None, None) => return Ordering::Equal,
+            (None, _) => return Ordering::Less,
+            (_, None) => return Ordering::Greater,
+            (Some(p), Some(q)) if p.is_ascii_digit() && q.is_ascii_digit() => {
+                let (dx, dy) = (take_digits(&mut x), take_digits(&mut y));
+                let (tx, ty) = (dx.trim_start_matches('0'), dy.trim_start_matches('0'));
+                tx.len()
+                    .cmp(&ty.len())
+                    .then_with(|| tx.cmp(ty))
+                    .then(dx.len().cmp(&dy.len()))
+            }
+            (Some(p), Some(q)) => {
+                x.next();
+                y.next();
+                p.cmp(&q)
+            }
+        };
+        if o != Ordering::Equal {
+            return o;
+        }
+    }
+}
+
+/// Sorts the sections at the level of the first heading in `first..=last`
+/// by heading text, carrying their children. Sections outside that level
+/// stay put. Returns whether the order changed.
+pub fn alphabetize_sections(p: &mut Vec<Paragraph>, first: usize, last: usize) -> bool {
+    let end = (last + 1).min(p.len());
+    let Some((start, level)) = (first.min(end)..end)
+        .map(|i| (i, p[i].heading))
+        .find(|&(_, h)| (1..=4).contains(&h))
+    else {
+        return false;
+    };
+    let mut secs = Vec::new();
+    let mut i = start;
+    while i < end && p[i].heading == level {
+        let Some(e) = section_end(p, i) else { break };
+        secs.push((i, e));
+        i = e;
+    }
+    if secs.len() < 2 {
+        return false;
+    }
+    let region_end = secs[secs.len() - 1].1;
+    let keys: Vec<String> = secs.iter().map(|&(s, _)| plain(&p[s])).collect();
+    let mut order: Vec<usize> = (0..secs.len()).collect();
+    order.sort_by(|&a, &b| natural_cmp(&keys[a], &keys[b]));
+    if order.iter().enumerate().all(|(i, &k)| i == k) {
+        return false;
+    }
+    let sorted: Vec<Paragraph> = order
+        .iter()
+        .flat_map(|&k| p[secs[k].0..secs[k].1].iter().cloned())
+        .collect();
+    p.splice(start..region_end, sorted);
+    true
 }
 
 #[cfg(test)]
@@ -2417,5 +2579,145 @@ mod tests {
             remap_folds(&folded, 3, false).contains(&0)
                 && !remap_folds(&folded, 3, false).contains(&3)
         );
+    }
+
+    fn hp(text: &str, heading: u8) -> Paragraph {
+        let mut p = para(vec![run(text)]);
+        p.heading = heading;
+        p
+    }
+
+    #[test]
+    fn next_heading_skips_the_current_line_and_respects_level() {
+        // B(3), T(4), body, T(4), B(3)
+        let p = vec![
+            hp("B", 3),
+            hp("T", 4),
+            hp("body", 0),
+            hp("T", 4),
+            hp("B", 3),
+        ];
+        assert_eq!(next_heading(&p, 1, Some(4), true), Some(3));
+        assert_eq!(next_heading(&p, 1, Some(3), true), Some(4));
+        assert_eq!(next_heading(&p, 3, None, false), Some(1));
+        assert_eq!(next_heading(&p, 4, Some(4), true), None);
+        assert_eq!(next_heading(&p, 0, Some(4), false), None);
+        assert_eq!(next_heading(&[], 0, None, true), None);
+    }
+
+    #[test]
+    fn number_tags_restarts_after_each_block() {
+        let mut p = vec![
+            hp("B", 3),
+            hp("a", 4),
+            hp("b", 4),
+            hp("B", 3),
+            hp("c", 4),
+            hp("", 4),
+        ];
+        number_tags(&mut p);
+        assert_eq!(texts(&p), ["B", "1. a", "2. b", "B", "1. c", ""]);
+    }
+
+    #[test]
+    fn number_tags_is_idempotent() {
+        let mut p = vec![hp("a", 4), hp("b", 4)];
+        number_tags(&mut p);
+        let once: Vec<String> = texts(&p).iter().map(|s| s.to_string()).collect();
+        number_tags(&mut p);
+        assert_eq!(texts(&p), once);
+    }
+
+    #[test]
+    fn number_tags_keeps_run_formatting() {
+        let mut bold = run("a");
+        bold.bold = true;
+        let mut t = para(vec![bold]);
+        t.heading = 4;
+        let mut p = vec![t];
+        number_tags(&mut p);
+        assert!(p[0].runs[0].bold);
+    }
+
+    #[test]
+    fn denumber_strips_common_prefixes_only() {
+        let cases = [
+            ("1. a", "a"),
+            ("(2) b", "b"),
+            ("3: c", "c"),
+            ("4-d", "d"),
+            ("2024 data", "2024 data"),
+            ("12.5% rise", "12.5% rise"),
+            ("3.5 million jobs", "3.5 million jobs"),
+            ("plain", "plain"),
+        ];
+        for (input, want) in cases {
+            let mut p = vec![hp(input, 4)];
+            denumber_tags(&mut p);
+            assert_eq!(texts(&p)[0], want, "input {input:?}");
+        }
+    }
+
+    #[test]
+    fn denumber_ignores_non_tags() {
+        let mut p = vec![hp("1. body", 0), hp("1. block", 3)];
+        denumber_tags(&mut p);
+        assert_eq!(texts(&p), ["1. body", "1. block"]);
+    }
+
+    #[test]
+    fn natural_cmp_orders_numbers_and_ignores_case() {
+        use std::cmp::Ordering::*;
+        assert_eq!(natural_cmp("Card 2", "Card 10"), Less);
+        assert_eq!(natural_cmp("apple", "Apple"), Equal);
+        assert_eq!(natural_cmp("b", "a"), Greater);
+    }
+
+    #[test]
+    fn alphabetize_keeps_children_and_slots() {
+        let mut p = vec![hp("Z", 3), hp("z1", 4), hp("A", 3), hp("a1", 4)];
+        assert!(alphabetize_sections(&mut p, 0, 3));
+        assert_eq!(texts(&p), ["A", "a1", "Z", "z1"]);
+    }
+
+    #[test]
+    fn alphabetize_sorts_only_the_first_headings_level() {
+        // Selection starts on a block, so the tags inside each block stay put.
+        let mut p = vec![hp("Z", 3), hp("b", 4), hp("a", 4), hp("A", 3), hp("c", 4)];
+        assert!(alphabetize_sections(&mut p, 0, 4));
+        assert_eq!(texts(&p), ["A", "c", "Z", "b", "a"]);
+    }
+
+    #[test]
+    fn alphabetize_single_section_or_sorted_order_is_a_noop() {
+        let mut one = vec![hp("A", 3), hp("a1", 4)];
+        assert!(!alphabetize_sections(&mut one, 0, 1));
+        let mut sorted = vec![hp("A", 3), hp("B", 3)];
+        assert!(!alphabetize_sections(&mut sorted, 0, 1));
+    }
+
+    #[test]
+    fn copy_section_duplicates_and_leaves_source() {
+        let mut p = vec![hp("a", 4), hp("body", 0), hp("b", 4)];
+        let r = copy_section(&mut p, 0, 2).unwrap();
+        assert_eq!(texts(&p), ["a", "body", "a", "body", "b"]);
+        assert_eq!(r, 2..4);
+    }
+
+    #[test]
+    fn copy_section_onto_itself_duplicates_in_place() {
+        let mut p = vec![hp("a", 4), hp("body", 0)];
+        assert_eq!(copy_section(&mut p, 0, 0), Some(0..2));
+        assert_eq!(texts(&p), ["a", "body", "a", "body"]);
+    }
+
+    #[test]
+    fn copy_section_to_the_end_and_bad_targets() {
+        let mut p = vec![hp("a", 4), hp("body", 0)];
+        assert_eq!(copy_section(&mut p, 0, 2), Some(2..4));
+        assert_eq!(copy_section(&mut p, 1, 0), None); // not a heading
+        assert_eq!(copy_section(&mut p, 0, 99), None);
+        let mut inner = vec![hp("B", 3), hp("t", 4), hp("x", 0)];
+        assert_eq!(copy_section(&mut inner, 0, 1), None); // inside itself
     }
 }

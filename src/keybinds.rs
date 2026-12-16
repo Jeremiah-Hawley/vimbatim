@@ -308,6 +308,17 @@ pub enum KeybindAction {
     ArrangeSpeechDoc,
     DeleteHeading,
     MoveSectionToBottom,
+    NextPocket,
+    PrevPocket,
+    NextHat,
+    PrevHat,
+    NextBlock,
+    PrevBlock,
+    NextTag,
+    PrevTag,
+    NextHeading,
+    PrevHeading,
+    NumberTags,
     StartTimer,
     OpenStats,
     CiteFromLink,
@@ -373,6 +384,17 @@ impl KeybindAction {
             ArrangeSpeechDoc,
             DeleteHeading,
             MoveSectionToBottom,
+            NextPocket,
+            PrevPocket,
+            NextHat,
+            PrevHat,
+            NextBlock,
+            PrevBlock,
+            NextTag,
+            PrevTag,
+            NextHeading,
+            PrevHeading,
+            NumberTags,
             StartTimer,
             OpenStats,
             CiteFromLink,
@@ -437,6 +459,17 @@ impl KeybindAction {
             NewSpeechDoc => "New Speech Doc",
             DeleteHeading => "Delete Heading and Contents",
             MoveSectionToBottom => "Move Section to Bottom",
+            NextPocket => "Next Pocket",
+            PrevPocket => "Previous Pocket",
+            NextHat => "Next Hat",
+            PrevHat => "Previous Hat",
+            NextBlock => "Next Block",
+            PrevBlock => "Previous Block",
+            NextTag => "Next Tag",
+            PrevTag => "Previous Tag",
+            NextHeading => "Next Heading",
+            PrevHeading => "Previous Heading",
+            NumberTags => "Number Tags",
             ArrangeSpeechDoc => "Arrange Speech Doc",
             StartTimer => "Timer",
             // Labelled for the thing it opens — the ribbon button says "Word
@@ -483,7 +516,18 @@ impl KeybindAction {
             | NewSpeechDoc
             | ArrangeSpeechDoc
             | DeleteHeading
-            | MoveSectionToBottom => C::Editing,
+            | MoveSectionToBottom
+            | NextPocket
+            | PrevPocket
+            | NextHat
+            | PrevHat
+            | NextBlock
+            | PrevBlock
+            | NextTag
+            | PrevTag
+            | NextHeading
+            | PrevHeading
+            | NumberTags => C::Editing,
             ToggleSidebarMode | ToggleAiSidebar | ShowRecentMessages => C::General,
             Bold | Italic | Underline | Shrink | ClearFormatting => C::TextFormatting,
             PasteSmart | Condense | Pocket | Hat | Block | Tag | Cite | Analytic | Emphasis => {
@@ -540,6 +584,17 @@ impl KeybindAction {
             NewSpeechDoc => "new_speech_doc",
             DeleteHeading => "delete_heading",
             MoveSectionToBottom => "move_section_to_bottom",
+            NextPocket => "next_pocket",
+            PrevPocket => "prev_pocket",
+            NextHat => "next_hat",
+            PrevHat => "prev_hat",
+            NextBlock => "next_block",
+            PrevBlock => "prev_block",
+            NextTag => "next_tag",
+            PrevTag => "prev_tag",
+            NextHeading => "next_heading",
+            PrevHeading => "prev_heading",
+            NumberTags => "number_tags",
             ArrangeSpeechDoc => "arrange_speech_doc",
             StartTimer => "start_timer",
             OpenStats => "open_stats",
@@ -618,6 +673,17 @@ impl KeybindAction {
             MarkSpeechDoc | NewSpeechDoc => KeyCombo::new(false, false, false, ""),
             DeleteHeading => KeyCombo::new(true, false, true, "left"),
             MoveSectionToBottom => KeyCombo::new(true, true, true, "down"),
+            NextPocket => KeyCombo::new(false, false, false, ""),
+            PrevPocket => KeyCombo::new(false, false, false, ""),
+            NextHat => KeyCombo::new(false, false, false, ""),
+            PrevHat => KeyCombo::new(false, false, false, ""),
+            NextBlock => KeyCombo::new(false, false, false, ""),
+            PrevBlock => KeyCombo::new(false, false, false, ""),
+            NextTag => KeyCombo::new(false, false, false, ""),
+            PrevTag => KeyCombo::new(false, false, false, ""),
+            NextHeading => KeyCombo::new(false, false, false, ""),
+            PrevHeading => KeyCombo::new(false, false, false, ""),
+            NumberTags => KeyCombo::new(true, true, false, "3"),
             ArrangeSpeechDoc => KeyCombo::new(false, false, false, ""),
             StartTimer => KeyCombo::new(true, true, false, "t"),
             OpenStats => KeyCombo::new(true, true, false, "i"),
@@ -987,6 +1053,17 @@ actions!(
         ArrangeSpeechDocAction,
         DeleteHeadingAction,
         MoveSectionToBottomAction,
+        NextPocketAction,
+        PrevPocketAction,
+        NextHatAction,
+        PrevHatAction,
+        NextBlockAction,
+        PrevBlockAction,
+        NextTagAction,
+        PrevTagAction,
+        NextHeadingAction,
+        PrevHeadingAction,
+        NumberTagsAction,
         StartTimerAction,
         OpenStatsAction,
         CiteFromLinkAction,
@@ -1096,6 +1173,17 @@ pub fn rebuild_keymap(cx: &mut App, keybinds: &Keybinds) {
     bindings.extend(bind_all(keybinds, NewSpeechDoc, NewSpeechDocAction));
     bindings.extend(bind_all(keybinds, ArrangeSpeechDoc, ArrangeSpeechDocAction));
     bindings.extend(bind_all(keybinds, DeleteHeading, DeleteHeadingAction));
+    bindings.extend(bind_all(keybinds, NextPocket, NextPocketAction));
+    bindings.extend(bind_all(keybinds, PrevPocket, PrevPocketAction));
+    bindings.extend(bind_all(keybinds, NextHat, NextHatAction));
+    bindings.extend(bind_all(keybinds, PrevHat, PrevHatAction));
+    bindings.extend(bind_all(keybinds, NextBlock, NextBlockAction));
+    bindings.extend(bind_all(keybinds, PrevBlock, PrevBlockAction));
+    bindings.extend(bind_all(keybinds, NextTag, NextTagAction));
+    bindings.extend(bind_all(keybinds, PrevTag, PrevTagAction));
+    bindings.extend(bind_all(keybinds, NextHeading, NextHeadingAction));
+    bindings.extend(bind_all(keybinds, PrevHeading, PrevHeadingAction));
+    bindings.extend(bind_all(keybinds, NumberTags, NumberTagsAction));
     bindings.extend(bind_all(
         keybinds,
         MoveSectionToBottom,
@@ -1180,6 +1268,17 @@ pub fn action_for(action: KeybindAction) -> Box<dyn Action> {
         ArrangeSpeechDoc => Box::new(ArrangeSpeechDocAction),
         DeleteHeading => Box::new(DeleteHeadingAction),
         MoveSectionToBottom => Box::new(MoveSectionToBottomAction),
+        NextPocket => Box::new(NextPocketAction),
+        PrevPocket => Box::new(PrevPocketAction),
+        NextHat => Box::new(NextHatAction),
+        PrevHat => Box::new(PrevHatAction),
+        NextBlock => Box::new(NextBlockAction),
+        PrevBlock => Box::new(PrevBlockAction),
+        NextTag => Box::new(NextTagAction),
+        PrevTag => Box::new(PrevTagAction),
+        NextHeading => Box::new(NextHeadingAction),
+        PrevHeading => Box::new(PrevHeadingAction),
+        NumberTags => Box::new(NumberTagsAction),
         StartTimer => Box::new(StartTimerAction),
         OpenStats => Box::new(OpenStatsAction),
         CiteFromLink => Box::new(CiteFromLinkAction),
