@@ -444,6 +444,27 @@ impl TabBar {
     }
 }
 
+impl TabBar {
+    /// Key handler for the "New Speech Doc" name input: same state machine as
+    /// `handle_rename_key`, but the buffer lives in `AppState` (`ui.speech_prompt`)
+    /// so the action handler can open it. An empty answer cancels.
+    fn handle_speech_key(
+        &mut self,
+        event: &KeyDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ks = &event.keystroke;
+        let c =
+            crate::state::vim_find_target_char(&ks.key, ks.modifiers.shift, ks.key_char.as_deref());
+        self.state.update(cx, |s, cx| {
+            s.speech_prompt_key(&ks.key, c);
+            cx.notify();
+        });
+        cx.notify();
+    }
+}
+
 impl Render for TabBar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         /*
@@ -475,7 +496,11 @@ impl Render for TabBar {
         // also has focus.
         let secondary_idx = state.pane_tab_index(crate::state::Pane::Secondary);
         let speech_id = state.speech_tab_id();
+        let speech_prompt = state.ui().speech_prompt.clone();
         let _ = state;
+        if speech_prompt.is_some() && !self.rename_focus.is_focused(window) {
+            self.rename_focus.focus(window, cx);
+        }
         let renaming_tab_id = self.renaming_tab_id;
         let rename_buffer = self.rename_buffer.clone();
         let rename_focus = self.rename_focus.clone();
@@ -953,8 +978,27 @@ impl Render for TabBar {
 
         // The context menu is a child of `bar`, not of `tab_scroll_area` —
         // that container is `overflow_x_scroll` and would clip the panel.
+        let speech_input = speech_prompt.map(|buf| {
+            div()
+                .id("speech-doc-input")
+                .track_focus(&self.rename_focus)
+                .on_key_down(cx.listener(Self::handle_speech_key))
+                .on_mouse_down(MouseButton::Left, |_ev, _window, cx| cx.stop_propagation())
+                .flex_none()
+                .w(px(260.0))
+                .px(px(space::SM))
+                .flex()
+                .items_center()
+                .text_sm()
+                .text_color(rgb(p.text))
+                .bg(rgb(p.editor_bg))
+                .border_1()
+                .border_color(rgb(p.accent_muted))
+                .child(format!("Speech doc name: {buf}\u{258f}"))
+        });
         bar.child(tab_scroll_area)
             .child(new_btn_fixed)
+            .children(speech_input)
             .child(drag_region)
             .child(minimize_btn)
             .child(maximize_btn)

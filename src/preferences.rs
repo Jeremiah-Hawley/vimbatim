@@ -11,6 +11,10 @@ pub struct Preferences {
     pub highlight_color: String,
     pub analytic_color: String,
     pub spellcheck_enabled: bool,
+    pub speech_folder: String,
+    pub send_prefix: String,
+    pub read_prefix: String,
+    pub marked_prefix: String,
     /// Acronym rules, `phrase = LETTERS` per line (saved with `;` for newlines).
     pub acronym_rules: String,
     /// How Condense treats headings in the selection: `strict`, `respect` or `demolish`.
@@ -31,6 +35,14 @@ pub struct Preferences {
     pub prep_time_minutes: u16,
     pub prep_remaining_team_1_seconds: u64,
     pub prep_remaining_team_2_seconds: u64,
+    /// Countdown alerts, seconds remaining, comma-separated.
+    pub timer_alerts: String,
+    /// Timer profiles, `Name=speech1,speech2,speech3,prep` separated by `;`.
+    pub timer_profiles: String,
+    /// The selected profile's name, or empty.
+    pub timer_profile: String,
+    /// Readers, `Name=wpm[/fast_wpm]` separated by `;`.
+    pub readers: String,
     pub normal_text_size_half_points: u16,
     pub small_size_half_points: u16,
     pub pocket_size_half_points: u16,
@@ -68,6 +80,10 @@ impl Default for Preferences {
             highlight_color: "yellow".into(),
             analytic_color: "0000ff".into(),
             spellcheck_enabled: true,
+            speech_folder: String::new(),
+            send_prefix: "SEND_".into(),
+            read_prefix: "READ_".into(),
+            marked_prefix: "MARKED_".into(),
             acronym_rules: String::new(),
             condense_heading_mode: "respect".into(),
             f9_applies_emphasis: false,
@@ -83,6 +99,10 @@ impl Default for Preferences {
             speech_time_2_minutes: 3,
             speech_time_3_minutes: 6,
             prep_time_minutes: 5,
+            timer_alerts: "60,30".into(),
+            timer_profiles: "College=9,3,6,10;HS=8,3,5,8".into(),
+            timer_profile: String::new(),
+            readers: "Me=250".into(),
             prep_remaining_team_1_seconds: 300,
             prep_remaining_team_2_seconds: 300,
             normal_text_size_half_points: 22,
@@ -144,6 +164,10 @@ impl Preferences {
         p.highlight_color = string("highlight_color", &p.highlight_color);
         p.analytic_color = string("analytic_color", &p.analytic_color);
         p.spellcheck_enabled = bool("spellcheck", p.spellcheck_enabled);
+        p.speech_folder = values.get("speech_folder").unwrap_or(&"").to_string();
+        p.send_prefix = string("send_prefix", &p.send_prefix);
+        p.read_prefix = string("read_prefix", &p.read_prefix);
+        p.marked_prefix = string("marked_prefix", &p.marked_prefix);
         p.acronym_rules = values
             .get("acronym_rules")
             .map_or(String::new(), |v| v.replace(';', "\n"));
@@ -175,6 +199,10 @@ impl Preferences {
         p.speech_time_2_minutes = minutes("speech_time_2_minutes", p.speech_time_2_minutes);
         p.speech_time_3_minutes = minutes("speech_time_3_minutes", p.speech_time_3_minutes);
         p.prep_time_minutes = minutes("prep_time_minutes", p.prep_time_minutes);
+        p.timer_alerts = string("timer_alerts", &p.timer_alerts);
+        p.timer_profiles = string("timer_profiles", &p.timer_profiles);
+        p.timer_profile = string("timer_profile", "");
+        p.readers = string("readers", &p.readers);
         p.prep_remaining_team_1_seconds = values
             .get("prep_remaining_team_1_seconds")
             .and_then(|v| v.parse().ok())
@@ -256,6 +284,10 @@ impl Preferences {
             ("highlight_color", self.highlight_color.clone()),
             ("analytic_color", self.analytic_color.clone()),
             ("spellcheck", self.spellcheck_enabled.to_string()),
+            ("speech_folder", self.speech_folder.clone()),
+            ("send_prefix", self.send_prefix.clone()),
+            ("read_prefix", self.read_prefix.clone()),
+            ("marked_prefix", self.marked_prefix.clone()),
             ("acronym_rules", self.acronym_rules.replace('\n', ";")),
             ("condense_heading_mode", self.condense_heading_mode.clone()),
             ("f9_applies_emphasis", self.f9_applies_emphasis.to_string()),
@@ -289,6 +321,10 @@ impl Preferences {
                 self.speech_time_3_minutes.to_string(),
             ),
             ("prep_time_minutes", self.prep_time_minutes.to_string()),
+            ("timer_alerts", self.timer_alerts.clone()),
+            ("timer_profiles", self.timer_profiles.clone()),
+            ("timer_profile", self.timer_profile.clone()),
+            ("readers", self.readers.clone()),
             (
                 "prep_remaining_team_1_seconds",
                 self.prep_remaining_team_1_seconds.to_string(),
@@ -340,6 +376,67 @@ mod tests {
         let q = Preferences::load(&path).unwrap();
         assert!(!q.smart_quotes && !q.curl_year_apostrophe && q.auto_capitalize_tags);
         assert_eq!(q.custom_dash, "em");
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn copy_prefixes_default_and_round_trip() {
+        let path = std::env::temp_dir().join(format!(
+            "vimbatim-pref-{}-copy_prefixes.conf",
+            std::process::id()
+        ));
+        std::fs::write(&path, "").unwrap();
+        let mut p = Preferences::load(&path).unwrap();
+        assert_eq!(
+            (
+                p.send_prefix.as_str(),
+                p.read_prefix.as_str(),
+                p.marked_prefix.as_str()
+            ),
+            ("SEND_", "READ_", "MARKED_")
+        );
+        p.send_prefix = "X_".into();
+        p.save(&path).unwrap();
+        let q = Preferences::load(&path).unwrap();
+        assert_eq!(
+            (q.send_prefix.as_str(), q.read_prefix.as_str()),
+            ("X_", "READ_")
+        );
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn timer_and_reader_prefs_default_and_round_trip() {
+        let path = std::env::temp_dir().join(format!(
+            "vimbatim-pref-{}-timer_prefs.conf",
+            std::process::id()
+        ));
+        std::fs::write(&path, "").unwrap();
+        let mut p = Preferences::load(&path).unwrap();
+        assert_eq!(
+            (
+                p.timer_alerts.as_str(),
+                p.timer_profiles.as_str(),
+                p.timer_profile.as_str(),
+                p.readers.as_str()
+            ),
+            ("60,30", "College=9,3,6,10;HS=8,3,5,8", "", "Me=250")
+        );
+        p.timer_alerts = "10".into();
+        p.timer_profiles = "X=1,2,3,4".into();
+        p.timer_profile = "X".into();
+        p.readers = "Me=250/300;Amy=200".into();
+        p.save(&path).unwrap();
+        let q = Preferences::load(&path).unwrap();
+        assert_eq!(
+            (
+                q.timer_alerts.as_str(),
+                q.timer_profiles.as_str(),
+                q.timer_profile.as_str(),
+                q.readers.as_str()
+            ),
+            ("10", "X=1,2,3,4", "X", "Me=250/300;Amy=200")
+        );
         std::fs::remove_file(&path).ok();
     }
 

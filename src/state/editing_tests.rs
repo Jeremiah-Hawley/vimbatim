@@ -14117,3 +14117,237 @@ fn repair_bar_highlights_every_body_match() {
     s.close_repair_integrity();
     assert!(s.workspace.tabs[0].similar_ranges.is_empty());
 }
+
+#[test]
+fn copy_of_an_unsaved_tab_says_save_first() {
+    let mut s = make_state("a", 0, None);
+    assert_eq!(
+        s.prepare_copy(crate::round_files::CopyKind::Send)
+            .unwrap_err(),
+        "Save the document first"
+    );
+}
+
+#[test]
+fn copy_saves_the_paragraphs_on_screen_and_leaves_the_tab_untouched() {
+    let mut s = make_state_with_paragraphs(vec![tag_para("T"), para_plain("edited, unsaved")], 0);
+    s.workspace.tabs[0].file_path = Some("/r/1AC.docx".into());
+    s.workspace.tabs[0].document.is_modified = true;
+    let undo_len = s.workspace.tabs[0].document.undo_stack.len();
+    let (paras, _origin, path, _style) =
+        s.prepare_copy(crate::round_files::CopyKind::Send).unwrap();
+    assert_eq!(path, std::path::PathBuf::from("/r/SEND_1AC.docx"));
+    assert_ne!(Some(path), s.workspace.tabs[0].file_path);
+    assert_eq!(paras.len(), 2); // the unsaved buffer, not the file on disk
+    let tab = &s.workspace.tabs[0];
+    assert_eq!(tab.file_path, Some("/r/1AC.docx".into()));
+    assert!(tab.document.is_modified);
+    assert_eq!(tab.document.undo_stack.len(), undo_len);
+}
+
+#[test]
+fn marked_copy_with_no_markers_says_so() {
+    let mut s = make_state_with_paragraphs(vec![tag_para("T")], 0);
+    s.workspace.tabs[0].file_path = Some("/r/1AC.docx".into());
+    assert_eq!(
+        s.prepare_copy(crate::round_files::CopyKind::Marked)
+            .unwrap_err(),
+        "No marked cards"
+    );
+}
+
+#[test]
+fn new_speech_doc_writes_the_file_opens_it_and_marks_it() {
+    let dir = temp_test_dir("speech_doc");
+    std::fs::remove_file(dir.join("Speech 2AC 3-14 3PM.docx")).ok();
+    let mut s = make_state("", 0, None);
+    s.workspace.working_directory = dir.clone();
+    let now = jiff::civil::date(2026, 3, 14).at(15, 2, 0, 0);
+    s.new_speech_doc("2AC", &now).unwrap();
+    assert!(dir.join("Speech 2AC 3-14 3PM.docx").exists());
+    let id = s.speech_tab_id().unwrap();
+    let i = s.tab_index(id).unwrap();
+    assert_eq!(
+        s.workspace.tabs[i].file_path.as_deref(),
+        Some(dir.join("Speech 2AC 3-14 3PM.docx").as_path())
+    );
+    assert_eq!(s.workspace.speech_tab, Some(id));
+}
+
+#[test]
+fn new_speech_doc_uses_the_speech_folder_preference() {
+    let dir = temp_test_dir("speech_folder");
+    std::fs::remove_file(dir.join("Speech 1NC 3-14 9AM.docx")).ok();
+    let mut s = make_state("", 0, None);
+    s.preferences.speech_folder = dir.to_string_lossy().into_owned();
+    let now = jiff::civil::date(2026, 3, 14).at(9, 0, 0, 0);
+    s.new_speech_doc("1NC", &now).unwrap();
+    assert!(dir.join("Speech 1NC 3-14 9AM.docx").exists());
+}
+
+#[test]
+fn speech_prompt_types_backspaces_and_escape_cancels() {
+    let mut s = make_state("", 0, None);
+    s.ask_speech_info();
+    s.speech_prompt_key("a", Some('a'));
+    s.speech_prompt_key("b", Some('b'));
+    s.speech_prompt_key("backspace", None);
+    assert_eq!(s.ui.speech_prompt.as_deref(), Some("a"));
+    s.speech_prompt_key("escape", None);
+    assert_eq!(s.ui.speech_prompt, None);
+    s.ask_speech_info();
+    s.speech_prompt_key("enter", None); // empty answer cancels, makes no tab
+    assert_eq!(
+        (s.ui.speech_prompt.clone(), s.workspace.tabs.len()),
+        (None, 1)
+    );
+}
+
+fn marker_count(s: &AppState) -> usize {
+    s.workspace.tabs[0]
+        .document
+        .content()
+        .matches("~ Marked ")
+        .count()
+}
+
+#[test]
+fn dropping_a_marker_replaces_the_cards_old_one() {
+    let mut s = make_state_with_paragraphs(vec![tag_para("T"), para_plain("abcdef")], 5);
+    s.toggle_reading_marker("07:32");
+    assert_eq!(marker_count(&s), 1);
+    s.workspace.tabs[0].cursor = 2; // start of the body, away from the marker
+    s.toggle_reading_marker("07:40");
+    let content = s.workspace.tabs[0].document.content();
+    assert_eq!(marker_count(&s), 1);
+    assert!(content.contains("07:40") && !content.contains("07:32"));
+}
+
+#[test]
+fn dropping_on_a_marker_removes_it() {
+    let mut s = make_state_with_paragraphs(vec![tag_para("T"), para_plain("abcdef")], 5);
+    s.toggle_reading_marker("07:32");
+    s.toggle_reading_marker("07:33"); // cursor sits at the marker's end
+    assert_eq!(s.workspace.tabs[0].document.content(), "T\nabcdef");
+}
+
+#[test]
+fn a_marker_toggle_is_one_undo_step() {
+    let mut s = make_state_with_paragraphs(vec![tag_para("T"), para_plain("abcdef")], 5);
+    s.toggle_reading_marker("07:32");
+    s.undo();
+    assert_eq!(s.workspace.tabs[0].document.content(), "T\nabcdef");
+}
+
+#[test]
+fn cite_request_card_rewrites_the_cursor_card_in_one_undo_step() {
+    let long: String = (1..=60).map(|i| format!("w{i} ")).collect();
+    let mut s = make_state_with_paragraphs(vec![tag_para("T"), para_plain(long.trim())], 3);
+    s.cite_request_card();
+    let p = s.workspace.tabs[0].document.paragraphs();
+    assert_eq!(p.len(), 4); // tag + first 15 + AND + last 15
+    s.undo();
+    assert_eq!(s.workspace.tabs[0].document.paragraphs().len(), 2);
+}
+
+#[test]
+fn cite_request_doc_opens_a_new_tab_and_leaves_the_source_alone() {
+    let long: String = (1..=60).map(|i| format!("w{i} ")).collect();
+    let mut s = make_state_with_paragraphs(vec![tag_para("T"), para_plain(long.trim())], 3);
+    s.workspace.tabs[0].title = "1AC".into();
+    s.cite_request_doc();
+    assert_eq!(s.workspace.tabs.len(), 2);
+    assert_eq!(s.workspace.tabs[1].title, "1AC (cite request)");
+    assert_eq!(s.workspace.tabs[0].document.paragraphs().len(), 2);
+    assert!(s.workspace.tabs[1].file_path.is_none());
+}
+
+#[test]
+fn stats_for_counts_tag_highlighted_and_cite_words() {
+    let hl = Run {
+        text: "alpha beta".into(),
+        highlight: true,
+        highlight_color: "yellow".into(),
+        ..Run::default()
+    };
+    let mut body = para_plain("");
+    body.runs = vec![
+        hl,
+        Run {
+            text: " gamma".into(),
+            ..Run::default()
+        },
+    ];
+    let stats = crate::state::stats_for(&[tag_para("one two three"), body]);
+    assert_eq!(
+        (stats.total_words, stats.tag_words, stats.highlighted_words),
+        (6, 3, 2)
+    );
+    assert_eq!(stats.spoken_words, 5);
+}
+
+#[test]
+fn stats_for_counts_unhighlighted_cite_runs_as_spoken() {
+    let mut cite = para_plain("");
+    cite.runs = vec![Run {
+        text: "Smith 24".into(),
+        style: Some(CardStyle::Cite),
+        ..Run::default()
+    }];
+    let stats = crate::state::stats_for(&[cite]);
+    assert_eq!((stats.cite_words, stats.spoken_words), (2, 2));
+}
+
+#[test]
+fn left_stats_count_from_the_cursor() {
+    let paras = vec![tag_para("a b"), para_plain("c d"), tag_para("e f g")];
+    let s = make_state_with_paragraphs(paras, 4); // inside "c d"
+    let (card, left) = s.card_and_left_stats();
+    assert_eq!(card.unwrap().total_words, 4);
+    assert_eq!(left.total_words, 5); // "c d" + "e f g"
+}
+
+#[test]
+fn card_stats_are_none_above_the_first_heading() {
+    let s = make_state_with_paragraphs(vec![para_plain("x y"), tag_para("T")], 0);
+    assert!(s.card_and_left_stats().0.is_none());
+}
+
+#[test]
+fn pop_out_shares_the_timer_state_and_does_not_reset_it() {
+    let mut s = make_state("", 0, None);
+    s.ui.timer.start();
+    s.set_timer_popped_out(true);
+    assert!(s.ui.timer_popped_out);
+    assert!(s.ui.timer.is_running());
+    s.set_timer_popped_out(false); // closing the pop-out
+    assert!(s.ui.timer.is_running()); // the clock keeps going
+}
+
+#[test]
+fn applying_a_timer_profile_rewrites_the_presets() {
+    let mut s = make_state("", 0, None);
+    s.apply_timer_profile("HS");
+    let p = s.preferences();
+    assert_eq!(
+        (
+            p.speech_time_minutes,
+            p.speech_time_2_minutes,
+            p.speech_time_3_minutes,
+            p.prep_time_minutes,
+            p.timer_profile.as_str()
+        ),
+        (8, 3, 5, 8, "HS")
+    );
+    s.apply_timer_profile("Nope");
+    assert_eq!(s.preferences().timer_profile, "HS");
+}
+
+// Phase 5 review: an empty prefix must never overwrite the source file.
+#[test]
+fn copy_with_an_empty_prefix_refuses_to_overwrite_the_source() {
+    let mut s = make_state_with_paragraphs(vec![tag_para("T")], 0);
+    s.workspace.tabs[0].file_path = Some("/r/1AC.docx".into());
+    s.preferences.send_prefix = String::new();
+    assert!(s.prepare_copy(crate::round_files::CopyKind::Send).is_err());
+}

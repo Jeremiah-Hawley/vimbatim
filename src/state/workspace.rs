@@ -133,12 +133,60 @@ impl AppState {
         self.workspace.speech_tab = (self.workspace.speech_tab != Some(id)).then_some(id);
     }
 
-    /// Opens a blank tab titled "Speech", marks it, and shows it.
-    pub fn new_speech_doc(&mut self) {
-        self.new_tab();
-        let t = self.workspace.tabs.last_mut().unwrap();
-        t.title = "Speech".into();
-        self.workspace.speech_tab = Some(t.id);
+    /// Opens the tab bar's "speech doc name" input.
+    pub fn ask_speech_info(&mut self) {
+        self.ui.speech_prompt = Some(String::new());
+    }
+
+    /// One keystroke in the speech doc name input. Enter creates the doc
+    /// (an empty name cancels), Escape cancels.
+    pub fn speech_prompt_key(&mut self, key: &str, ch: Option<char>) {
+        let Some(mut buf) = self.ui.speech_prompt.take() else {
+            return;
+        };
+        match key {
+            "escape" => return,
+            "enter" => {
+                if !buf.trim().is_empty() {
+                    if let Err(e) = self.new_speech_doc(&buf, &jiff::Zoned::now().datetime()) {
+                        self.apply_effect(crate::app::command::AppEffect::ShowError(format!(
+                            "New speech doc failed: {e}"
+                        )));
+                    }
+                }
+                return;
+            }
+            "backspace" => {
+                buf.pop();
+            }
+            _ => buf.extend(ch),
+        }
+        self.ui.speech_prompt = Some(buf);
+    }
+
+    pub fn new_speech_doc(
+        &mut self,
+        info: &str,
+        now: &jiff::civil::DateTime,
+    ) -> Result<(), AppError> {
+        let dir = match self.preferences.speech_folder.as_str() {
+            "" => self.workspace.working_directory.clone(),
+            d => PathBuf::from(d),
+        };
+        let path = dir.join(crate::round_files::speech_file_name(info, now));
+        // Never overwrite: a same-named file from this hour is just reopened.
+        if !path.exists() {
+            DocumentStore.save_new_docx(&default_paragraphs(), &path, &self.new_doc_style())?;
+            self.refresh_file_tree();
+        }
+        self.open_file(path.clone());
+        self.workspace.speech_tab = self
+            .workspace
+            .tabs
+            .iter()
+            .find(|t| t.file_path.as_ref() == Some(&path))
+            .map(|t| t.id);
+        Ok(())
     }
 
     /// Sends the selection or current section to the speech doc (at its
@@ -181,6 +229,10 @@ impl AppState {
             return;
         }
         self.push_undo_snapshot();
+        self.insert_marker_at_cursor(time);
+    }
+
+    fn insert_marker_at_cursor(&mut self, time: &str) {
         let text = crate::speech_doc::marker_text(time);
         let tab = &mut self.workspace.tabs[self.workspace.active_tab];
         crate::document_ops::buffer_insert_str_with_runs(
@@ -191,6 +243,128 @@ impl AppState {
         );
         tab.cursor += text.len();
         tab.document.is_modified = true;
+    }
+
+    #[allow(clippy::type_complexity)]
+    pub fn prepare_copy(
+        &mut self,
+        kind: crate::round_files::CopyKind,
+    ) -> Result<
+        (
+            Vec<Paragraph>,
+            Option<Arc<DocxOrigin>>,
+            PathBuf,
+            crate::docx_parser::NewDocStyle,
+        ),
+        String,
+    > {
+        use crate::round_files::{copy_path, marked_cards, read_doc, send_doc, CopyKind};
+        let tab = self
+            .workspace
+            .tabs
+            .get(self.workspace.active_tab)
+            .ok_or("No active tab")?;
+        let source = tab.file_path.as_ref().ok_or("Save the document first")?;
+        let p = tab.document.paragraphs();
+        let pf = &self.preferences;
+        let (paras, prefix) = match kind {
+            CopyKind::Send => (send_doc(p), &pf.send_prefix),
+            CopyKind::Read => (read_doc(p, pf.cite_size_half_points), &pf.read_prefix),
+            CopyKind::Marked => (marked_cards(p), &pf.marked_prefix),
+        };
+        if paras.is_empty() && kind == CopyKind::Marked {
+            return Err("No marked cards".into());
+        }
+        let path = copy_path(source, prefix);
+        if &path == source {
+            return Err("Set a file name prefix for copies first".into());
+        }
+        Ok((paras, tab.docx_origin.clone(), path, self.new_doc_style()))
+    }
+
+    /// On a marker, removes it. Elsewhere, drops a marker at the cursor and
+    /// removes the card's old one (a card holds one). One undo step.
+    pub fn toggle_reading_marker(&mut self, time: &str) {
+        use crate::round_files::{is_marker, marker_run_range, remove_markers};
+        let Some(tab) = self.workspace.tabs.get(self.workspace.active_tab) else {
+            return;
+        };
+        let (cursor, p) = (tab.cursor, tab.document.paragraphs());
+        if let Some((start, end)) = marker_run_range(p, cursor) {
+            self.push_undo_snapshot();
+            let tab = &mut self.workspace.tabs[self.workspace.active_tab];
+            crate::document_ops::buffer_delete_range(&mut tab.document, start, end);
+            tab.cursor = start;
+            tab.document.is_modified = true;
+            return;
+        }
+        let at =
+            crate::document_ops::heading_at_or_above(p, tab.document.resolve_position(cursor).0);
+        let (first, last) = at.map_or((0, p.len()), |h| {
+            (h, crate::document_ops::section_end(p, h).unwrap_or(p.len()))
+        });
+        // Bytes of old markers that sit before the cursor, so it can be shifted back.
+        let mut base = 0;
+        let mut shift = 0;
+        for (i, para) in p.iter().enumerate() {
+            for r in &para.runs {
+                base += r.text.len();
+                if (first..last).contains(&i) && is_marker(r) && base <= cursor {
+                    shift += r.text.len();
+                }
+            }
+            base += 1;
+        }
+        self.push_undo_snapshot();
+        let tab = &mut self.workspace.tabs[self.workspace.active_tab];
+        remove_markers(
+            &mut tab.document.paragraphs_mut_slice()[first..last],
+            0,
+            last - first,
+        );
+        tab.cursor = cursor - shift;
+        self.insert_marker_at_cursor(time);
+    }
+
+    /// Cuts the cursor card's body to a cite request, in place. One undo step.
+    pub fn cite_request_card(&mut self) {
+        let Some(h) = self.cursor_heading() else {
+            return self.info("Put the cursor in a card first");
+        };
+        let p = self.workspace.tabs[self.workspace.active_tab]
+            .document
+            .paragraphs();
+        let end = crate::document_ops::section_end(p, h).unwrap_or(p.len());
+        let Some(cut) = (p[h].heading == 4)
+            .then(|| crate::round_files::cite_request(&p[h + 1..end]))
+            .flatten()
+        else {
+            return self.info("Nothing to cut: not a card, or 50 words or fewer");
+        };
+        self.push_undo_snapshot();
+        let tab = &mut self.workspace.tabs[self.workspace.active_tab];
+        tab.document.edit_structure(|v| {
+            v.splice(h + 1..end, cut);
+        });
+        tab.cursor = tab.cursor.min(tab.document.content().len());
+        tab.selection = None;
+        tab.document.is_modified = true;
+    }
+
+    /// Opens a new unsaved tab holding a cite request of every card.
+    pub fn cite_request_doc(&mut self) {
+        let Some(src) = self.workspace.tabs.get(self.workspace.active_tab) else {
+            return;
+        };
+        let paras = crate::round_files::cite_request_doc(src.document.paragraphs());
+        let title = format!("{} (cite request)", src.title);
+        let id = self.push_empty_tab();
+        let idx = self.tab_index(id).unwrap();
+        let tab = &mut self.workspace.tabs[idx];
+        tab.document.replace_paragraphs(paras);
+        tab.document.is_modified = true;
+        tab.title = title;
+        self.show_in_focused_pane(idx);
     }
 
     /// Appends a blank tab and returns its stable id, without touching focus

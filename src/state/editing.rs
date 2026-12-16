@@ -682,29 +682,43 @@ impl AppState {
     /// `merge_adjacent_same_format_runs`, so a highlighted phrase is one run
     /// and counts correctly.
     pub fn document_stats(&self) -> DocumentStats {
-        let Some(tab) = self.workspace.tabs.get(self.workspace.active_tab) else {
-            return DocumentStats::default();
-        };
+        self.workspace
+            .tabs
+            .get(self.workspace.active_tab)
+            .map_or_else(DocumentStats::default, |tab| {
+                crate::state::stats_for(tab.document.paragraphs())
+            })
+    }
 
-        let mut stats = DocumentStats {
-            total_words: count_words(&tab.document.content()),
-            ..DocumentStats::default()
+    /// Stats for the cursor's card (`None` above the first heading) and for
+    /// everything from the cursor's paragraph to the end.
+    pub fn card_and_left_stats(&self) -> (Option<DocumentStats>, DocumentStats) {
+        let Some(tab) = self.workspace.tabs.get(self.workspace.active_tab) else {
+            return (None, DocumentStats::default());
         };
-        for para in tab.document.paragraphs() {
-            // Tag is the card style at heading level 4
-            // (`CardStyleKind::heading_level`).
-            if para.heading == 4 {
-                let text: String = para.runs.iter().map(|r| r.text.as_str()).collect();
-                stats.tag_words += count_words(&text);
-            }
-            for run in &para.runs {
-                if run.highlight {
-                    stats.highlighted_words += count_words(&run.text);
-                }
-            }
-        }
-        stats.spoken_words = stats.tag_words + stats.highlighted_words;
-        stats
+        let p = tab.document.paragraphs();
+        let para = tab.document.resolve_position(tab.cursor).0;
+        let card = crate::document_ops::heading_at_or_above(p, para).map(|h| {
+            crate::state::stats_for(
+                &p[h..crate::document_ops::section_end(p, h).unwrap_or(p.len())],
+            )
+        });
+        (card, crate::state::stats_for(&p[para.min(p.len())..]))
+    }
+
+    /// What `card_and_left_stats` depends on: the tab, its content version
+    /// and the cursor's paragraph. The timer caches its read times on this.
+    pub fn read_time_key(&self) -> Option<(usize, u64, usize)> {
+        let tab = self.workspace.tabs.get(self.workspace.active_tab)?;
+        Some((
+            self.workspace.active_tab,
+            tab.document.content_version,
+            tab.document.resolve_position(tab.cursor).0,
+        ))
+    }
+
+    pub fn set_timer_popped_out(&mut self, popped: bool) {
+        self.ui.timer_popped_out = popped;
     }
 
     /// Words in the active tab's selection that get read aloud — highlighted

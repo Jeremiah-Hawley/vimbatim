@@ -24,16 +24,18 @@ use crate::keybinds::{
     read_mode_key, AnalyticAction, ArrangeSpeechDocAction, AutoCiteAction, BlockAction, BoldAction,
     CiteAction, ClearFormattingAction, CloseTabAction, CommandPaletteAction, CondenseAction,
     CopyAction, CopyPreviousCiteAction, CreateReferenceAction, CutAction, DeleteHeadingAction,
-    DeleteTagsAction, EmphasisAction, EmphasizeAcronymAction, FindAction, FindReplaceAction,
-    HatAction, HighlightAcronymAction, HighlightAction, HighlightUnderlinedAction, ItalicAction,
-    LockHighlightingAction, MarkSpeechDocAction, MoveSectionToBottomAction, NewFileAction,
-    NewSpeechDocAction, NewTabAction, NextBlockAction, NextHatAction, NextHeadingAction,
-    NextPocketAction, NextTabAction, NextTagAction, NumberTagsAction, OpenFileAction,
-    OpenFolderAction, OpenStatsAction, PasteAction, PasteCondenseAction, PasteSmartAction,
-    PasteWithoutFormattingAction, PocketAction, PrevBlockAction, PrevHatAction, PrevHeadingAction,
-    PrevPocketAction, PrevTabAction, PrevTagAction, ReadModeKey, RedoAction, RefreshFileTreeAction,
-    RegrowAction, ReopenClosedTabAction, RepairParagraphIntegrityAction, SaveAction, SaveAsAction,
-    SelectAllAction, SelectSimilarFormattingAction, SendToSpeechAction, SendToSpeechEndAction,
+    DeleteTagsAction, DropMarkerAction, EmphasisAction, EmphasizeAcronymAction, FindAction,
+    FindReplaceAction, HatAction, HighlightAcronymAction, HighlightAction,
+    HighlightUnderlinedAction, ItalicAction, LockHighlightingAction, MarkSpeechDocAction,
+    MoveSectionToBottomAction, NewFileAction, NewSpeechDocAction, NewTabAction, NextBlockAction,
+    NextHatAction, NextHeadingAction, NextPocketAction, NextTabAction, NextTagAction,
+    NumberTagsAction, OpenFileAction, OpenFolderAction, OpenStatsAction, PasteAction,
+    PasteCondenseAction, PasteSmartAction, PasteWithoutFormattingAction, PocketAction,
+    PopOutTimerAction, PrevBlockAction, PrevHatAction, PrevHeadingAction, PrevPocketAction,
+    PrevTabAction, PrevTagAction, ReadModeKey, RedoAction, RefreshFileTreeAction, RegrowAction,
+    ReopenClosedTabAction, RepairParagraphIntegrityAction, SaveAction, SaveAsAction,
+    SaveMarkedCardsAction, SaveReadDocAction, SaveSendDocAction, SelectAllAction,
+    SelectSimilarFormattingAction, SendToSpeechAction, SendToSpeechEndAction,
     ShowRecentMessagesAction, ShrinkAction, ShrinkAllAction, ShrinkPilcrowsAction,
     SmartShrinkAction, StartTimerAction, SwitchActivePaneAction, TagAction, TogglePaintbrushAction,
     ToggleReadModeAction, ToggleSettingsAction, ToggleSidebarAction, ToggleSidebarModeAction,
@@ -102,6 +104,48 @@ pub struct MainWindow {
     ai_sidebar: Entity<crate::ai::sidebar::AiSidebar>,
 }
 
+/// Writes a SEND/READ/MARKED copy of the active tab on the background executor.
+/// The tab itself (path, undo, modified flag) is never touched.
+pub(crate) fn spawn_copy_save(
+    st: &mut AppState,
+    kind: crate::round_files::CopyKind,
+    cx: &mut Context<AppState>,
+) {
+    let (paragraphs, origin, path, doc_style) = match st.prepare_copy(kind) {
+        Ok(job) => job,
+        Err(e) => return st.info(e),
+    };
+    cx.spawn(async move |this, cx| {
+        let name = path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        let result = cx
+            .background_executor()
+            .spawn(async move {
+                crate::app::store::DocumentStore::save_document(
+                    &paragraphs,
+                    origin.as_deref(),
+                    &path,
+                    doc_style,
+                )
+            })
+            .await;
+        this.update(cx, |st, cx| {
+            match result {
+                Ok(()) => st.info(format!("Saved {name}")),
+                Err(e) => st.apply_effect(crate::app::command::AppEffect::ShowError(format!(
+                    "Save failed: {e}"
+                ))),
+            }
+            cx.notify();
+        })
+        .ok();
+    })
+    .detach();
+}
+
 impl MainWindow {
     pub fn new(cx: &mut Context<Self>) -> Self {
         /*
@@ -143,6 +187,10 @@ impl MainWindow {
                     }),
                     ReadModeKey::Exit => s.update(cx, |st, cx| {
                         st.toggle_read_mode();
+                        cx.notify();
+                    }),
+                    ReadModeKey::DropMarker => s.update(cx, |st, cx| {
+                        st.toggle_reading_marker(&jiff::Zoned::now().strftime("%H:%M").to_string());
                         cx.notify();
                     }),
                     ReadModeKey::Swallow => {}
@@ -1077,7 +1125,39 @@ impl MainWindow {
         let s = state.clone();
         cx.on_action(move |_: &NewSpeechDocAction, cx| {
             s.update(cx, |st, cx| {
-                st.new_speech_doc();
+                st.ask_speech_info();
+                cx.notify();
+            });
+        });
+
+        let s = state.clone();
+        cx.on_action(move |_: &SaveSendDocAction, cx| {
+            s.update(cx, |st, cx| {
+                crate::main_window::spawn_copy_save(st, crate::round_files::CopyKind::Send, cx);
+                cx.notify();
+            });
+        });
+
+        let s = state.clone();
+        cx.on_action(move |_: &SaveReadDocAction, cx| {
+            s.update(cx, |st, cx| {
+                crate::main_window::spawn_copy_save(st, crate::round_files::CopyKind::Read, cx);
+                cx.notify();
+            });
+        });
+
+        let s = state.clone();
+        cx.on_action(move |_: &SaveMarkedCardsAction, cx| {
+            s.update(cx, |st, cx| {
+                crate::main_window::spawn_copy_save(st, crate::round_files::CopyKind::Marked, cx);
+                cx.notify();
+            });
+        });
+
+        let s = state.clone();
+        cx.on_action(move |_: &DropMarkerAction, cx| {
+            s.update(cx, |st, cx| {
+                st.toggle_reading_marker(&jiff::Zoned::now().strftime("%H:%M").to_string());
                 cx.notify();
             });
         });
@@ -1162,6 +1242,9 @@ impl MainWindow {
                 cx.notify();
             });
         });
+
+        let s = state.clone();
+        cx.on_action(move |_: &PopOutTimerAction, cx| crate::timer::Timer::pop_out(s.clone(), cx));
 
         let s = state.clone();
         cx.on_action(move |_: &ToggleReadModeAction, cx| {

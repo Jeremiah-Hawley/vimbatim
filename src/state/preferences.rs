@@ -123,6 +123,18 @@ impl AppState {
         );
     }
 
+    /// Applies a `timer_profiles` entry to the speech and prep presets and
+    /// remembers it as the selected profile. Unknown names do nothing.
+    pub fn apply_timer_profile(&mut self, name: &str) {
+        let profiles = crate::timer::parse_profiles(&self.preferences.timer_profiles);
+        let Some((_, [a, b, c, prep])) = profiles.into_iter().find(|(n, _)| n == name) else {
+            return;
+        };
+        self.set_timer_defaults([a, b, c], prep);
+        self.preferences.timer_profile = name.to_string();
+        self.save_setting("timer_profile", name);
+    }
+
     pub fn set_timer_defaults(&mut self, speech: [u16; 3], prep: u16) {
         self.preferences.speech_time_minutes = speech[0].clamp(1, 120);
         self.preferences.speech_time_2_minutes = speech[1].clamp(1, 120);

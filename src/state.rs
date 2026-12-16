@@ -863,6 +863,10 @@ pub struct UiState {
     pub word_count_visible: bool,
     pub timer: crate::timer::TimerState,
     pub prep_timer: crate::timer::PrepTimerState,
+    /// The timer is shown in its own pop-out window, not the sidebar.
+    pub timer_popped_out: bool,
+    /// The "New Speech Doc" name being typed in the tab bar, `None` when closed.
+    pub speech_prompt: Option<String>,
     pub read_mode: bool,
     pub sidebar_before_read_mode: bool,
     /// Read mode's left-hand page (0-based); the right pane shows the next one.
@@ -902,6 +906,8 @@ impl Default for UiState {
             word_count_visible: false,
             timer: crate::timer::TimerState::default(),
             prep_timer: crate::timer::PrepTimerState::new(5),
+            timer_popped_out: false,
+            speech_prompt: None,
             read_mode: false,
             sidebar_before_read_mode: true,
             read_page: None,
@@ -1357,6 +1363,7 @@ pub struct DocumentStats {
     pub total_words: usize,
     pub tag_words: usize,
     pub highlighted_words: usize,
+    pub cite_words: usize,
     pub spoken_words: usize,
 }
 
@@ -1367,6 +1374,28 @@ impl DocumentStats {
         let seconds = (self.spoken_words as f64 / wpm * 60.0).round() as u64;
         (seconds / 60, seconds % 60)
     }
+}
+
+/// Word stats for a slice of paragraphs. Cite runs count as spoken unless
+/// highlighted (highlighted runs are already counted there).
+pub fn stats_for(p: &[Paragraph]) -> DocumentStats {
+    let mut stats = DocumentStats::default();
+    for para in p {
+        let text: String = para.runs.iter().map(|r| r.text.as_str()).collect();
+        stats.total_words += count_words(&text);
+        if para.heading == 4 {
+            stats.tag_words += count_words(&text);
+        }
+        for run in &para.runs {
+            if run.highlight {
+                stats.highlighted_words += count_words(&run.text);
+            } else if run.style == Some(CardStyle::Cite) {
+                stats.cite_words += count_words(&run.text);
+            }
+        }
+    }
+    stats.spoken_words = stats.tag_words + stats.highlighted_words + stats.cite_words;
+    stats
 }
 
 /// Whitespace-delimited word count — the same rule Word's own counter uses,

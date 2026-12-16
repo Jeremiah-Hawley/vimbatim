@@ -39,6 +39,7 @@ mod preferences;
 mod recovery;
 mod recovery_prompt;
 mod rich_clipboard;
+mod round_files;
 mod settings_modal;
 mod speech_doc;
 mod spellcheck;

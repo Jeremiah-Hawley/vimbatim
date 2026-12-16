@@ -62,6 +62,7 @@ impl Render for WordCount {
         let wpm = state.preferences().spreading_wpm;
         let stats = state.document_stats();
         let (minutes, seconds) = stats.estimated_time(wpm);
+        let readers = crate::timer::parse_readers(&state.preferences().readers);
 
         div()
             .absolute()
@@ -159,8 +160,8 @@ impl Render for WordCount {
                                 "Words read aloud",
                                 stats.spoken_words.to_string(),
                                 Some(format!(
-                                    "{} tag + {} highlighted",
-                                    stats.tag_words, stats.highlighted_words
+                                    "{} tag + {} highlighted + {} cite",
+                                    stats.tag_words, stats.highlighted_words, stats.cite_words
                                 )),
                                 p,
                             ))
@@ -170,7 +171,20 @@ impl Render for WordCount {
                                 format!("{minutes}:{seconds:02}"),
                                 Some(format!("at {wpm} wpm")),
                                 p,
-                            )),
+                            ))
+                            .children(readers.into_iter().map(|r| {
+                                let secs = crate::timer::read_seconds(&stats, &r);
+                                let rate = match r.fast_wpm {
+                                    Some(f) => format!("{} wpm, tags and cites {f}", r.wpm),
+                                    None => format!("{} wpm", r.wpm),
+                                };
+                                Self::row(
+                                    "Read time",
+                                    format!("{}:{:02}", secs / 60, secs % 60),
+                                    Some(format!("{} at {rate}", r.name)),
+                                    p,
+                                )
+                            })),
                     ),
             )
     }

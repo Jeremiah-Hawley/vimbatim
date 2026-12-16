@@ -96,6 +96,8 @@ pub fn registry(timer_panel_enabled: bool) -> Vec<PaletteCommand> {
     // Same labels and same `fn(&mut AppState)` the ribbon's own menus use.
     let menu_rows: &[(&'static str, fn(&mut AppState))] = &[
         ("Delete analytics", AppState::delete_analytics),
+        ("Cite request card", AppState::cite_request_card),
+        ("Cite request doc", AppState::cite_request_doc),
         ("Number tags", AppState::number_tags),
         (
             "Alphabetize headings in selection",

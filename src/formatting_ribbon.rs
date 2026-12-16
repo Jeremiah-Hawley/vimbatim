@@ -1188,6 +1188,7 @@ impl FormattingRibbon {
                 &[
                     ("Delete tags", Some(AppState::delete_tags)),
                     ("Delete analytics", Some(AppState::delete_analytics)),
+                    ("Cite request doc", Some(AppState::cite_request_doc)),
                     ("Number tags", Some(AppState::number_tags)),
                     (
                         "Alphabetize headings in selection",
@@ -1295,6 +1296,7 @@ impl FormattingRibbon {
                         "Copy all cards with this cite",
                         Some(AppState::copy_cards_with_cite_to_clipboard),
                     ),
+                    ("Cite request card", Some(AppState::cite_request_card)),
                 ],
                 p,
                 theme_mode,

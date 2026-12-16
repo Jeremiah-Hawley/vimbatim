@@ -171,6 +171,7 @@ pub enum ReadModeKey {
     NextPage,
     PrevPage,
     Exit,
+    DropMarker,
     PassThrough,
     Swallow,
 }
@@ -192,6 +193,7 @@ pub fn read_mode_key(keybinds: &Keybinds, modifiers: &Modifiers, key: &str) -> R
             CloseTab,
             CommandPalette,
             OpenStats,
+            DropMarker,
         ]
         .iter()
         .any(|a| keybinds.get_all(*a).contains(&combo))
@@ -206,6 +208,7 @@ pub fn read_mode_key(keybinds: &Keybinds, modifiers: &Modifiers, key: &str) -> R
         ("right" | "down" | "pagedown", _) | ("space", false) => ReadModeKey::NextPage,
         ("left" | "up" | "pageup", _) | ("space", true) => ReadModeKey::PrevPage,
         ("escape", _) => ReadModeKey::Exit,
+        ("enter", false) => ReadModeKey::DropMarker,
         _ => ReadModeKey::Swallow,
     }
 }
@@ -305,6 +308,10 @@ pub enum KeybindAction {
     SendToSpeechEnd,
     MarkSpeechDoc,
     NewSpeechDoc,
+    DropMarker,
+    SaveMarkedCards,
+    SaveReadDoc,
+    SaveSendDoc,
     ArrangeSpeechDoc,
     DeleteHeading,
     MoveSectionToBottom,
@@ -320,6 +327,7 @@ pub enum KeybindAction {
     PrevHeading,
     NumberTags,
     StartTimer,
+    PopOutTimer,
     OpenStats,
     AutoCite,
     CopyPreviousCite,
@@ -398,6 +406,10 @@ impl KeybindAction {
             SendToSpeechEnd,
             MarkSpeechDoc,
             NewSpeechDoc,
+            DropMarker,
+            SaveMarkedCards,
+            SaveReadDoc,
+            SaveSendDoc,
             ArrangeSpeechDoc,
             DeleteHeading,
             MoveSectionToBottom,
@@ -413,6 +425,7 @@ impl KeybindAction {
             PrevHeading,
             NumberTags,
             StartTimer,
+            PopOutTimer,
             OpenStats,
             AutoCite,
             CopyPreviousCite,
@@ -491,6 +504,10 @@ impl KeybindAction {
             SendToSpeechEnd => "Send to End of Speech Doc",
             MarkSpeechDoc => "Mark Speech Doc",
             NewSpeechDoc => "New Speech Doc",
+            DropMarker => "Drop Reading Marker",
+            SaveMarkedCards => "Save Marked Cards",
+            SaveReadDoc => "Save Read Doc",
+            SaveSendDoc => "Save Send Doc",
             DeleteHeading => "Delete Heading and Contents",
             MoveSectionToBottom => "Move Section to Bottom",
             NextPocket => "Next Pocket",
@@ -506,6 +523,7 @@ impl KeybindAction {
             NumberTags => "Number Tags",
             ArrangeSpeechDoc => "Arrange Speech Doc",
             StartTimer => "Timer",
+            PopOutTimer => "Pop Out Timer",
             // Labelled for the thing it opens — the ribbon button says "Word
             // Count", and a keybind list that calls it something else is a
             // keybind nobody finds. The conf key stays `open_stats` so existing
@@ -565,6 +583,10 @@ impl KeybindAction {
             | SendToSpeechEnd
             | MarkSpeechDoc
             | NewSpeechDoc
+            | DropMarker
+            | SaveMarkedCards
+            | SaveReadDoc
+            | SaveSendDoc
             | ArrangeSpeechDoc
             | DeleteHeading
             | MoveSectionToBottom
@@ -589,6 +611,7 @@ impl KeybindAction {
             | TogglePaintbrush => C::Highlighting,
             DeleteTags
             | StartTimer
+            | PopOutTimer
             | OpenStats
             | AutoCite
             | CopyPreviousCite
@@ -642,6 +665,10 @@ impl KeybindAction {
             SendToSpeechEnd => "send_to_speech_end",
             MarkSpeechDoc => "mark_speech_doc",
             NewSpeechDoc => "new_speech_doc",
+            DropMarker => "drop_marker",
+            SaveMarkedCards => "save_marked_cards",
+            SaveReadDoc => "save_read_doc",
+            SaveSendDoc => "save_send_doc",
             DeleteHeading => "delete_heading",
             MoveSectionToBottom => "move_section_to_bottom",
             NextPocket => "next_pocket",
@@ -657,6 +684,7 @@ impl KeybindAction {
             NumberTags => "number_tags",
             ArrangeSpeechDoc => "arrange_speech_doc",
             StartTimer => "start_timer",
+            PopOutTimer => "pop_out_timer",
             OpenStats => "open_stats",
             AutoCite => "auto_cite",
             CopyPreviousCite => "copy_previous_cite",
@@ -748,6 +776,10 @@ impl KeybindAction {
             SendToSpeech => KeyCombo::new(false, false, false, "`"),
             SendToSpeechEnd => KeyCombo::new(false, false, true, "`"),
             MarkSpeechDoc | NewSpeechDoc => KeyCombo::new(false, false, false, ""),
+            DropMarker => KeyCombo::new(true, true, false, "d"),
+            SaveMarkedCards => KeyCombo::new(true, false, true, "m"),
+            SaveReadDoc => KeyCombo::new(false, false, false, ""),
+            SaveSendDoc => KeyCombo::new(true, false, true, "s"),
             DeleteHeading => KeyCombo::new(true, false, true, "left"),
             MoveSectionToBottom => KeyCombo::new(true, true, true, "down"),
             NextPocket => KeyCombo::new(false, false, false, ""),
@@ -763,6 +795,7 @@ impl KeybindAction {
             NumberTags => KeyCombo::new(true, true, false, "3"),
             ArrangeSpeechDoc => KeyCombo::new(false, false, false, ""),
             StartTimer => KeyCombo::new(true, true, false, "t"),
+            PopOutTimer => KeyCombo::new(false, false, false, ""),
             OpenStats => KeyCombo::new(true, true, false, "i"),
             AutoCite => KeyCombo::new(true, false, false, "f8"),
             CopyPreviousCite => KeyCombo::new(false, false, true, "f8"),
@@ -1146,6 +1179,10 @@ actions!(
         SendToSpeechEndAction,
         MarkSpeechDocAction,
         NewSpeechDocAction,
+        DropMarkerAction,
+        SaveMarkedCardsAction,
+        SaveReadDocAction,
+        SaveSendDocAction,
         ArrangeSpeechDocAction,
         DeleteHeadingAction,
         MoveSectionToBottomAction,
@@ -1161,6 +1198,7 @@ actions!(
         PrevHeadingAction,
         NumberTagsAction,
         StartTimerAction,
+        PopOutTimerAction,
         OpenStatsAction,
         AutoCiteAction,
         CopyPreviousCiteAction,
@@ -1284,6 +1322,10 @@ pub fn rebuild_keymap(cx: &mut App, keybinds: &Keybinds) {
     bindings.extend(bind_all(keybinds, SendToSpeechEnd, SendToSpeechEndAction));
     bindings.extend(bind_all(keybinds, MarkSpeechDoc, MarkSpeechDocAction));
     bindings.extend(bind_all(keybinds, NewSpeechDoc, NewSpeechDocAction));
+    bindings.extend(bind_all(keybinds, DropMarker, DropMarkerAction));
+    bindings.extend(bind_all(keybinds, SaveMarkedCards, SaveMarkedCardsAction));
+    bindings.extend(bind_all(keybinds, SaveReadDoc, SaveReadDocAction));
+    bindings.extend(bind_all(keybinds, SaveSendDoc, SaveSendDocAction));
     bindings.extend(bind_all(keybinds, ArrangeSpeechDoc, ArrangeSpeechDocAction));
     bindings.extend(bind_all(keybinds, DeleteHeading, DeleteHeadingAction));
     bindings.extend(bind_all(keybinds, NextPocket, NextPocketAction));
@@ -1303,6 +1345,7 @@ pub fn rebuild_keymap(cx: &mut App, keybinds: &Keybinds) {
         MoveSectionToBottomAction,
     ));
     bindings.extend(bind_all(keybinds, StartTimer, StartTimerAction));
+    bindings.extend(bind_all(keybinds, PopOutTimer, PopOutTimerAction));
     bindings.extend(bind_all(keybinds, OpenStats, OpenStatsAction));
     bindings.extend(bind_all(keybinds, AutoCite, AutoCiteAction));
     bindings.extend(bind_all(keybinds, CopyPreviousCite, CopyPreviousCiteAction));
@@ -1406,6 +1449,10 @@ pub fn action_for(action: KeybindAction) -> Box<dyn Action> {
         SendToSpeechEnd => Box::new(SendToSpeechEndAction),
         MarkSpeechDoc => Box::new(MarkSpeechDocAction),
         NewSpeechDoc => Box::new(NewSpeechDocAction),
+        DropMarker => Box::new(DropMarkerAction),
+        SaveMarkedCards => Box::new(SaveMarkedCardsAction),
+        SaveReadDoc => Box::new(SaveReadDocAction),
+        SaveSendDoc => Box::new(SaveSendDocAction),
         ArrangeSpeechDoc => Box::new(ArrangeSpeechDocAction),
         DeleteHeading => Box::new(DeleteHeadingAction),
         MoveSectionToBottom => Box::new(MoveSectionToBottomAction),
@@ -1421,6 +1468,7 @@ pub fn action_for(action: KeybindAction) -> Box<dyn Action> {
         PrevHeading => Box::new(PrevHeadingAction),
         NumberTags => Box::new(NumberTagsAction),
         StartTimer => Box::new(StartTimerAction),
+        PopOutTimer => Box::new(PopOutTimerAction),
         OpenStats => Box::new(OpenStatsAction),
         AutoCite => Box::new(AutoCiteAction),
         CopyPreviousCite => Box::new(CopyPreviousCiteAction),
@@ -1824,5 +1872,21 @@ mod tests {
         assert!(!load_vim_enabled(Path::new(
             "/nonexistent/path/settings.conf"
         )));
+    }
+
+    #[test]
+    fn read_mode_enter_drops_a_marker_and_the_marker_key_passes_through() {
+        let kb = Keybinds::defaults();
+        let none = gpui::Modifiers::default();
+        assert_eq!(read_mode_key(&kb, &none, "enter"), ReadModeKey::DropMarker);
+        let ctrl_shift = gpui::Modifiers {
+            control: true,
+            shift: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            read_mode_key(&kb, &ctrl_shift, "d"),
+            ReadModeKey::PassThrough
+        );
     }
 }
