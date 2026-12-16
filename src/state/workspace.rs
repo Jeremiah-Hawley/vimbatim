@@ -635,6 +635,7 @@ impl AppState {
                 self.show_in_focused_pane(self.workspace.tabs.len() - 1);
             }
         }
+        self.persist_session();
     }
 
     pub fn save_active_tab(&mut self) -> Result<(), String> {
@@ -736,6 +737,7 @@ impl AppState {
         )>,
         String,
     > {
+        let mut conflict_note = None;
         let (tab_id, paragraphs, origin, path) = {
             let tab = self.workspace.tabs.get_mut(idx).ok_or("No active tab")?;
             let Some(path) = tab.file_path.clone() else {
@@ -749,6 +751,23 @@ impl AppState {
             }
             tab.is_saving = true;
             tab.saving_version = Some(tab.document.content_version);
+            let mut path = path;
+            // Changed on disk since we opened/saved it: write a conflicted copy, never the file.
+            if crate::file_safety::is_conflict(
+                tab.disk_stamp,
+                crate::file_safety::disk_stamp(&path),
+            ) {
+                let date = jiff::Zoned::now().strftime("%Y-%m-%d").to_string();
+                path = crate::file_safety::conflict_copy_path(&path, &date, |p| p.exists());
+                tab.file_path = Some(path.clone());
+                tab.title = path
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into();
+                tab.disk_stamp = None;
+                conflict_note = Some(tab.title.clone());
+            }
             (
                 tab.id,
                 tab.document.paragraphs().to_vec(),
@@ -756,6 +775,11 @@ impl AppState {
                 path,
             )
         };
+        if let Some(name) = conflict_note {
+            self.info(format!(
+                "File changed on disk; saved a conflicted copy: {name}"
+            ));
+        }
         Ok(Some((
             tab_id,
             paragraphs.to_vec(),
@@ -774,6 +798,7 @@ impl AppState {
     ) {
         match result {
             Ok(()) => {
+                let save_as = save_as_path.is_some();
                 if let Some(tab) = self.workspace.tabs.iter_mut().find(|t| t.id == tab_id) {
                     if let Some(path) = save_as_path {
                         tab.file_path = Some(path.clone());
@@ -783,6 +808,10 @@ impl AppState {
                             .unwrap_or("Untitled")
                             .to_string();
                     }
+                    tab.disk_stamp = tab
+                        .file_path
+                        .as_deref()
+                        .and_then(crate::file_safety::disk_stamp);
                     let saved_version = tab.saving_version.take();
                     tab.is_saving = false;
                     if saved_version == Some(tab.document.content_version) {
@@ -791,6 +820,9 @@ impl AppState {
                         crate::recovery::delete_snapshot(tab_id);
                     }
                     log_save_cost(tab.document.paragraphs(), elapsed);
+                }
+                if save_as {
+                    self.persist_session();
                 }
             }
             Err(e) => {
@@ -803,10 +835,85 @@ impl AppState {
         }
     }
 
+    /// Tabs whose idle, unsaved edits should be autosaved now.
+    pub fn autosave_due(&self, now: Instant) -> Vec<TabId> {
+        let every = Duration::from_secs(self.preferences.autosave_seconds.into());
+        self.workspace
+            .tabs
+            .iter()
+            .filter(|t| {
+                crate::file_safety::needs_autosave(
+                    t.file_path.is_some(),
+                    t.document.is_modified,
+                    t.is_saving,
+                    t.document.last_edit_at,
+                    now,
+                    every,
+                )
+            })
+            .map(|t| t.id)
+            .collect()
+    }
+
+    /// Recover Previous Version: lists the active file's saved versions.
+    pub fn show_version_list(&mut self) {
+        let Some(path) = self
+            .workspace
+            .tabs
+            .get(self.workspace.active_tab)
+            .and_then(|t| t.file_path.clone())
+        else {
+            return self.info("Save the document first");
+        };
+        self.ui.version_list = Some(crate::file_safety::list_versions(
+            &self.versions_root,
+            &path,
+        ));
+    }
+
+    /// Opens a row of the version list, then closes the list.
+    pub fn open_listed_version(&mut self, version: &Path) {
+        let title = self
+            .workspace
+            .tabs
+            .get(self.workspace.active_tab)
+            .map(|t| t.title.clone())
+            .unwrap_or_default();
+        self.ui.version_list = None;
+        self.open_version_copy(version, &title);
+    }
+
+    pub fn close_version_list(&mut self) {
+        self.ui.version_list = None;
+    }
+
+    /// Opens a saved version as a new unsaved tab, so it can't overwrite the file.
+    pub fn open_version_copy(&mut self, version: &Path, original_title: &str) {
+        let (paras, origin) = match DocumentStore.load_document(version) {
+            Ok(r) => r,
+            Err(e) => return self.apply_effect(crate::app::command::AppEffect::ReportError(e)),
+        };
+        let stamp = version.file_stem().unwrap_or_default().to_string_lossy();
+        let title = crate::file_safety::version_title(original_title, &stamp);
+        let id = self.push_empty_tab();
+        let idx = self.tab_index(id).unwrap();
+        let tab = &mut self.workspace.tabs[idx];
+        tab.document.replace_paragraphs(paras);
+        tab.docx_origin = Some(Arc::new(origin));
+        tab.document.is_modified = true;
+        tab.title = title;
+        self.show_in_focused_pane(idx);
+    }
+
     pub fn save_tab(&mut self, idx: usize) -> Result<(), String> {
         let Some((tab_id, paragraphs, origin, path, doc_style)) = self.prepare_save(idx)? else {
             return Ok(());
         };
+        crate::file_safety::snapshot_before_save(
+            &self.versions_root,
+            &path,
+            self.preferences.keep_versions as usize,
+        );
         let save_started = Instant::now();
         let result = DocumentStore::save_document(&paragraphs, origin.as_deref(), &path, doc_style);
 
@@ -814,6 +921,95 @@ impl AppState {
         self.complete_save(tab_id, None, result.clone(), elapsed);
 
         result.map_err(|e| format!("Save failed: {e}"))
+    }
+
+    pub fn session_path(&self) -> PathBuf {
+        self.settings_path.with_file_name("session.txt")
+    }
+
+    /// Records the open tabs that have a file, and which one is active.
+    pub fn persist_session(&self) {
+        let active_id = self
+            .workspace
+            .tabs
+            .get(self.workspace.active_tab)
+            .map(|t| t.id);
+        let with_path: Vec<_> = self
+            .workspace
+            .tabs
+            .iter()
+            .filter(|t| t.file_path.is_some())
+            .collect();
+        let active = with_path
+            .iter()
+            .position(|t| Some(t.id) == active_id)
+            .unwrap_or(0);
+        let paths: Vec<PathBuf> = with_path
+            .iter()
+            .filter_map(|t| t.file_path.clone())
+            .collect();
+        // ponytail: best-effort; a failed write just means no session next launch.
+        let _ = std::fs::write(
+            self.session_path(),
+            crate::file_safety::write_session(&paths, active),
+        );
+    }
+
+    /// Reopens last session's files; missing ones are skipped with one note.
+    pub fn restore_session(&mut self) {
+        let Ok(text) = std::fs::read_to_string(self.session_path()) else {
+            return;
+        };
+        let (paths, active) = crate::file_safety::read_session(&text);
+        let (existing, missing): (Vec<_>, Vec<_>) = paths.iter().partition(|p| p.exists());
+        for p in &existing {
+            self.open_file((*p).clone());
+        }
+        if let Some(p) = paths.get(active).filter(|p| p.exists()) {
+            self.open_file(p.clone()); // already open: just switches to it
+        }
+        if !missing.is_empty() {
+            self.info(format!(
+                "{} file(s) from your last session no longer exist",
+                missing.len()
+            ));
+        }
+    }
+
+    /// Opens the salvaged text of the active tab's damaged file as a new unsaved tab.
+    pub fn open_repaired_copy(&mut self) {
+        let Some(path) = self
+            .workspace
+            .tabs
+            .get(self.workspace.active_tab)
+            .and_then(|t| t.damaged_path.clone())
+        else {
+            return;
+        };
+        let Some(lines) = std::fs::read(&path)
+            .ok()
+            .and_then(|b| crate::file_safety::salvage_text(&b))
+        else {
+            return self.info("Couldn't recover any text");
+        };
+        let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+        let paras = lines
+            .iter()
+            .map(|l| Paragraph {
+                runs: vec![crate::document::Run {
+                    text: l.clone(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+            .collect();
+        let id = self.push_empty_tab();
+        let idx = self.tab_index(id).unwrap();
+        let tab = &mut self.workspace.tabs[idx];
+        tab.document.replace_paragraphs(paras);
+        tab.document.is_modified = true;
+        tab.title = format!("{stem} (repaired)");
+        self.show_in_focused_pane(idx);
     }
 
     pub fn close_tab(&mut self, idx: usize) {
@@ -881,6 +1077,7 @@ impl AppState {
         // Harmless when the active tab didn't actually change: GPUI's
         // `focus()` is a no-op if the handle is already focused.
         self.workspace.pending_focus_editor = Some(self.workspace.focused_pane);
+        self.persist_session();
     }
 
     /// Settings → Keybinds "open a closed tab" (`Ctrl+Shift+W` by default):
@@ -1856,6 +2053,7 @@ pub(super) fn tab_from_loaded_docx(
             tab.document.replace_paragraphs(paragraphs);
             tab.has_unsupported_blocks = origin.has_unsupported_blocks;
             tab.docx_origin = Some(Arc::new(origin));
+            tab.disk_stamp = crate::file_safety::disk_stamp(path);
         }
         Err(e) => {
             // Bytes we couldn't read are bytes we must not destroy — but only
@@ -1872,6 +2070,7 @@ pub(super) fn tab_from_loaded_docx(
                 // Say so on screen. Detaching alone left the tab looking like it
                 // had opened the file while Save silently did nothing.
                 tab.opened_detached = true;
+                tab.damaged_path = Some(path.to_path_buf());
             }
             // stderr, matching how every other non-fatal file error in this
             // file reports itself — there's no in-app notification surface.

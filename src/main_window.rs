@@ -32,10 +32,10 @@ use crate::keybinds::{
     NumberTagsAction, OpenFileAction, OpenFolderAction, OpenStatsAction, PasteAction,
     PasteCondenseAction, PasteSmartAction, PasteWithoutFormattingAction, PocketAction,
     PopOutTimerAction, PrevBlockAction, PrevHatAction, PrevHeadingAction, PrevPocketAction,
-    PrevTabAction, PrevTagAction, ReadModeKey, RedoAction, RefreshFileTreeAction, RegrowAction,
-    ReopenClosedTabAction, RepairParagraphIntegrityAction, SaveAction, SaveAsAction,
-    SaveMarkedCardsAction, SaveReadDocAction, SaveSendDocAction, SelectAllAction,
-    SelectSimilarFormattingAction, SendToSpeechAction, SendToSpeechEndAction,
+    PrevTabAction, PrevTagAction, ReadModeKey, RecoverPreviousVersionAction, RedoAction,
+    RefreshFileTreeAction, RegrowAction, ReopenClosedTabAction, RepairParagraphIntegrityAction,
+    SaveAction, SaveAsAction, SaveMarkedCardsAction, SaveReadDocAction, SaveSendDocAction,
+    SelectAllAction, SelectSimilarFormattingAction, SendToSpeechAction, SendToSpeechEndAction,
     ShowRecentMessagesAction, ShrinkAction, ShrinkAllAction, ShrinkPilcrowsAction,
     SmartShrinkAction, StartTimerAction, SwitchActivePaneAction, TagAction, TogglePaintbrushAction,
     ToggleReadModeAction, ToggleSettingsAction, ToggleSidebarAction, ToggleSidebarModeAction,
@@ -157,7 +157,13 @@ impl MainWindow {
          * `cx.on_action` (see the struct's doc comment for why) — each
          * closure captures its own clone of `state`.
          */
-        let state = cx.new(|_cx| AppState::new());
+        let state = cx.new(|_cx| {
+            let mut s = AppState::new();
+            if s.preferences().reopen_last_session {
+                s.restore_session();
+            }
+            s
+        });
 
         let tab_bar = cx.new(|cx| TabBar::new(state.clone(), cx));
         let app_toolbar = cx.new(|_cx| AppToolbar::new(state.clone()));
@@ -288,6 +294,21 @@ impl MainWindow {
                     if let Some(slot) = crate::recovery::PANIC_SNAPSHOT.get() {
                         if let Ok(mut guard) = slot.lock() {
                             *guard = mirror;
+                        }
+                    }
+                }
+
+                // Autosave rides the same PerformSave path as Ctrl+S, so it gets
+                // the conflict check and the in-flight guard in `prepare_save`.
+                if let Ok(ids) = snapshot_state.read_with(cx, |s, _| s.autosave_due(Instant::now()))
+                {
+                    if let Some(state) = snapshot_state.upgrade() {
+                        let effects = ids
+                            .into_iter()
+                            .map(crate::app::command::AppEffect::PerformSave)
+                            .collect::<Vec<_>>();
+                        if !effects.is_empty() {
+                            cx.update(|cx| Self::handle_app_effects(state, effects, cx));
                         }
                     }
                 }
@@ -461,13 +482,13 @@ impl MainWindow {
                     let rx = cx.prompt_for_paths(PathPromptOptions {
                         files: true,
                         directories: false,
-                        multiple: false,
+                        multiple: true,
                         prompt: None,
                     });
                     let s = state.clone();
                     cx.spawn(async move |cx| {
-                        if let Ok(Ok(Some(mut paths))) = rx.await {
-                            if let Some(file) = paths.pop() {
+                        if let Ok(Ok(Some(paths))) = rx.await {
+                            for file in paths {
                                 let load_path = file.clone();
                                 let result = cx
                                     .background_executor()
@@ -600,11 +621,23 @@ impl MainWindow {
                     });
                     if let Ok(Some((tab_id, paragraphs, origin, p, doc_style))) = prepared {
                         let s = state.clone();
+                        let (versions_root, keep) = state.read_with(cx, |st, _| {
+                            (
+                                st.versions_root.clone(),
+                                st.preferences().keep_versions as usize,
+                            )
+                        });
                         cx.spawn(async move |cx| {
                             let start = std::time::Instant::now();
                             let result = cx
                                 .background_executor()
                                 .spawn(async move {
+                                    // Version first, so a hung save still leaves one.
+                                    crate::file_safety::snapshot_before_save(
+                                        &versions_root,
+                                        &p,
+                                        keep,
+                                    );
                                     crate::app::store::DocumentStore::save_document(
                                         &paragraphs,
                                         origin.as_deref(),
@@ -1209,6 +1242,14 @@ impl MainWindow {
         });
 
         let s = state.clone();
+        cx.on_action(move |_: &RecoverPreviousVersionAction, cx| {
+            s.update(cx, |st, cx| {
+                st.show_version_list();
+                cx.notify();
+            });
+        });
+
+        let s = state.clone();
         cx.on_action(move |_: &ShowRecentMessagesAction, cx| {
             s.update(cx, |st, cx| {
                 st.toggle_message_log();
@@ -1455,6 +1496,7 @@ impl Render for MainWindow {
         let pending_close = self.state.read(cx).ui().pending_close;
         let font_import_modal_open = self.state.read(cx).ui().font_import_modal_open;
         let has_recovery = !self.state.read(cx).recovery().pending_entries.is_empty();
+        let version_list = self.state.read(cx).ui().version_list.clone();
         let word_count_visible = self.state.read(cx).ui().word_count_visible;
         let timer_visible = self.state.read(cx).ui().timer.visible;
         let timer_panel_enabled = self.state.read(cx).preferences().timer_panel_enabled;
@@ -1768,6 +1810,82 @@ impl Render for MainWindow {
             // behind. Painted last so it sits above both other modals — it
             // must be answered before anything else is usable.
             .when(has_recovery, |d| d.child(self.recovery_prompt.clone()))
+            // ── Recover Previous Version list ───────────────────────────────
+            // Styled like the recovery prompt; a backdrop click or Esc closes it.
+            .when_some(version_list, |d, versions| {
+                d.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .right_0()
+                        .bottom_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .bg(black().opacity(0.55))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _ev, _window, cx| {
+                                this.state.update(cx, |s, cx| {
+                                    s.close_version_list();
+                                    cx.notify();
+                                });
+                            }),
+                        )
+                        .child(
+                            div()
+                                .id("version-list-panel")
+                                .on_mouse_down(MouseButton::Left, |_ev, _window, cx| {
+                                    cx.stop_propagation()
+                                })
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.0))
+                                .p(px(20.0))
+                                .w(px(440.0))
+                                .max_h(px(480.0))
+                                .overflow_y_scroll()
+                                .rounded(px(8.0))
+                                .shadow_lg()
+                                .bg(rgb(p.editor_bg_raised))
+                                .border_1()
+                                .border_color(rgb(p.border))
+                                .text_color(rgb(p.text))
+                                .child(
+                                    div()
+                                        .font_weight(FontWeight::BOLD)
+                                        .pb(px(8.0))
+                                        .child("Recover Previous Version"),
+                                )
+                                .when(versions.is_empty(), |d| {
+                                    d.child(div().text_sm().child("No saved versions yet"))
+                                })
+                                .children(versions.into_iter().enumerate().map(
+                                    |(i, (path, _))| {
+                                        let stamp =
+                                            path.file_stem().unwrap_or_default().to_string_lossy();
+                                        let label = crate::file_safety::version_when(&stamp);
+                                        div()
+                                            .id(("version-row", i))
+                                            .px(px(10.0))
+                                            .py(px(6.0))
+                                            .rounded(px(4.0))
+                                            .text_sm()
+                                            .cursor_pointer()
+                                            .hover(move |s| s.bg(rgb(p.accent_muted)))
+                                            .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                                this.state.update(cx, |s, cx| {
+                                                    s.open_listed_version(&path);
+                                                    cx.notify();
+                                                });
+                                            }))
+                                            .child(label)
+                                    },
+                                )),
+                        ),
+                )
+            })
             // ── Word count panel ────────────────────────────────────────────
             .when(word_count_visible, |d| d.child(self.word_count.clone()))
             // ── Recent messages log ─────────────────────────────────────────

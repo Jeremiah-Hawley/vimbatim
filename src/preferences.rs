@@ -11,6 +11,11 @@ pub struct Preferences {
     pub highlight_color: String,
     pub analytic_color: String,
     pub spellcheck_enabled: bool,
+    /// Idle seconds before a modified file-backed tab is saved; 0 = off.
+    pub autosave_seconds: u32,
+    /// Previous versions kept per file in the app data folder.
+    pub keep_versions: u32,
+    pub reopen_last_session: bool,
     pub speech_folder: String,
     pub send_prefix: String,
     pub read_prefix: String,
@@ -80,6 +85,9 @@ impl Default for Preferences {
             highlight_color: "yellow".into(),
             analytic_color: "0000ff".into(),
             spellcheck_enabled: true,
+            autosave_seconds: 0,
+            keep_versions: 20,
+            reopen_last_session: true,
             speech_folder: String::new(),
             send_prefix: "SEND_".into(),
             read_prefix: "READ_".into(),
@@ -164,6 +172,15 @@ impl Preferences {
         p.highlight_color = string("highlight_color", &p.highlight_color);
         p.analytic_color = string("analytic_color", &p.analytic_color);
         p.spellcheck_enabled = bool("spellcheck", p.spellcheck_enabled);
+        p.autosave_seconds = values
+            .get("autosave_seconds")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(p.autosave_seconds);
+        p.reopen_last_session = bool("reopen_last_session", p.reopen_last_session);
+        p.keep_versions = values
+            .get("keep_versions")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(p.keep_versions);
         p.speech_folder = values.get("speech_folder").unwrap_or(&"").to_string();
         p.send_prefix = string("send_prefix", &p.send_prefix);
         p.read_prefix = string("read_prefix", &p.read_prefix);
@@ -284,6 +301,9 @@ impl Preferences {
             ("highlight_color", self.highlight_color.clone()),
             ("analytic_color", self.analytic_color.clone()),
             ("spellcheck", self.spellcheck_enabled.to_string()),
+            ("autosave_seconds", self.autosave_seconds.to_string()),
+            ("keep_versions", self.keep_versions.to_string()),
+            ("reopen_last_session", self.reopen_last_session.to_string()),
             ("speech_folder", self.speech_folder.clone()),
             ("send_prefix", self.send_prefix.clone()),
             ("read_prefix", self.read_prefix.clone()),
@@ -500,6 +520,51 @@ mod tests {
         p.f9_applies_emphasis = true;
         p.save(&path).unwrap();
         assert!(Preferences::load(&path).unwrap().f9_applies_emphasis);
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn autosave_seconds_defaults_and_round_trips() {
+        let path = std::env::temp_dir().join(format!(
+            "vimbatim-pref-{}-autosave_seconds.conf",
+            std::process::id()
+        ));
+        std::fs::write(&path, "").unwrap();
+        let mut p = Preferences::load(&path).unwrap();
+        assert_eq!(p.autosave_seconds, 0);
+        p.autosave_seconds = 30;
+        p.save(&path).unwrap();
+        assert_eq!(Preferences::load(&path).unwrap().autosave_seconds, 30);
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn keep_versions_defaults_and_round_trips() {
+        let path = std::env::temp_dir().join(format!(
+            "vimbatim-pref-{}-keep_versions.conf",
+            std::process::id()
+        ));
+        std::fs::write(&path, "").unwrap();
+        let mut p = Preferences::load(&path).unwrap();
+        assert_eq!(p.keep_versions, 20);
+        p.keep_versions = 5;
+        p.save(&path).unwrap();
+        assert_eq!(Preferences::load(&path).unwrap().keep_versions, 5);
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn reopen_last_session_defaults_and_round_trips() {
+        let path = std::env::temp_dir().join(format!(
+            "vimbatim-pref-{}-reopen_last_session.conf",
+            std::process::id()
+        ));
+        std::fs::write(&path, "").unwrap();
+        let mut p = Preferences::load(&path).unwrap();
+        assert!(p.reopen_last_session);
+        p.reopen_last_session = false;
+        p.save(&path).unwrap();
+        assert!(!Preferences::load(&path).unwrap().reopen_last_session);
         std::fs::remove_file(&path).ok();
     }
 }

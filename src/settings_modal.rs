@@ -41,6 +41,10 @@ const DASH_CHOICES: [(&str, &str); 5] = [
     ("en_spaced", " \u{2013} "),
 ];
 
+/// Autosave choices: `(seconds idle, label)`; 0 is off.
+const AUTOSAVE_CHOICES: [(u32, &str); 4] =
+    [(0, "Off"), (30, "30 s"), (60, "1 min"), (300, "5 min")];
+
 /// Underline colors offered for spellcheck, as `(settings.conf value, swatch
 /// hex)`. The names are Word highlight-color names, which is what
 /// `text_editor::highlight_color_hex` resolves at paint time — so what's
@@ -569,6 +573,14 @@ impl SettingsModal {
         cx.notify();
     }
 
+    fn toggle_reopen_last_session(&mut self, cx: &mut Context<Self>) {
+        self.state.update(cx, |s, cx| {
+            s.toggle_reopen_last_session();
+            cx.notify();
+        });
+        cx.notify();
+    }
+
     fn toggle_spellcheck(&mut self, cx: &mut Context<Self>) {
         self.state.update(cx, |s, cx| {
             s.toggle_spellcheck();
@@ -612,6 +624,14 @@ impl SettingsModal {
     fn toggle_auto_capitalize_tags(&mut self, cx: &mut Context<Self>) {
         self.state.update(cx, |s, cx| {
             s.toggle_auto_capitalize_tags();
+            cx.notify();
+        });
+        cx.notify();
+    }
+
+    fn set_autosave_seconds(&mut self, secs: u32, cx: &mut Context<Self>) {
+        self.state.update(cx, |s, cx| {
+            s.set_autosave_seconds(secs);
             cx.notify();
         });
         cx.notify();

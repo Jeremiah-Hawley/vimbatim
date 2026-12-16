@@ -228,6 +228,12 @@ impl TextEditor {
             cx.notify();
             return;
         }
+        if key == "escape" && self.state.read(cx).ui().version_list.is_some() {
+            self.state
+                .update(cx, |state, _cx| state.close_version_list());
+            cx.notify();
+            return;
+        }
         if key == "escape" && self.state.read(cx).ui().show_message_log {
             self.state
                 .update(cx, |state, _cx| state.toggle_message_log());

@@ -428,6 +428,7 @@ pub(crate) fn make_state(
                 file_path: None,
                 is_saving: false,
                 saving_version: None,
+                disk_stamp: None,
                 document: DocumentBuffer::new(plain_paragraphs(content)),
                 docx_origin: None,
                 pending_format: None,
@@ -457,6 +458,7 @@ pub(crate) fn make_state(
                 similar_ranges: Vec::new(),
                 has_unsupported_blocks: false,
                 opened_detached: false,
+                damaged_path: None,
                 banner_dismissed: false,
                 created_empty: false,
             }],
@@ -497,6 +499,8 @@ pub(crate) fn make_state(
         // A temp file, never the real ~/.vimbatim/settings.conf — see
         // the field's doc comment.
         settings_path: std::env::temp_dir().join("vimbatim_test_settings.conf"),
+        versions_root: std::env::temp_dir()
+            .join(format!("vimbatim_test_versions_{}", std::process::id())),
         user_dictionary: Rc::new(HashSet::new()),
     }
 }
@@ -10807,6 +10811,13 @@ fn bench_diagnostic_undo_memory_growth_per_tab() {
     );
 }
 
+fn fresh_dir(tag: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("vimbatim_fs_{}_{}", std::process::id(), tag));
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
 fn temp_test_dir(test_name: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!(
         "vimbatim_ctx_menu_test_{}_{}",
@@ -14350,4 +14361,246 @@ fn copy_with_an_empty_prefix_refuses_to_overwrite_the_source() {
     s.workspace.tabs[0].file_path = Some("/r/1AC.docx".into());
     s.preferences.send_prefix = String::new();
     assert!(s.prepare_copy(crate::round_files::CopyKind::Send).is_err());
+}
+
+// ── File safety (Phase 6) ─────────────────────────────────────────────
+
+fn conflict_files(dir: &std::path::Path) -> Vec<String> {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.contains("(conflicted copy"))
+        .collect()
+}
+
+#[test]
+fn save_after_external_change_writes_a_conflict_copy() {
+    let dir = fresh_dir("m5_conflict");
+    let path = dir.join("Aff.docx");
+    let mut s = make_state("", 0, None);
+    create_new_docx(&[para_plain("v1")], &path, s.new_doc_style()).unwrap();
+    s.open_file(path.clone());
+    create_new_docx(
+        &[para_plain("changed on disk, and longer")],
+        &path,
+        s.new_doc_style(),
+    )
+    .unwrap();
+    let on_disk = std::fs::read(&path).unwrap();
+    s.insert_char('x');
+    s.save_tab(0).unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), on_disk); // the original is untouched
+    let copies = conflict_files(&dir);
+    assert_eq!(copies.len(), 1);
+    assert_eq!(
+        s.workspace.tabs[0].file_path.as_deref(),
+        Some(dir.join(&copies[0]).as_path())
+    );
+    assert!(s
+        .ui
+        .notifications
+        .last()
+        .unwrap()
+        .message
+        .contains("conflicted copy"));
+}
+
+#[test]
+fn save_after_own_save_is_not_a_conflict() {
+    let dir = fresh_dir("m5_own");
+    let path = dir.join("Aff.docx");
+    let mut s = make_state("", 0, None);
+    create_new_docx(&[para_plain("v1")], &path, s.new_doc_style()).unwrap();
+    s.open_file(path.clone());
+    s.insert_char('x');
+    s.save_tab(0).unwrap();
+    s.insert_char('y');
+    s.save_tab(0).unwrap();
+    assert!(conflict_files(&dir).is_empty());
+    assert_eq!(
+        s.workspace.tabs[0].file_path.as_deref(),
+        Some(path.as_path())
+    );
+}
+
+#[test]
+fn save_refreshes_the_stored_stamp_to_the_written_file() {
+    let dir = fresh_dir("m5_stamp");
+    let path = dir.join("Aff.docx");
+    let mut s = make_state("", 0, None);
+    create_new_docx(&[para_plain("v1")], &path, s.new_doc_style()).unwrap();
+    s.open_file(path.clone());
+    s.insert_char('x');
+    s.save_tab(0).unwrap();
+    assert_eq!(
+        s.workspace.tabs[0].disk_stamp,
+        crate::file_safety::disk_stamp(&path)
+    );
+}
+
+#[test]
+fn save_after_file_deleted_recreates_it() {
+    let dir = fresh_dir("m5_deleted");
+    let path = dir.join("Aff.docx");
+    let mut s = make_state("", 0, None);
+    create_new_docx(&[para_plain("v1")], &path, s.new_doc_style()).unwrap();
+    s.open_file(path.clone());
+    std::fs::remove_file(&path).unwrap();
+    s.insert_char('x');
+    s.save_tab(0).unwrap();
+    assert!(path.exists());
+    assert!(conflict_files(&dir).is_empty());
+}
+
+#[test]
+fn autosave_due_lists_idle_modified_file_tabs_only() {
+    let mut s = make_state("a", 0, None);
+    s.preferences.autosave_seconds = 30;
+    let id = s.workspace.tabs[0].id;
+    let now = std::time::Instant::now();
+    assert!(s.autosave_due(now).is_empty()); // no path, unmodified
+    s.workspace.tabs[0].file_path = Some("/r/a.docx".into());
+    s.workspace.tabs[0].document.is_modified = true;
+    s.workspace.tabs[0].document.last_edit_at = Some(now - std::time::Duration::from_secs(40));
+    assert_eq!(s.autosave_due(now), [id]);
+    s.workspace.tabs[0].is_saving = true; // a save in flight
+    assert!(s.autosave_due(now).is_empty());
+    s.workspace.tabs[0].is_saving = false;
+    s.preferences.autosave_seconds = 0;
+    assert!(s.autosave_due(now).is_empty());
+}
+
+#[test]
+fn open_version_copy_opens_an_unsaved_tab_with_the_versions_text() {
+    let dir = fresh_dir("m6_open");
+    let version = dir.join("20261215-140300.docx");
+    let mut s = make_state("", 0, None);
+    create_new_docx(&[para_plain("old text")], &version, s.new_doc_style()).unwrap();
+    s.open_version_copy(&version, "Aff.docx");
+    let tab = s.workspace.tabs.last().unwrap();
+    assert!(tab.file_path.is_none());
+    assert_eq!(tab.title, "Aff (version 2026-12-15 14:03)");
+    assert_eq!(tab.document.content(), "old text");
+}
+
+#[test]
+fn save_tab_snapshots_the_file_before_overwriting_it() {
+    let dir = fresh_dir("m6_snap");
+    let path = dir.join("Aff.docx");
+    let mut s = make_state("", 0, None);
+    s.versions_root = dir.join("versions");
+    create_new_docx(&[para_plain("v1")], &path, s.new_doc_style()).unwrap();
+    let before = std::fs::read(&path).unwrap();
+    s.open_file(path.clone());
+    s.insert_char('x');
+    s.save_tab(0).unwrap();
+    let v = crate::file_safety::list_versions(&s.versions_root, &path);
+    assert_eq!(v.len(), 1);
+    assert_eq!(std::fs::read(&v[0].0).unwrap(), before); // the pre-save bytes
+}
+
+#[test]
+fn persist_then_restore_reopens_the_files_and_skips_missing_ones() {
+    let dir = fresh_dir("m2_session");
+    let (a, b) = (dir.join("a.docx"), dir.join("b.docx"));
+    let mut s = make_state("", 0, None);
+    s.settings_path = dir.join("settings.conf");
+    create_new_docx(&[para_plain("A")], &a, s.new_doc_style()).unwrap();
+    create_new_docx(&[para_plain("B")], &b, s.new_doc_style()).unwrap();
+    s.open_file(a.clone());
+    s.open_file(b.clone());
+    s.persist_session();
+    std::fs::remove_file(&a).unwrap(); // a vanished since last time
+
+    let mut fresh = make_state("", 0, None);
+    fresh.settings_path = dir.join("settings.conf");
+    fresh.restore_session();
+    let paths: Vec<_> = fresh
+        .workspace
+        .tabs
+        .iter()
+        .filter_map(|t| t.file_path.clone())
+        .collect();
+    assert_eq!(paths, [b]);
+    assert!(fresh
+        .ui
+        .notifications
+        .last()
+        .unwrap()
+        .message
+        .contains("no longer exist"));
+}
+
+#[test]
+fn restore_with_no_session_file_does_nothing() {
+    let dir = fresh_dir("m2_none");
+    let mut s = make_state("keep", 0, None);
+    s.settings_path = dir.join("settings.conf");
+    s.restore_session();
+    assert_eq!(s.workspace.tabs.len(), 1);
+    assert!(s.ui.notifications.is_empty());
+}
+
+#[test]
+fn damaged_file_offers_a_repaired_copy_and_never_touches_the_original() {
+    let dir = fresh_dir("m9_damaged");
+    let path = dir.join("Broken.docx");
+    let bytes = {
+        use std::io::Write;
+        let mut buf = Vec::new();
+        {
+            let mut w = zip::ZipWriter::new(std::io::Cursor::new(&mut buf));
+            w.start_file(
+                "word/document.xml",
+                zip::write::SimpleFileOptions::default(),
+            )
+            .unwrap();
+            w.write_all(b"<w:body><w:p><w:r><w:t>Saved words</w:t></w:r></w:p><w:p><w:r><w:t>cut")
+                .unwrap();
+            w.finish().unwrap();
+        }
+        buf
+    };
+    std::fs::write(&path, &bytes).unwrap();
+    let mut s = make_state("", 0, None);
+    // The parse failure the loader would report for this file:
+    s.complete_open_file(
+        path.clone(),
+        Err(crate::app::error::AppError::DocumentParse("bad xml".into())),
+    );
+    assert_eq!(
+        s.workspace.tabs[0].damaged_path.as_deref(),
+        Some(path.as_path())
+    );
+    s.open_repaired_copy();
+    let tab = s.workspace.tabs.last().unwrap();
+    assert_eq!(tab.title, "Broken (repaired)");
+    assert!(tab.file_path.is_none());
+    assert_eq!(tab.document.content(), "Saved words");
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+}
+
+#[test]
+fn recover_previous_version_lists_versions_for_the_active_file() {
+    let root = fresh_dir("m6_list");
+    let file = root.join("Aff.docx");
+    std::fs::write(&file, b"x").unwrap();
+    crate::file_safety::snapshot_version(&root, &file, "20261215-140001").unwrap();
+    let mut s = make_state("", 0, None);
+    s.versions_root = root;
+    s.workspace.tabs[0].file_path = Some(file);
+    s.show_version_list();
+    assert_eq!(s.ui.version_list.as_ref().unwrap().len(), 1);
+    let mut unsaved = make_state("", 0, None);
+    unsaved.show_version_list();
+    assert!(unsaved.ui.version_list.is_none());
+    assert!(!unsaved.ui.notifications.is_empty()); // "Save the document first"
+}
+
+#[test]
+fn only_a_detached_damaged_tab_can_be_repaired() {
+    let mut s = make_state("", 0, None);
+    assert!(!s.workspace.tabs[0].can_repair());
+    s.workspace.tabs[0].damaged_path = Some("/r/Broken.docx".into());
+    assert!(s.workspace.tabs[0].can_repair());
 }

@@ -288,6 +288,7 @@ pub enum KeybindAction {
     ToggleSidebarMode,
     ToggleAiSidebar,
     ShowRecentMessages,
+    RecoverPreviousVersion,
     Bold,
     Italic,
     Underline,
@@ -386,6 +387,7 @@ impl KeybindAction {
             ToggleSidebarMode,
             ToggleAiSidebar,
             ShowRecentMessages,
+            RecoverPreviousVersion,
             Bold,
             Italic,
             Underline,
@@ -484,6 +486,7 @@ impl KeybindAction {
             ToggleSidebarMode => "Toggle Files/Nav",
             ToggleAiSidebar => "Toggle AI Sidebar",
             ShowRecentMessages => "Show Recent Messages",
+            RecoverPreviousVersion => "Recover Previous Version",
             Bold => "Bold",
             Italic => "Italic",
             Underline => "Underline",
@@ -601,7 +604,9 @@ impl KeybindAction {
             | NextHeading
             | PrevHeading
             | NumberTags => C::Editing,
-            ToggleSidebarMode | ToggleAiSidebar | ShowRecentMessages => C::General,
+            ToggleSidebarMode | ToggleAiSidebar | ShowRecentMessages | RecoverPreviousVersion => {
+                C::General
+            }
             Bold | Italic | Underline | Shrink | ShrinkAll | UnshrinkAll | SmartShrink | Regrow
             | ShrinkPilcrows | PasteCondense | ClearFormatting | UnderlineAcronym
             | UnderlineKey | ToggleUnderlineMode => C::TextFormatting,
@@ -645,6 +650,7 @@ impl KeybindAction {
             ToggleSidebarMode => "toggle_files_nav",
             ToggleAiSidebar => "toggle_ai_sidebar",
             ShowRecentMessages => "show_recent_messages",
+            RecoverPreviousVersion => "recover_previous_version",
             Bold => "bold",
             Italic => "italic",
             Underline => "underline",
@@ -752,7 +758,7 @@ impl KeybindAction {
             // action and its settings row, not a default chord. Rebindable
             // like any other; `defaults()` maps an unbound default to no
             // combos at all.
-            ToggleSidebarMode | ToggleAiSidebar | ShowRecentMessages => {
+            ToggleSidebarMode | ToggleAiSidebar | ShowRecentMessages | RecoverPreviousVersion => {
                 KeyCombo::new(false, false, false, "")
             }
             Bold => KeyCombo::new(true, false, false, "b"),
@@ -1159,6 +1165,7 @@ actions!(
         ToggleSidebarModeAction,
         ToggleAiSidebarAction,
         ShowRecentMessagesAction,
+        RecoverPreviousVersionAction,
         BoldAction,
         ItalicAction,
         UnderlineAction,
@@ -1302,6 +1309,11 @@ pub fn rebuild_keymap(cx: &mut App, keybinds: &Keybinds) {
         ShowRecentMessages,
         ShowRecentMessagesAction,
     ));
+    bindings.extend(bind_all(
+        keybinds,
+        RecoverPreviousVersion,
+        RecoverPreviousVersionAction,
+    ));
     bindings.extend(bind_all(keybinds, Bold, BoldAction));
     bindings.extend(bind_all(keybinds, Italic, ItalicAction));
     bindings.extend(bind_all(keybinds, Underline, UnderlineAction));
@@ -1429,6 +1441,7 @@ pub fn action_for(action: KeybindAction) -> Box<dyn Action> {
         ToggleSidebarMode => Box::new(ToggleSidebarModeAction),
         ToggleAiSidebar => Box::new(ToggleAiSidebarAction),
         ShowRecentMessages => Box::new(ShowRecentMessagesAction),
+        RecoverPreviousVersion => Box::new(RecoverPreviousVersionAction),
         Bold => Box::new(BoldAction),
         Italic => Box::new(ItalicAction),
         Underline => Box::new(UnderlineAction),

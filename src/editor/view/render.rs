@@ -178,6 +178,11 @@ impl Render for TextEditor {
             .tabs
             .get(idx.unwrap_or(usize::MAX))
             .and_then(|t| t.banner_message());
+        let can_repair = state
+            .workspace()
+            .tabs
+            .get(idx.unwrap_or(usize::MAX))
+            .is_some_and(|t| t.can_repair());
         let (cursor_line, cursor_col) = state.pane_cursor_line_col(self.pane);
         // Normalise (anchor, focus) into (min, max) once so per-line lookups
         // below don't each have to re-derive the ordering.
@@ -491,6 +496,25 @@ impl Render for TextEditor {
                         }))
                         .text_sm()
                         .child(message)
+                        .when(can_repair, |d| {
+                            d.child(
+                                div()
+                                    .id("open-repaired-copy")
+                                    .cursor_pointer()
+                                    .px(px(8.0))
+                                    .underline()
+                                    .child("Open repaired copy")
+                                    .on_click(cx.listener(|this, _ev, _window, cx| {
+                                        let pane = this.pane;
+                                        this.state.update(cx, |s, cx| {
+                                            // The button's pane may not hold focus in split view.
+                                            s.focus_pane(pane);
+                                            s.open_repaired_copy();
+                                            cx.notify();
+                                        });
+                                    })),
+                            )
+                        })
                         .child(
                             div()
                                 .id("dismiss-unsupported-banner")

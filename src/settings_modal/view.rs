@@ -166,6 +166,8 @@ impl SettingsModal {
             auto_capitalize_tags,
             page_keys,
             f9_emphasis,
+            autosave_seconds,
+            reopen_last_session,
         ) = {
             let prefs = self.state.read(cx).preferences();
             (
@@ -175,6 +177,8 @@ impl SettingsModal {
                 prefs.auto_capitalize_tags,
                 prefs.page_keys_jump_headings,
                 prefs.f9_applies_emphasis,
+                prefs.autosave_seconds,
+                prefs.reopen_last_session,
             )
         };
         div()
@@ -268,6 +272,42 @@ impl SettingsModal {
                 p,
                 cx.listener(|this, _ev, _window, cx| this.toggle_f9_applies_emphasis(cx)),
             ))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(p.text_muted))
+                            .child("Autosave after idle"),
+                    )
+                    .children(AUTOSAVE_CHOICES.iter().map(|&(secs, label)| {
+                        div()
+                            .id(SharedString::from(format!("autosave-{secs}")))
+                            .px(px(8.0))
+                            .py(px(2.0))
+                            .rounded(px(4.0))
+                            .border_1()
+                            .border_color(rgb(if autosave_seconds == secs {
+                                p.accent
+                            } else {
+                                p.border_subtle
+                            }))
+                            .text_sm()
+                            .text_color(rgb(p.text))
+                            .cursor_pointer()
+                            .child(label)
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _ev, _window, cx| {
+                                    this.set_autosave_seconds(secs, cx)
+                                }),
+                            )
+                    })),
+            )
             .child(self.render_word_list_box(WordListTarget::Acronyms, p, cx))
             .child(div().h(px(1.0)).bg(rgb(p.border_subtle)))
             // ── Typing aids ───────────────────────────────────────────────
@@ -381,6 +421,15 @@ impl SettingsModal {
                 command_palette_enabled,
                 p,
                 cx.listener(|this, _ev, _window, cx| this.toggle_command_palette(cx)),
+            ))
+            .child(div().h(px(1.0)).bg(rgb(p.border_subtle)))
+            .child(Self::toggle_row(
+                "reopen-last-session-toggle",
+                "Reopen Last Session",
+                "On launch, reopens the files that were open when you last used Vimbatim.",
+                reopen_last_session,
+                p,
+                cx.listener(|this, _ev, _window, cx| this.toggle_reopen_last_session(cx)),
             ))
             .child(div().h(px(1.0)).bg(rgb(p.border_subtle)))
             .child(Self::toggle_row(

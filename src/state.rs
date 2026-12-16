@@ -256,6 +256,8 @@ pub struct Tab {
     pub is_saving: bool,
     /// Content version captured by the in-flight save.
     pub saving_version: Option<u64>,
+    /// File's (mtime, length) when opened or last saved by us; see `file_safety::is_conflict`.
+    pub disk_stamp: Option<crate::file_safety::DiskStamp>,
     /// Save-time constants (original ZIP bytes, XML preamble/sectPr) needed
     /// to write `paragraphs` back out as a real .docx. `None` for brand-new
     /// tabs that have never been associated with a real docx file, or for
@@ -279,6 +281,8 @@ pub struct Tab {
     /// every path-less tab is. This is what puts a warning strip on it saying
     /// so, and pointing at Save As.
     pub opened_detached: bool,
+    /// Set with `opened_detached`: the unreadable file, kept so `open_repaired_copy` can salvage its text.
+    pub damaged_path: Option<PathBuf>,
     /// True once the user has dismissed this tab's warning strip. View-level UI
     /// state, same as every other per-tab boolean already in this struct.
     pub banner_dismissed: bool,
@@ -527,6 +531,7 @@ impl Tab {
             file_path: None,
             is_saving: false,
             saving_version: None,
+            disk_stamp: None,
             document: DocumentBuffer::default(),
             docx_origin: None,
             pending_format: None,
@@ -557,6 +562,7 @@ impl Tab {
             similar_ranges: Vec::new(),
             has_unsupported_blocks: false,
             opened_detached: false,
+            damaged_path: None,
             banner_dismissed: false,
             created_empty: false,
         }
@@ -567,6 +573,10 @@ impl Tab {
     /// One slot, not one per condition: a tab that failed to parse has no
     /// origin and therefore no unsupported blocks either, so the two cases are
     /// mutually exclusive by construction.
+    pub fn can_repair(&self) -> bool {
+        self.damaged_path.is_some()
+    }
+
     pub fn banner_message(&self) -> Option<&'static str> {
         if self.banner_dismissed {
             return None;
@@ -603,6 +613,7 @@ impl Tab {
             file_path: Some(path),
             is_saving: false,
             saving_version: None,
+            disk_stamp: None,
             document: DocumentBuffer::default(),
             docx_origin: None,
             pending_format: None,
@@ -633,6 +644,7 @@ impl Tab {
             similar_ranges: Vec::new(),
             has_unsupported_blocks: false,
             opened_detached: false,
+            damaged_path: None,
             banner_dismissed: false,
             created_empty: false,
         }
@@ -883,6 +895,8 @@ pub struct UiState {
     pub brush: Option<crate::document_ops::FormatOp>,
     /// Repair Paragraph Integrity (D7): the bar's card heading and phrase.
     pub repair_integrity: Option<RepairState>,
+    /// Recover Previous Version: the active file's versions, newest first.
+    pub version_list: Option<Vec<(std::path::PathBuf, std::time::SystemTime)>>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -919,6 +933,7 @@ impl Default for UiState {
             pending_keybinds: Vec::new(),
             brush: None,
             repair_integrity: None,
+            version_list: None,
         }
     }
 }
@@ -1010,6 +1025,8 @@ pub struct AppState {
     zoom: f32,
     /// Instance-specific path so tests never write the user's settings.
     settings_path: PathBuf,
+    /// Where pre-save versions live; a field so tests stay out of the real app data folder.
+    pub(crate) versions_root: PathBuf,
     /// Lowercase words; Rc avoids cloning the dictionary on every render.
     user_dictionary: Rc<HashSet<String>>,
 }

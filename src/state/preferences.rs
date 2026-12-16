@@ -34,6 +34,16 @@ impl AppState {
         self.save_flag("spellcheck", self.preferences.spellcheck_enabled);
     }
 
+    pub fn toggle_reopen_last_session(&mut self) {
+        self.preferences.reopen_last_session = !self.preferences.reopen_last_session;
+        self.save_flag("reopen_last_session", self.preferences.reopen_last_session);
+    }
+
+    pub fn set_autosave_seconds(&mut self, secs: u32) {
+        self.preferences.autosave_seconds = secs;
+        self.save_setting("autosave_seconds", &secs.to_string());
+    }
+
     pub fn toggle_f9_applies_emphasis(&mut self) {
         self.preferences.f9_applies_emphasis = !self.preferences.f9_applies_emphasis;
         self.save_flag("f9_applies_emphasis", self.preferences.f9_applies_emphasis);

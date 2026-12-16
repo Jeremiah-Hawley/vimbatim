@@ -28,6 +28,7 @@ mod document_ops;
 mod docx_parser;
 mod editor;
 mod file_explorer;
+mod file_safety;
 mod find_bar;
 mod font_import;
 mod font_import_modal;

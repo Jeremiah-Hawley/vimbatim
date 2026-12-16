@@ -568,6 +568,7 @@ impl AppState {
             custom_theme,
             zoom: 1.0,
             settings_path: settings_path.to_path_buf(),
+            versions_root: crate::recovery::app_data_dir().join("versions"),
             user_dictionary: Rc::new(load_user_dictionary(&user_dictionary_path())),
         }
     }
