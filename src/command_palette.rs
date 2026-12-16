@@ -296,6 +296,7 @@ pub fn registry(timer_panel_enabled: bool) -> Vec<PaletteCommand> {
             AppState::toggle_paragraph_integrity,
         ),
         ("Toggle Pilcrows", AppState::toggle_pilcrows),
+        ("Toggle Card Numbers", AppState::toggle_card_numbers),
     ];
     for (label, run) in toggles {
         out.push(PaletteCommand {

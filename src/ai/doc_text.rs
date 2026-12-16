@@ -16,6 +16,7 @@ fn style(s: CardStyle) -> &'static str {
         CardStyle::Tag => "tag",
         CardStyle::Cite => "cite",
         CardStyle::Analytic => "analytic",
+        CardStyle::Undertag => "undertag",
     }
 }
 fn marks(r: &Run) -> (bool, bool, bool) {

@@ -305,6 +305,9 @@ pub enum KeybindAction {
     Tag,
     Cite,
     Analytic,
+    Undertag,
+    ExtractCard,
+    ExtractUndertag,
     Emphasis,
     Highlight,
     DeleteTags,
@@ -417,6 +420,9 @@ impl KeybindAction {
             Tag,
             Cite,
             Analytic,
+            Undertag,
+            ExtractCard,
+            ExtractUndertag,
             Emphasis,
             Highlight,
             DeleteTags,
@@ -529,6 +535,9 @@ impl KeybindAction {
             Tag => "Tag",
             Cite => "Cite",
             Analytic => "Analytic",
+            Undertag => "Undertag",
+            ExtractCard => "Extract Card",
+            ExtractUndertag => "Extract Undertag",
             Emphasis => "Emphasis",
             Highlight => "Highlight",
             DeleteTags => "Delete Tags",
@@ -656,8 +665,8 @@ impl KeybindAction {
             | InsertPicture | UnderlineAcronym | UnderlineKey | ToggleUnderlineMode => {
                 C::TextFormatting
             }
-            PasteSmart | Condense | Pocket | Hat | Block | Tag | Cite | Analytic | Emphasis
-            | EmphasizeAcronym => C::CardStyles,
+            PasteSmart | Condense | Pocket | Hat | Block | Tag | Cite | Analytic | Undertag
+            | ExtractCard | ExtractUndertag | Emphasis | EmphasizeAcronym => C::CardStyles,
             Highlight | HighlightAcronym | HighlightUnderlined | LockHighlighting
             | TogglePaintbrush => C::Highlighting,
             DeleteTags
@@ -718,6 +727,9 @@ impl KeybindAction {
             Tag => "tag",
             Cite => "cite",
             Analytic => "analytic",
+            Undertag => "undertag",
+            ExtractCard => "extract_card",
+            ExtractUndertag => "extract_undertag",
             Emphasis => "emphasis",
             Highlight => "highlight",
             DeleteTags => "delete_tags",
@@ -844,6 +856,9 @@ impl KeybindAction {
             // Ships unbound — there is no spare function key that isn't
             // already a card style, so the user picks one.
             Analytic => KeyCombo::new(false, false, false, ""),
+            Undertag => KeyCombo::new(true, false, true, "f8"),
+            ExtractCard => KeyCombo::new(false, true, true, "f8"),
+            ExtractUndertag => KeyCombo::new(false, false, false, ""),
             Emphasis => KeyCombo::new(false, false, false, "f10"),
             Highlight => KeyCombo::new(false, false, false, "f11"),
             DeleteTags => KeyCombo::new(false, false, true, "f7"),
@@ -1260,6 +1275,9 @@ actions!(
         TagAction,
         CiteAction,
         AnalyticAction,
+        UndertagAction,
+        ExtractCardAction,
+        ExtractUndertagAction,
         EmphasisAction,
         HighlightAction,
         DeleteTagsAction,
@@ -1421,6 +1439,9 @@ pub fn rebuild_keymap(cx: &mut App, keybinds: &Keybinds) {
     bindings.extend(bind_all(keybinds, Tag, TagAction));
     bindings.extend(bind_all(keybinds, Cite, CiteAction));
     bindings.extend(bind_all(keybinds, Analytic, AnalyticAction));
+    bindings.extend(bind_all(keybinds, Undertag, UndertagAction));
+    bindings.extend(bind_all(keybinds, ExtractCard, ExtractCardAction));
+    bindings.extend(bind_all(keybinds, ExtractUndertag, ExtractUndertagAction));
     bindings.extend(bind_all(keybinds, Emphasis, EmphasisAction));
     bindings.extend(bind_all(keybinds, Highlight, HighlightAction));
     bindings.extend(bind_all(keybinds, DeleteTags, DeleteTagsAction));
@@ -1566,6 +1587,9 @@ pub fn action_for(action: KeybindAction) -> Box<dyn Action> {
         Tag => Box::new(TagAction),
         Cite => Box::new(CiteAction),
         Analytic => Box::new(AnalyticAction),
+        Undertag => Box::new(UndertagAction),
+        ExtractCard => Box::new(ExtractCardAction),
+        ExtractUndertag => Box::new(ExtractUndertagAction),
         Emphasis => Box::new(EmphasisAction),
         Highlight => Box::new(HighlightAction),
         DeleteTags => Box::new(DeleteTagsAction),

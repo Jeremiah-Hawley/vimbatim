@@ -605,6 +605,16 @@ impl Render for TextEditor {
                                 row_height_px,
                                 &body_render_font(this.state.read(cx).effective_body_font()),
                             );
+                            let m = ev.modifiers;
+                            if m.control
+                                && m.shift
+                                && m.alt
+                                && paragraphs.get(line).is_some_and(|p| p.heading != 0)
+                            {
+                                this.card_drag = Some((line, line));
+                                cx.notify();
+                                return;
+                            }
                             let click_count = ev.click_count;
                             let shift_click = ev.modifiers.shift && click_count == 1;
                             this.state.update(cx, |state, cx| {
@@ -779,6 +789,7 @@ impl Render for TextEditor {
                             // the rest of the session; the first move with no button
                             // held proves the pointer is up and clears it.
                             this.scrollbar_pressed.set(false);
+                            this.card_drag = None;
                             return;
                         }
                         // A drag that belongs to something else is not a text
@@ -827,6 +838,11 @@ impl Render for TextEditor {
                             row_height_px,
                             &body_render_font(this.state.read(cx).effective_body_font()),
                         );
+                        if let Some((from, _)) = this.card_drag {
+                            this.card_drag = Some((from, line));
+                            cx.notify();
+                            return;
+                        }
                         this.state.update(cx, |state, cx| {
                             state.extend_selection_to_line_col(line, col);
                             cx.notify();
@@ -842,8 +858,16 @@ impl Render for TextEditor {
                     // to stop it.
                     .on_mouse_up(
                         MouseButton::Left,
-                        cx.listener(|this, _ev, _window, cx| {
+                        cx.listener(|this, ev: &MouseUpEvent, _window, cx| {
                             this.auto_scroller.stop();
+                            if let Some((from, over)) = this.card_drag.take() {
+                                let copy = ev.modifiers.secondary() && !ev.modifiers.alt;
+                                this.state.update(cx, |s, cx| {
+                                    s.drop_heading_on_line(from, over + 1, copy);
+                                    cx.notify();
+                                });
+                                return;
+                            }
                             // Underline Mode / Paintbrush (C3, C6): only a mouse
                             // selection reaches this, never Shift+arrows or vim
                             // visual. ponytail: a drag released outside the editor
@@ -864,6 +888,7 @@ impl Render for TextEditor {
                         MouseButton::Left,
                         cx.listener(|this, _ev, _window, _cx| {
                             this.auto_scroller.stop();
+                            this.card_drag = None;
                             this.scrollbar_pressed.set(false);
                         }),
                     )
@@ -938,6 +963,14 @@ impl Render for TextEditor {
                                     .unwrap_or_default()
                             };
                             let fold_state = self.state.clone();
+                            // Display-only card numbers, recomputed from this
+                            // frame's paragraphs, never stored (Review Focus 5).
+                            let drop_after = self.card_drag.map(|(_, over)| over);
+                            let card_nums = if self.state.read(cx).preferences().card_numbers {
+                                crate::document_ops::card_numbers(&paragraphs)
+                            } else {
+                                Vec::new()
+                            };
                             move |range: std::ops::Range<usize>, _window, _cx| {
                                 let note_label = |r: &crate::document::FootnoteRef| {
                                     let label = match r.kind {
@@ -1091,8 +1124,27 @@ impl Render for TextEditor {
                                             .then(|| {
                                                 let collapsed = folded_headings.contains(&li);
                                                 let state = fold_state.clone();
+                                                // The card number sits in the fold slot
+                                                // and gives way to the marker on hover.
+                                                let number =
+                                                    card_nums.get(li).copied().flatten().map(|n| {
+                                                        div()
+                                                            .absolute()
+                                                            .top_0()
+                                                            .left_0()
+                                                            .size_full()
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_end()
+                                                            .text_color(rgb(p.text_faint))
+                                                            .group_hover(FOLD_ROW_GROUP, |s| {
+                                                                s.text_color(transparent_black())
+                                                            })
+                                                            .child(n.to_string())
+                                                    });
                                                 div()
                                                     .id(ElementId::named_usize("fold-toggle", li))
+                                                    .relative()
                                                     .w(px(12.0 * zoom))
                                                     .ml(px(-12.0 * zoom))
                                                     .flex_none()
@@ -1129,6 +1181,7 @@ impl Render for TextEditor {
                                                         }
                                                     })
                                                     .child(if collapsed { "▶" } else { "▼" })
+                                                    .children(number)
                                                     .into_any_element()
                                             });
 
@@ -1315,6 +1368,11 @@ impl Render for TextEditor {
                                             // Marks this row as the hover group the fold
                                             // marker inside it watches.
                                             .group(FOLD_ROW_GROUP)
+                                            // Card drag: the drop line under the hovered line.
+                                            .when(
+                                                drop_after == Some(li) && row_end == chars.len(),
+                                                |d| d.border_b_2().border_color(rgb(p.accent)),
+                                            )
                                             .child(content_el)
                                             .into_any_element()
                                     })

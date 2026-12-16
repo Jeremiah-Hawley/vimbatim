@@ -1,7 +1,9 @@
 use crate::document::{CardStyle, Paragraph, Run};
 use crate::document_ops::{
-    apply_formatting, heading_at_or_above, is_structural, resolve_position, section_end, FormatOp,
+    apply_formatting, heading_at_or_above, is_structural, paragraphs_in_range, resolve_position,
+    section_end, FormatOp,
 };
+use crate::docx_parser::is_undertag;
 use std::ops::Range;
 
 fn para_start(p: &[Paragraph], idx: usize) -> usize {
@@ -714,6 +716,73 @@ pub fn card_body(p: &[Paragraph], card: usize) -> (String, Vec<(usize, usize, us
     (text, parts)
 }
 
+/// Extract Card: the new card's paragraphs (a copy of the tag, the card's cite
+/// if any, then the selected body) and the index to insert them at.
+pub fn extract_card(
+    p: &[Paragraph],
+    card: usize,
+    sel: (usize, usize),
+) -> Result<(usize, Vec<Paragraph>), String> {
+    if p.get(card).map(|t| t.heading) != Some(4) {
+        return Err("Extract Card needs the cursor in a card".into());
+    }
+    let end = section_end(p, card).ok_or("Extract Card needs the cursor in a card")?;
+    let first = resolve_position(p, sel.0).0;
+    let last = resolve_position(p, sel.1.saturating_sub(1)).0;
+    if !(card < first && first <= last && last < end)
+        || p[first..=last].iter().any(|x| x.heading != 0)
+    {
+        return Err("Select body text inside one card".into());
+    }
+    let mut new_card = vec![p[card].clone()];
+    if let Some(cite) =
+        (card + 1..end).find(|&i| p[i].runs.iter().any(|r| r.style == Some(CardStyle::Cite)))
+    {
+        new_card.push(p[cite].clone());
+    }
+    new_card.extend(paragraphs_in_range(p, sel.0, sel.1));
+    Ok((end, new_card))
+}
+
+/// Extract Undertag: the insert index (after the tag and its existing
+/// undertags) and the new undertag paragraph.
+pub fn extract_undertag(
+    p: &[Paragraph],
+    card: usize,
+    mut runs: Vec<Run>,
+    quotes: bool,
+) -> (usize, Paragraph) {
+    let mut at = card + 1;
+    while at < p.len() && is_undertag(&p[at]) {
+        at += 1;
+    }
+    for r in &mut runs {
+        r.style = Some(CardStyle::Undertag);
+        r.italic = true;
+        r.color = Some("385623".into());
+        r.size = 24;
+        r.font = Some("Times New Roman".into());
+        r.underline = false;
+        r.double_underline = false;
+        r.highlight = false;
+    }
+    if quotes {
+        if let Some(r) = runs.first_mut() {
+            r.text.insert(0, '\u{201C}');
+        }
+        if let Some(r) = runs.last_mut() {
+            r.text.push('\u{201D}');
+        }
+    }
+    (
+        at,
+        Paragraph {
+            runs,
+            ..Default::default()
+        },
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1179,5 +1248,61 @@ mod tests {
         assert_eq!(p[0].runs[0].text, "’a‘ ”b“");
         let mut none = vec![para("plain")];
         assert!(!flip_quotes_in_range(&mut none, 0, 5));
+    }
+
+    fn card() -> Vec<Paragraph> {
+        let mut cite = para("Smith 19");
+        cite.runs[0].style = Some(CardStyle::Cite);
+        vec![
+            hp("T1", 4),
+            cite,
+            para("body-a"),
+            para("body-b"),
+            hp("T2", 4),
+        ]
+    }
+
+    #[test]
+    fn extract_card_copies_tag_cite_and_selected_text_below_the_card() {
+        let p = card();
+        let start = "T1\nSmith 19\nbo".len();
+        let (at, new) = extract_card(&p, 0, (start, start + 3)).unwrap(); // "dy-"
+        assert_eq!(at, 4); // directly below the card, before T2
+        assert_eq!(new[0].runs[0].text, "T1");
+        assert_eq!(new[0].heading, 4);
+        assert_eq!(new[1].runs[0].text, "Smith 19");
+        assert_eq!(new[2].runs[0].text, "dy-");
+    }
+
+    #[test]
+    fn extract_card_refuses_a_selection_across_cards_or_in_the_tag() {
+        let p = card();
+        let into_next = "T1\nSmith 19\nbody-a\nbo".len();
+        assert!(extract_card(&p, 0, (into_next - 2, into_next + 12)).is_err());
+        assert!(extract_card(&p, 0, (0, 2)).is_err()); // inside the tag
+        assert!(extract_card(&p, 1, (4, 6)).is_err()); // not a tag index
+    }
+
+    #[test]
+    fn extract_undertag_goes_below_existing_undertags_and_can_quote() {
+        let mut u = para("first note");
+        u.runs[0].style = Some(CardStyle::Undertag);
+        let p = vec![hp("T1", 4), u, para("body")];
+        let (at, para_) = extract_undertag(
+            &p,
+            0,
+            vec![Run {
+                text: "quote me".into(),
+                underline: true,
+                ..Run::default()
+            }],
+            true,
+        );
+        assert_eq!(at, 2);
+        assert_eq!(para_.runs[0].text, "“quote me”");
+        assert_eq!(para_.runs[0].style, Some(CardStyle::Undertag));
+        assert!(para_.runs[0].italic && !para_.runs[0].underline);
+        let (at, _) = extract_undertag(&[hp("T", 4), para("b")], 0, vec![Run::default()], false);
+        assert_eq!(at, 1);
     }
 }

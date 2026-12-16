@@ -541,6 +541,10 @@ pub struct TextEditor {
     /// Whether the pointer is currently down on the scrollbar — see
     /// `ScrollbarDecoration::pressed`.
     scrollbar_pressed: Rc<Cell<bool>>,
+    /// Card drag on the page (E14): `(heading line, hovered line)` while a
+    /// Ctrl+Shift+Alt mouse-down on a heading is held. The drop lands below
+    /// the hovered line; it copies if Alt is released (Ctrl still held).
+    card_drag: Option<(usize, usize)>,
     /// Counts scroll movements, to re-arm the scrollbar's fade — see
     /// `ScrollbarDecoration::activity`.
     scrollbar_activity: usize,
@@ -702,6 +706,7 @@ impl TextEditor {
             row_cache: None,
             scrollbar_grab: Rc::new(Cell::new(0.0)),
             scrollbar_pressed: Rc::new(Cell::new(false)),
+            card_drag: None,
             scrollbar_activity: 0,
             last_scrollbar_offset_y: None,
             tab_scroll_offsets: std::collections::HashMap::new(),

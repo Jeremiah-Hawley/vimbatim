@@ -3567,3 +3567,159 @@ fn picture_save_refuses_a_package_it_cannot_patch() {
     assert_eq!(std::fs::read(&path).unwrap(), original);
     std::fs::remove_file(&path).ok();
 }
+
+fn undertag_para(text: &str) -> Paragraph {
+    Paragraph {
+        runs: vec![Run {
+            text: text.into(),
+            italic: true,
+            style: Some(CardStyle::Undertag),
+            ..Run::default()
+        }],
+        ..Paragraph::default()
+    }
+}
+
+fn zip_text(path: &Path, name: &str) -> String {
+    let mut z = zip::ZipArchive::new(std::fs::File::open(path).unwrap()).unwrap();
+    let mut s = String::new();
+    std::io::Read::read_to_string(&mut z.by_name(name).unwrap(), &mut s).unwrap();
+    s
+}
+
+#[test]
+fn undertag_round_trips_through_rebuild_and_parse() {
+    let xml = rebuild_document_xml("<w:document>", "", &[undertag_para("see warrant")]);
+    assert!(xml.contains("<w:pStyle w:val=\"Undertag\"/>"), "{xml}");
+    let back = parse_document_xml(&xml, &no_styles(), &no_numbering()).unwrap();
+    assert_eq!(back[0].runs[0].style, Some(CardStyle::Undertag));
+    assert_eq!(back[0].heading, 0); // never a heading, so the nav ignores it
+}
+
+#[test]
+fn cardmirror_analytic_and_undertag_ids_are_read() {
+    let xml = "<w:document><w:body>\
+        <w:p><w:pPr><w:pStyle w:val=\"Analytic\"/></w:pPr><w:r><w:t>a</w:t></w:r></w:p>\
+        <w:p><w:r><w:rPr><w:rStyle w:val=\"UndertagChar\"/></w:rPr><w:t>u</w:t></w:r></w:p>\
+        <w:p><w:r><w:rPr><w:rStyle w:val=\"AnalyticChar\"/></w:rPr><w:t>c</w:t></w:r></w:p>\
+        <w:p><w:pPr><w:pStyle w:val=\"Undertag\"/></w:pPr><w:r><w:t>p</w:t></w:r></w:p>\
+        <w:p><w:r><w:t>plain</w:t></w:r></w:p></w:body></w:document>";
+    let p = parse_document_xml(xml, &no_styles(), &no_numbering()).unwrap();
+    assert_eq!(p[0].runs[0].style, Some(CardStyle::Analytic));
+    assert_eq!(p[1].runs[0].style, Some(CardStyle::Undertag));
+    assert_eq!(p[2].runs[0].style, Some(CardStyle::Analytic));
+    assert_eq!(p[3].runs[0].style, Some(CardStyle::Undertag));
+    assert_eq!(p[4].runs[0].style, None); // paragraph style doesn't leak
+}
+
+#[test]
+fn ensure_styles_inserts_once_and_is_a_noop_when_present() {
+    let base = "<w:styles><w:style w:styleId=\"Normal\"/></w:styles>";
+    let once = ensure_styles(base, &UNDERTAG_STYLE_DEFS);
+    assert_eq!(once.matches("w:styleId=\"Undertag\"").count(), 1);
+    assert_eq!(once.matches("w:styleId=\"UndertagChar\"").count(), 1);
+    assert_eq!(ensure_styles(&once, &UNDERTAG_STYLE_DEFS), once);
+    assert_eq!(
+        ensure_styles("<styles/>", &UNDERTAG_STYLE_DEFS),
+        "<styles/>"
+    );
+}
+
+#[test]
+fn saving_a_document_with_an_undertag_adds_its_styles_once_across_two_saves() {
+    let path = std::env::temp_dir().join(format!("vimbatim-ut-{}.docx", std::process::id()));
+    create_new_docx(&[undertag_para("u")], &path, NewDocStyle::default()).unwrap();
+    let (paras, origin) = parse_docx(&path).unwrap();
+    origin.save(&paras, &path).unwrap();
+    let styles = zip_text(&path, "word/styles.xml");
+    assert_eq!(styles.matches("w:styleId=\"Undertag\"").count(), 1);
+    assert_eq!(styles.matches("w:styleId=\"UndertagChar\"").count(), 1);
+    let (back, _) = parse_docx(&path).unwrap();
+    assert_eq!(back[0].runs[0].style, Some(CardStyle::Undertag));
+    assert_eq!(back[0].runs[0].text, "u");
+    std::fs::remove_file(&path).ok();
+}
+
+/// A Verbatim file (no Undertag style): adding an undertag adds both styles
+/// once, a second save adds nothing, and everything else round-trips.
+#[test]
+fn undertag_added_to_a_verbatim_file_adds_styles_once_and_round_trips() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/verbatim_emphasis_reference.docx");
+    let path = std::env::temp_dir().join(format!("vimbatim-ut2-{}.docx", std::process::id()));
+    std::fs::copy(&src, &path).unwrap();
+    let before = zip_text(&path, "word/styles.xml");
+    assert!(!before.contains("w:styleId=\"Undertag\""));
+    let (mut paras, origin) = parse_docx(&path).unwrap();
+    // As apply_undertag_style leaves it. (A bare one would come back at size
+    // 24: the Undertag style's size seeds runs on read, like any named style.)
+    let mut u = undertag_para("note");
+    u.runs[0].size = 24;
+    u.runs[0].color = Some("385623".into());
+    u.runs[0].font = Some("Times New Roman".into());
+    paras.push(u);
+    origin.save(&paras, &path).unwrap();
+    let (back, origin) = parse_docx(&path).unwrap();
+    assert_eq!(back, paras);
+    origin.save(&back, &path).unwrap();
+    let after = zip_text(&path, "word/styles.xml");
+    assert_eq!(after.matches("w:styleId=\"Undertag\"").count(), 1);
+    assert_eq!(after.matches("w:styleId=\"UndertagChar\"").count(), 1);
+    // Only the two definitions were added, right before the close tag.
+    let defs: String = UNDERTAG_STYLE_DEFS.iter().map(|(_, x)| *x).collect();
+    assert_eq!(
+        after,
+        before.replace("</w:styles>", &format!("{defs}</w:styles>"))
+    );
+    assert_eq!(parse_docx(&path).unwrap().0, paras);
+    std::fs::remove_file(&path).ok();
+}
+
+/// A file whose styles.xml already defines Undertag (CardMirror, Advanced
+/// Verbatim) keeps its own definition untouched: no duplicate.
+#[test]
+fn undertag_in_a_file_that_already_defines_it_adds_no_duplicate() {
+    let path = std::env::temp_dir().join(format!("vimbatim-ut3-{}.docx", std::process::id()));
+    let styles = "<w:styles><w:style w:type=\"paragraph\" w:styleId=\"Undertag\"><w:name w:val=\"Undertag\"/></w:style>\
+        <w:style w:type=\"character\" w:styleId=\"UndertagChar\"><w:name w:val=\"Undertag Char\"/></w:style></w:styles>";
+    std::fs::write(
+        &path,
+        zip_with(&[
+            ("word/document.xml", b"<w:document><w:body><w:p><w:pPr><w:pStyle w:val=\"Undertag\"/></w:pPr><w:r><w:t>u</w:t></w:r></w:p></w:body></w:document>"),
+            ("word/styles.xml", styles.as_bytes()),
+        ]),
+    )
+    .unwrap();
+    let (paras, origin) = parse_docx(&path).unwrap();
+    assert_eq!(paras[0].runs[0].style, Some(CardStyle::Undertag));
+    origin.save(&paras, &path).unwrap();
+    assert_eq!(zip_text(&path, "word/styles.xml"), styles);
+    assert_eq!(parse_docx(&path).unwrap().0, paras);
+    std::fs::remove_file(&path).ok();
+}
+
+/// Review Focus 1: a document with no undertag leaves styles.xml byte-identical.
+#[test]
+fn saving_without_an_undertag_leaves_styles_untouched() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/verbatim_emphasis_reference.docx");
+    let path = std::env::temp_dir().join(format!("vimbatim-ut4-{}.docx", std::process::id()));
+    std::fs::copy(&src, &path).unwrap();
+    let before = zip_text(&path, "word/styles.xml");
+    let (paras, origin) = parse_docx(&path).unwrap();
+    origin.save(&paras, &path).unwrap();
+    assert_eq!(zip_text(&path, "word/styles.xml"), before);
+    std::fs::remove_file(&path).ok();
+}
+
+/// A list-item undertag keeps its single ListParagraph pStyle.
+#[test]
+fn undertag_list_item_writes_one_pstyle() {
+    let mut p = undertag_para("x");
+    p.list = Some(ListItem {
+        kind: ListKind::BulletSolid,
+        level: 0,
+    });
+    let xml = rebuild_document_xml("<w:document>", "", &[p]);
+    assert_eq!(xml.matches("<w:pStyle").count(), 1, "{xml}");
+}

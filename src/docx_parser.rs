@@ -100,6 +100,7 @@ impl DocxOrigin {
         let numbering_xml = build_numbering_xml(paragraphs);
         write_docx(
             &self.raw_zip,
+            paragraphs,
             &new_xml,
             numbering_xml.as_deref(),
             &media,
@@ -362,6 +363,7 @@ fn tmp_write_path(path: &Path) -> PathBuf {
 
 fn write_docx(
     raw_zip: &[u8],
+    paragraphs: &[Paragraph],
     new_xml: &str,
     numbering_xml: Option<&str>,
     media: &[NewPart],
@@ -398,6 +400,12 @@ fn write_docx(
     let mut writer = ZipWriter::new(tmp_file);
 
     let mut wrote_numbering = false;
+    // ponytail: a package with no styles.xml gets none; the runs' direct
+    // formatting still carries the look. Add the part if that file type shows up.
+    let uses_undertag = paragraphs
+        .iter()
+        .flat_map(|p| &p.runs)
+        .any(|r| r.style == Some(CardStyle::Undertag));
     for i in 0..archive.len() {
         let file = archive.by_index_raw(i)?;
         let name = file.name().to_string();
@@ -450,6 +458,20 @@ fn write_docx(
                 let content = rels_with_media(&content, media);
                 writer.start_file(&name, SimpleFileOptions::default())?;
                 writer.write_all(content.as_bytes())?;
+            }
+            // Undertag's style definitions go in only when a run uses it, so a
+            // file without one keeps its styles.xml byte-identical.
+            "word/styles.xml" if uses_undertag => {
+                drop(file);
+                let mut bytes = Vec::new();
+                std::io::Read::read_to_end(&mut archive.by_index(i)?, &mut bytes)?;
+                // A styles part that isn't UTF-8 is copied as it was.
+                let bytes = match String::from_utf8(bytes) {
+                    Ok(xml) => ensure_styles(&xml, &UNDERTAG_STYLE_DEFS).into_bytes(),
+                    Err(e) => e.into_bytes(),
+                };
+                writer.start_file(&name, SimpleFileOptions::default())?;
+                writer.write_all(&bytes)?;
             }
             _ => {
                 writer.raw_copy_file(file)?;
@@ -982,6 +1004,9 @@ fn parse_document_xml(
     // style has no entry in `styles` (e.g. a plain "heading1" that isn't
     // also a named style with its own formatting).
     let mut current_style_defaults: Option<StyleDefaults> = None;
+    // The card style a `<w:pStyle>` of `Undertag` or `Analytic` (CardMirror's
+    // paragraph ids) gives every run of the paragraph with no marker of its own.
+    let mut para_style: Option<CardStyle> = None;
     // Byte offset (into the original `xml: &str`) right after the current
     // paragraph's opening `<w:p...>` tag - captured the moment Event::Start
     // for "w:p" fires, since reader.buffer_position() at that instant is
@@ -1057,6 +1082,7 @@ fn parse_document_xml(
                             unsupported_xml: None,
                         });
                         para_has_box_border = false;
+                        para_style = None;
                         current_style_defaults = None;
                         para_has_unsupported_content = false;
                         current_para_num_id = None;
@@ -1071,7 +1097,7 @@ fn parse_document_xml(
                     }
                     b"w:pStyle" if in_ppr => {
                         if let Some(para) = current_para.as_mut() {
-                            apply_para_style(e, para);
+                            para_style = apply_para_style(e, para);
                             current_style_defaults = apply_paragraph_style_defaults(
                                 e,
                                 para,
@@ -1175,7 +1201,7 @@ fn parse_document_xml(
                     }
                     b"w:pStyle" if in_ppr => {
                         if let Some(para) = current_para.as_mut() {
-                            apply_para_style(e, para);
+                            para_style = apply_para_style(e, para);
                             current_style_defaults = apply_paragraph_style_defaults(
                                 e,
                                 para,
@@ -1304,7 +1330,9 @@ fn parse_document_xml(
                             // from bold + font size — the accuracy win the
                             // marker exists for. Runs that already carry a
                             // marker (a document this app saved) keep it.
-                            if let Some(style) = CardStyle::from_heading(para.heading) {
+                            if let Some(style) =
+                                CardStyle::from_heading(para.heading).or(para_style)
+                            {
                                 for run in &mut para.runs {
                                     // Every run in the line, whitespace
                                     // included — `apply_card_style` marks the
@@ -1428,8 +1456,9 @@ fn apply_paragraph_style_defaults(
 }
 
 /// Applies a `<w:pStyle>` element's attributes to `para`, setting
-/// `para.heading` when the style name starts with "heading".
-fn apply_para_style(e: &BytesStart, para: &mut Paragraph) {
+/// `para.heading` when the style name starts with "heading". Returns the card
+/// style CardMirror's `Undertag` / `Analytic` paragraph ids stand for.
+fn apply_para_style(e: &BytesStart, para: &mut Paragraph) -> Option<CardStyle> {
     /*
      * Word uses the `w:val` attribute to carry the style name (e.g.,
      * "Heading1", "heading2").  We lower-case before matching because
@@ -1444,8 +1473,14 @@ fn apply_para_style(e: &BytesStart, para: &mut Paragraph) {
                     para.heading = n as u8;
                 }
             }
+            match attr.value.as_ref() {
+                b"Undertag" => return Some(CardStyle::Undertag),
+                b"Analytic" => return Some(CardStyle::Analytic),
+                _ => {}
+            }
         }
     }
+    None
 }
 
 /// Applies a `<w:jc>` element's `w:val` attribute to `para.alignment`. Word's
@@ -2270,6 +2305,11 @@ fn rebuild_document_xml_with(
             // the Navigation pane.
             ppr.push_str(&format!("<w:pStyle w:val=\"Heading{}\"/>", para.heading));
         }
+        // ponytail: a list item keeps its ListParagraph pStyle (only one is
+        // allowed); its undertag look still comes from the runs' UndertagChar.
+        else if para.list.is_none() && is_undertag(para) {
+            ppr.push_str("<w:pStyle w:val=\"Undertag\"/>");
+        }
         match para.alignment {
             Alignment::Center => ppr.push_str("<w:jc w:val=\"center\"/>"),
             Alignment::Right => ppr.push_str("<w:jc w:val=\"right\"/>"),
@@ -2505,7 +2545,7 @@ pub fn create_new_docx(
     // does for numbering (`wrote_numbering`), so a style applied *after*
     // creation would have no part to ever land in if this were conditional
     // — see `build_new_doc_styles_xml`'s own doc comment.
-    let styles_xml = build_new_doc_styles_xml(style);
+    let styles_xml = ensure_styles(&build_new_doc_styles_xml(style), &UNDERTAG_STYLE_DEFS);
 
     let tmp_path = tmp_write_path(path);
     let tmp_file = std::fs::File::create(&tmp_path)?;
@@ -2618,6 +2658,44 @@ xmlns:vt=\"http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes\
     writer.finish()?;
     std::fs::rename(&tmp_path, path)?;
     Ok(())
+}
+
+/// Undertag's paragraph and character style definitions, copied from
+/// CardMirror's `src/ooxml/styles.ts`. Written into `styles.xml` when missing.
+pub const UNDERTAG_STYLE_DEFS: [(&str, &str); 2] = [
+    (
+        "Undertag",
+        r#"<w:style w:type="paragraph" w:customStyle="1" w:styleId="Undertag"><w:name w:val="Undertag"/><w:basedOn w:val="Normal"/><w:link w:val="UndertagChar"/><w:uiPriority w:val="5"/><w:qFormat/><w:pPr><w:spacing w:after="0"/></w:pPr><w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman"/><w:i/><w:iCs/><w:color w:val="385623"/><w:sz w:val="24"/></w:rPr></w:style>"#,
+    ),
+    (
+        "UndertagChar",
+        r#"<w:style w:type="character" w:customStyle="1" w:styleId="UndertagChar"><w:name w:val="Undertag Char"/><w:basedOn w:val="DefaultParagraphFont"/><w:link w:val="Undertag"/><w:uiPriority w:val="5"/><w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman"/><w:i/><w:iCs/><w:color w:val="385623"/><w:sz w:val="24"/></w:rPr></w:style>"#,
+    ),
+];
+
+/// Inserts each `(style_id, xml)` before `</w:styles>` when its id is absent.
+// ponytail: plain substring check for the id, no XML parse; fine for the ids we write.
+pub fn ensure_styles(styles_xml: &str, defs: &[(&str, &str)]) -> String {
+    let Some(close) = styles_xml.find("</w:styles>") else {
+        return styles_xml.to_string();
+    };
+    let missing: String = defs
+        .iter()
+        .filter(|(id, _)| !styles_xml.contains(&format!("w:styleId=\"{id}\"")))
+        .map(|(_, xml)| *xml)
+        .collect();
+    format!(
+        "{}{}{}",
+        &styles_xml[..close],
+        missing,
+        &styles_xml[close..]
+    )
+}
+
+/// True when the paragraph has text and all of its text is Undertag.
+pub fn is_undertag(p: &Paragraph) -> bool {
+    let mut texted = p.runs.iter().filter(|r| !r.text.is_empty()).peekable();
+    texted.peek().is_some() && texted.all(|r| r.style == Some(CardStyle::Undertag))
 }
 
 /// Escapes the three XML-significant characters in text content:

@@ -168,6 +168,8 @@ impl SettingsModal {
             f9_emphasis,
             autosave_seconds,
             reopen_last_session,
+            card_numbers,
+            extract_undertag_quotes,
         ) = {
             let prefs = self.state.read(cx).preferences();
             (
@@ -179,6 +181,8 @@ impl SettingsModal {
                 prefs.f9_applies_emphasis,
                 prefs.autosave_seconds,
                 prefs.reopen_last_session,
+                prefs.card_numbers,
+                prefs.extract_undertag_quotes,
             )
         };
         div()
@@ -440,6 +444,24 @@ impl SettingsModal {
                 nav_fold_buttons,
                 p,
                 cx.listener(|this, _ev, _window, cx| this.toggle_nav_fold_buttons(cx)),
+            ))
+            .child(div().h(px(1.0)).bg(rgb(p.border_subtle)))
+            .child(Self::toggle_row(
+                "card-numbers-toggle",
+                "Card Numbers",
+                "Numbers the tags 1, 2, 3 within each block, in the editor gutter and the Navigation sidebar. Display only: never saved into the file.",
+                card_numbers,
+                p,
+                cx.listener(|this, _ev, _window, cx| this.toggle_card_numbers(cx)),
+            ))
+            .child(div().h(px(1.0)).bg(rgb(p.border_subtle)))
+            .child(Self::toggle_row(
+                "extract-undertag-quotes-toggle",
+                "Quote Extracted Undertags",
+                "Extract Undertag wraps the copied text in curly quotes.",
+                extract_undertag_quotes,
+                p,
+                cx.listener(|this, _ev, _window, cx| this.toggle_extract_undertag_quotes(cx)),
             ))
             .child(div().h(px(1.0)).bg(rgb(p.border_subtle)))
             // ── Spreading rate ────────────────────────────────────────────

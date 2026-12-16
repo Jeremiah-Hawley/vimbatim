@@ -25,25 +25,25 @@ use crate::keybinds::{
     BlockAction, BoldAction, CiteAction, ClearDropzoneAction, ClearFormattingAction,
     CloseTabAction, CommandPaletteAction, CondenseAction, CopyAction, CopyPreviousCiteAction,
     CopyRichTextAction, CreateReferenceAction, CutAction, DeleteHeadingAction, DeleteTagsAction,
-    DropMarkerAction, EmphasisAction, EmphasizeAcronymAction, ExpandQuickCardAction, FindAction,
-    FindReplaceAction, HatAction, HighlightAcronymAction, HighlightAction,
-    HighlightUnderlinedAction, InsertPictureAction, ItalicAction, LockHighlightingAction,
-    ManageQuickCardsAction, MarkSpeechDocAction, MoveSectionToBottomAction, NewFileAction,
-    NewSpeechDocAction, NewTabAction, NextBlockAction, NextHatAction, NextHeadingAction,
-    NextPocketAction, NextTabAction, NextTagAction, NumberTagsAction, OpenFileAction,
-    OpenFolderAction, OpenStatsAction, PasteAction, PasteCondenseAction, PasteSmartAction,
-    PasteWithoutFormattingAction, PocketAction, PopOutTimerAction, PrevBlockAction, PrevHatAction,
-    PrevHeadingAction, PrevPocketAction, PrevTabAction, PrevTagAction, ReadModeKey,
-    RecoverPreviousVersionAction, RedoAction, RefreshFileTreeAction, RegrowAction,
-    ReopenClosedTabAction, RepairParagraphIntegrityAction, SaveAction, SaveAsAction,
-    SaveMarkedCardsAction, SaveReadDocAction, SaveSendDocAction, SelectAllAction,
-    SelectSimilarFormattingAction, SendToDropzoneAction, SendToSpeechAction, SendToSpeechEndAction,
-    ShowRecentMessagesAction, ShrinkAction, ShrinkAllAction, ShrinkPilcrowsAction,
-    SmartShrinkAction, StartTimerAction, SubscriptAction, SuperscriptAction,
+    DropMarkerAction, EmphasisAction, EmphasizeAcronymAction, ExpandQuickCardAction,
+    ExtractCardAction, ExtractUndertagAction, FindAction, FindReplaceAction, HatAction,
+    HighlightAcronymAction, HighlightAction, HighlightUnderlinedAction, InsertPictureAction,
+    ItalicAction, LockHighlightingAction, ManageQuickCardsAction, MarkSpeechDocAction,
+    MoveSectionToBottomAction, NewFileAction, NewSpeechDocAction, NewTabAction, NextBlockAction,
+    NextHatAction, NextHeadingAction, NextPocketAction, NextTabAction, NextTagAction,
+    NumberTagsAction, OpenFileAction, OpenFolderAction, OpenStatsAction, PasteAction,
+    PasteCondenseAction, PasteSmartAction, PasteWithoutFormattingAction, PocketAction,
+    PopOutTimerAction, PrevBlockAction, PrevHatAction, PrevHeadingAction, PrevPocketAction,
+    PrevTabAction, PrevTagAction, ReadModeKey, RecoverPreviousVersionAction, RedoAction,
+    RefreshFileTreeAction, RegrowAction, ReopenClosedTabAction, RepairParagraphIntegrityAction,
+    SaveAction, SaveAsAction, SaveMarkedCardsAction, SaveReadDocAction, SaveSendDocAction,
+    SelectAllAction, SelectSimilarFormattingAction, SendToDropzoneAction, SendToSpeechAction,
+    SendToSpeechEndAction, ShowRecentMessagesAction, ShrinkAction, ShrinkAllAction,
+    ShrinkPilcrowsAction, SmartShrinkAction, StartTimerAction, SubscriptAction, SuperscriptAction,
     SwitchActivePaneAction, TagAction, TogglePaintbrushAction, ToggleReadModeAction,
     ToggleSettingsAction, ToggleSidebarAction, ToggleSidebarModeAction, ToggleUnderlineModeAction,
-    UnderlineAcronymAction, UnderlineAction, UnderlineKeyAction, UndoAction, UnshrinkAllAction,
-    WikifiAction, ZoomInAction, ZoomOutAction, ZoomResetAction,
+    UnderlineAcronymAction, UnderlineAction, UnderlineKeyAction, UndertagAction, UndoAction,
+    UnshrinkAllAction, WikifiAction, ZoomInAction, ZoomOutAction, ZoomResetAction,
 };
 use crate::recovery_prompt::RecoveryPrompt;
 use crate::settings_modal::SettingsModal;
@@ -1190,6 +1190,14 @@ impl MainWindow {
         });
 
         let s = state.clone();
+        cx.on_action(move |_: &UndertagAction, cx| {
+            s.update(cx, |st, cx| {
+                st.apply_undertag_style();
+                cx.notify();
+            });
+        });
+
+        let s = state.clone();
         cx.on_action(move |_: &AnalyticAction, cx| {
             s.update(cx, |st, cx| {
                 st.dispatch(crate::app::command::AppCommand::ApplyAnalyticStyle);
@@ -1384,6 +1392,21 @@ impl MainWindow {
         cx.on_action(move |_: &NumberTagsAction, cx| {
             s.update(cx, |st, cx| {
                 st.number_tags();
+                cx.notify();
+            });
+        });
+
+        let s = state.clone();
+        cx.on_action(move |_: &ExtractCardAction, cx| {
+            s.update(cx, |st, cx| {
+                st.extract_card();
+                cx.notify();
+            });
+        });
+        let s = state.clone();
+        cx.on_action(move |_: &ExtractUndertagAction, cx| {
+            s.update(cx, |st, cx| {
+                st.extract_undertag();
                 cx.notify();
             });
         });

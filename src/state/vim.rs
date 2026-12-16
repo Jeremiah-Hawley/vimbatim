@@ -814,6 +814,78 @@ impl AppState {
         self.push_notification(crate::state::NotificationSeverity::Info, msg.into());
     }
 
+    /// Nav multi-select Delete: removes every section in `headings` (overlaps
+    /// merged first) as one undo step, keeping at least one paragraph.
+    pub fn delete_sections(&mut self, headings: &[usize]) {
+        let Some(tab) = self.workspace.tabs.get(self.workspace.active_tab) else {
+            return;
+        };
+        let ranges =
+            crate::document_ops::merged_section_ranges(tab.document.paragraphs(), headings);
+        if ranges.is_empty() {
+            return;
+        }
+        self.push_undo_snapshot();
+        let tab = &mut self.workspace.tabs[self.workspace.active_tab];
+        tab.document.edit_structure(|p| {
+            for r in ranges.iter().rev() {
+                p.drain(r.clone());
+            }
+            if p.is_empty() {
+                p.push(crate::document_ops::plain_blank_paragraph());
+            }
+        });
+        tab.document.is_modified = true;
+        tab.cursor = tab.cursor.min(tab.document.content().len());
+        tab.selection = None;
+        // The paragraph count changed, so fold indices are stale.
+        tab.folded_headings.clear();
+        tab.fold_version += 1;
+    }
+
+    /// `(plain text, rich metadata)` for the sections in `headings`, in document order.
+    pub fn copy_sections(&self, headings: &[usize]) -> Option<(String, String)> {
+        let paras = self
+            .workspace
+            .tabs
+            .get(self.workspace.active_tab)?
+            .document
+            .paragraphs();
+        let ranges = crate::document_ops::merged_section_ranges(paras, headings);
+        if ranges.is_empty() {
+            return None;
+        }
+        let all: Vec<_> = ranges.into_iter().flat_map(|r| paras[r].to_vec()).collect();
+        Some(super::editing::clipboard_text(&all))
+    }
+
+    /// Nav multi-select "Alphabetize N headings": one undo step, none when unchanged.
+    pub fn alphabetize_sections_at(&mut self, headings: &[usize]) {
+        let Some(tab) = self.workspace.tabs.get(self.workspace.active_tab) else {
+            return;
+        };
+        let mut sorted = tab.document.paragraphs().to_vec();
+        if !crate::document_ops::alphabetize_selected(&mut sorted, headings) {
+            return;
+        }
+        self.push_undo_snapshot();
+        let tab = &mut self.workspace.tabs[self.workspace.active_tab];
+        tab.document.edit_structure(|p| *p = sorted);
+        tab.document.is_modified = true;
+        tab.selection = None;
+        tab.folded_headings.clear();
+        tab.fold_version += 1;
+    }
+
+    /// Drop a heading's section on a page line: the nav's copy or move.
+    pub fn drop_heading_on_line(&mut self, from_line: usize, to_line: usize, copy: bool) -> bool {
+        if copy {
+            self.copy_heading_section(from_line, to_line).is_some()
+        } else {
+            self.move_heading_section(from_line, to_line).is_some()
+        }
+    }
+
     /// Index of the heading at or above the cursor's paragraph (R5).
     pub fn cursor_heading(&self) -> Option<usize> {
         let tab = self.workspace.tabs.get(self.workspace.active_tab)?;

@@ -95,6 +95,19 @@ impl AppState {
         self.save_setting("custom_dash", value);
     }
 
+    pub fn toggle_card_numbers(&mut self) {
+        self.preferences.card_numbers = !self.preferences.card_numbers;
+        self.save_flag("card_numbers", self.preferences.card_numbers);
+    }
+
+    pub fn toggle_extract_undertag_quotes(&mut self) {
+        self.preferences.extract_undertag_quotes = !self.preferences.extract_undertag_quotes;
+        self.save_flag(
+            "extract_undertag_quotes",
+            self.preferences.extract_undertag_quotes,
+        );
+    }
+
     pub fn toggle_nav_fold_buttons(&mut self) {
         self.preferences.nav_fold_buttons = !self.preferences.nav_fold_buttons;
         self.save_flag("nav_fold_buttons", self.preferences.nav_fold_buttons);

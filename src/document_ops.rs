@@ -1278,6 +1278,68 @@ pub fn alphabetize_sections(p: &mut Vec<Paragraph>, first: usize, last: usize) -
     true
 }
 
+/// Card numbers: every heading 4 counts 1, 2, 3, restarting after heading 1-3.
+pub fn card_numbers(p: &[Paragraph]) -> Vec<Option<u32>> {
+    let mut n = 0;
+    p.iter()
+        .map(|para| match para.heading {
+            1..=3 => {
+                n = 0;
+                None
+            }
+            4 => {
+                n += 1;
+                Some(n)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Section ranges for the given heading indices (non-headings skipped),
+/// sorted, with overlapping ranges merged (touching siblings stay separate,
+/// so adjacent sections can still swap slots).
+pub fn merged_section_ranges(p: &[Paragraph], headings: &[usize]) -> Vec<std::ops::Range<usize>> {
+    let mut ranges: Vec<std::ops::Range<usize>> = headings
+        .iter()
+        .filter_map(|&h| Some(h..section_end(p, h)?))
+        .collect();
+    ranges.sort_by_key(|r| r.start);
+    let mut out: Vec<std::ops::Range<usize>> = Vec::new();
+    for r in ranges {
+        match out.last_mut() {
+            Some(last) if r.start < last.end => last.end = last.end.max(r.end),
+            _ => out.push(r),
+        }
+    }
+    out
+}
+
+/// Sorts the sections of `merged_section_ranges(p, headings)` by heading text
+/// (stable) into the same slots. Returns false if there are fewer than 2
+/// sections, their levels differ, or the order is unchanged.
+pub fn alphabetize_selected(p: &mut Vec<Paragraph>, headings: &[usize]) -> bool {
+    let ranges = merged_section_ranges(p, headings);
+    if ranges.len() < 2 {
+        return false;
+    }
+    let level = p[ranges[0].start].heading;
+    if ranges.iter().any(|r| p[r.start].heading != level) {
+        return false;
+    }
+    let mut order: Vec<usize> = (0..ranges.len()).collect();
+    order.sort_by(|&a, &b| natural_cmp(&plain(&p[ranges[a].start]), &plain(&p[ranges[b].start])));
+    if order.iter().enumerate().all(|(i, &k)| i == k) {
+        return false;
+    }
+    let secs: Vec<Vec<Paragraph>> = ranges.iter().map(|r| p[r.clone()].to_vec()).collect();
+    // Back to front, so earlier slot indices stay valid after each splice.
+    for (i, r) in ranges.iter().enumerate().rev() {
+        p.splice(r.clone(), secs[order[i]].iter().cloned());
+    }
+    true
+}
+
 fn text_of(p: &Paragraph) -> String {
     p.runs.iter().map(|r| r.text.as_str()).collect()
 }
@@ -2634,6 +2696,32 @@ mod tests {
         );
     }
 
+    #[test]
+    fn card_numbers_restart_at_every_pocket_hat_or_block() {
+        // B, T, T, H, T, B, T
+        let p = vec![
+            hp("B", 3),
+            hp("t", 4),
+            hp("t", 4),
+            hp("H", 2),
+            hp("t", 4),
+            hp("B", 3),
+            hp("t", 4),
+        ];
+        assert_eq!(
+            card_numbers(&p),
+            [None, Some(1), Some(2), None, Some(1), None, Some(1)]
+        );
+    }
+
+    #[test]
+    fn card_numbers_are_recomputed_from_the_paragraphs_every_time() {
+        let mut p = vec![hp("t", 4), hp("t", 4)];
+        assert_eq!(card_numbers(&p), [Some(1), Some(2)]);
+        p.remove(0);
+        assert_eq!(card_numbers(&p), [Some(1)]);
+    }
+
     fn hp(text: &str, heading: u8) -> Paragraph {
         let mut p = para(vec![run(text)]);
         p.heading = heading;
@@ -2796,5 +2884,29 @@ mod tests {
         assert_eq!(toggled_off(&op), FormatOp::VertAlign(VertAlign::Baseline));
         apply_formatting(&mut p, 1, 3, toggled_off(&op));
         assert_eq!(p[0].runs.len(), 1); // runs fuse again once the formats match
+    }
+
+    #[test]
+    #[allow(clippy::single_range_in_vec_init)] // a one-range Vec is the expected result
+    fn merged_ranges_fold_a_block_and_its_own_tag_into_one() {
+        let p = vec![hp("B", 3), hp("t", 4), hp("body", 0), hp("B2", 3)];
+        assert_eq!(merged_section_ranges(&p, &[1, 0]), [0..3]);
+        assert_eq!(merged_section_ranges(&p, &[3, 2]), [3..4]); // a body line is skipped
+    }
+
+    #[test]
+    fn alphabetize_selected_sorts_only_the_chosen_slots() {
+        let p0 = vec![
+            hp("Z", 4),
+            hp("x", 0),
+            hp("keep", 4),
+            hp("A", 4),
+            hp("y", 0),
+        ];
+        let mut p = p0.clone();
+        assert!(alphabetize_selected(&mut p, &[0, 3]));
+        assert_eq!(texts(&p), ["A", "y", "keep", "Z", "x"]);
+        let mut same_order = p0;
+        assert!(!alphabetize_selected(&mut same_order, &[0]));
     }
 }

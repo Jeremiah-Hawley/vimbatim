@@ -16,7 +16,7 @@ impl Default for AppState {
 }
 
 /// `(plain text, rich metadata)` for writing `paras` to the clipboard.
-fn clipboard_text(paras: &[Paragraph]) -> (String, String) {
+pub(super) fn clipboard_text(paras: &[Paragraph]) -> (String, String) {
     let plain = paras
         .iter()
         .map(|p| p.runs.iter().map(|r| r.text.as_str()).collect::<String>())
@@ -68,6 +68,55 @@ impl AppState {
             t.selection = None;
         }
         true
+    }
+
+    /// The active tab's id, non-empty selection (ordered) and the tag
+    /// paragraph above its start, for Extract Card / Extract Undertag.
+    fn extract_target(&self) -> Option<(TabId, (usize, usize), usize)> {
+        let tab = self.workspace.tabs.get(self.workspace.active_tab)?;
+        let (a, b) = tab.selection.filter(|(a, b)| a != b)?;
+        let sel = (a.min(b), a.max(b));
+        let at = crate::document_ops::heading_at_or_above(
+            tab.document.paragraphs(),
+            tab.document.resolve_position(sel.0).0,
+        )?;
+        Some((tab.id, sel, at))
+    }
+
+    /// Copies the selected body text into a new card below the current one,
+    /// under a copy of its tag and cite. One undo step; source and selection stay.
+    pub fn extract_card(&mut self) {
+        let Some((id, sel, card)) = self.extract_target() else {
+            return self.info("Select body text inside one card");
+        };
+        let paras = self.workspace.tabs[self.workspace.active_tab]
+            .document
+            .paragraphs();
+        match crate::cutting::extract_card(paras, card, sel) {
+            Ok((at, new)) => {
+                self.insert_paragraphs_into(id, at, new);
+                self.info("Extracted card");
+            }
+            Err(e) => self.info(e),
+        }
+    }
+
+    /// Copies the selection as a new undertag beneath the card's tag. One undo step.
+    pub fn extract_undertag(&mut self) {
+        let (Some((id, _, card)), Some(runs)) = (self.extract_target(), self.copy_selection_runs())
+        else {
+            return self.info("Select text inside a card");
+        };
+        let paras = self.workspace.tabs[self.workspace.active_tab]
+            .document
+            .paragraphs();
+        if paras[card].heading != 4 {
+            return self.info("Extract Undertag needs the cursor in a card");
+        }
+        let quotes = self.preferences.extract_undertag_quotes;
+        let (at, p) = crate::cutting::extract_undertag(paras, card, runs, quotes);
+        self.insert_paragraphs_into(id, at, vec![p]);
+        self.info("Extracted undertag");
     }
 
     /// Inserts `paragraphs` at the active tab's cursor as one undo step.
@@ -2892,6 +2941,23 @@ impl AppState {
                     para.heading = 0;
                 }
             }
+        }
+    }
+
+    /// Undertag (Ctrl+Alt+F8): CardMirror's short note under a tag, in dark
+    /// green italic Times New Roman 12pt. Never a heading.
+    pub fn apply_undertag_style(&mut self) {
+        self.apply_formatting_to_line(FormatOp::Italic(true));
+        self.apply_formatting_to_line(FormatOp::FontSize(24));
+        self.apply_formatting_to_line(FormatOp::Color(Some("385623".into())));
+        self.apply_formatting_to_line(FormatOp::FontFamily(Some("Times New Roman".into())));
+        self.apply_formatting_to_line(FormatOp::Style(Some(CardStyle::Undertag)));
+        let Some(tab) = self.workspace.tabs.get_mut(self.workspace.active_tab) else {
+            return;
+        };
+        let line_idx = tab.document.content()[..tab.cursor].matches('\n').count();
+        if let Some(para) = tab.document.paragraphs_mut_slice().get_mut(line_idx) {
+            para.heading = 0;
         }
     }
 

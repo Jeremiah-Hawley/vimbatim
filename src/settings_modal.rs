@@ -792,6 +792,22 @@ impl SettingsModal {
             )
     }
 
+    fn toggle_card_numbers(&mut self, cx: &mut Context<Self>) {
+        self.state.update(cx, |s, cx| {
+            s.toggle_card_numbers();
+            cx.notify();
+        });
+        cx.notify();
+    }
+
+    fn toggle_extract_undertag_quotes(&mut self, cx: &mut Context<Self>) {
+        self.state.update(cx, |s, cx| {
+            s.toggle_extract_undertag_quotes();
+            cx.notify();
+        });
+        cx.notify();
+    }
+
     fn toggle_nav_fold_buttons(&mut self, cx: &mut Context<Self>) {
         self.state.update(cx, |s, cx| {
             s.toggle_nav_fold_buttons();

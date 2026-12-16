@@ -11,6 +11,10 @@ pub struct Preferences {
     pub highlight_color: String,
     pub analytic_color: String,
     pub spellcheck_enabled: bool,
+    /// Display-only card numbers in the gutter and nav; never saved.
+    pub card_numbers: bool,
+    /// Wrap Extract Undertag's text in curly quotes.
+    pub extract_undertag_quotes: bool,
     /// Idle seconds before a modified file-backed tab is saved; 0 = off.
     pub autosave_seconds: u32,
     /// Previous versions kept per file in the app data folder.
@@ -89,6 +93,8 @@ impl Default for Preferences {
             highlight_color: "yellow".into(),
             analytic_color: "0000ff".into(),
             spellcheck_enabled: true,
+            card_numbers: false,
+            extract_undertag_quotes: false,
             autosave_seconds: 0,
             keep_versions: 20,
             reopen_last_session: true,
@@ -178,6 +184,8 @@ impl Preferences {
         p.highlight_color = string("highlight_color", &p.highlight_color);
         p.analytic_color = string("analytic_color", &p.analytic_color);
         p.spellcheck_enabled = bool("spellcheck", p.spellcheck_enabled);
+        p.card_numbers = bool("card_numbers", p.card_numbers);
+        p.extract_undertag_quotes = bool("extract_undertag_quotes", p.extract_undertag_quotes);
         p.autosave_seconds = values
             .get("autosave_seconds")
             .and_then(|v| v.parse().ok())
@@ -311,6 +319,11 @@ impl Preferences {
             ("highlight_color", self.highlight_color.clone()),
             ("analytic_color", self.analytic_color.clone()),
             ("spellcheck", self.spellcheck_enabled.to_string()),
+            ("card_numbers", self.card_numbers.to_string()),
+            (
+                "extract_undertag_quotes",
+                self.extract_undertag_quotes.to_string(),
+            ),
             ("autosave_seconds", self.autosave_seconds.to_string()),
             ("keep_versions", self.keep_versions.to_string()),
             ("reopen_last_session", self.reopen_last_session.to_string()),
@@ -375,6 +388,36 @@ impl Preferences {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extract_undertag_quotes_defaults_and_round_trips() {
+        let path = std::env::temp_dir().join(format!(
+            "vimbatim-pref-{}-extract_undertag_quotes.conf",
+            std::process::id()
+        ));
+        std::fs::write(&path, "").unwrap();
+        let mut p = Preferences::load(&path).unwrap();
+        assert!(!p.extract_undertag_quotes);
+        p.extract_undertag_quotes = true;
+        p.save(&path).unwrap();
+        assert!(Preferences::load(&path).unwrap().extract_undertag_quotes);
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn card_numbers_defaults_and_round_trips() {
+        let path = std::env::temp_dir().join(format!(
+            "vimbatim-pref-{}-card_numbers.conf",
+            std::process::id()
+        ));
+        std::fs::write(&path, "").unwrap();
+        let mut p = Preferences::load(&path).unwrap();
+        assert!(!p.card_numbers);
+        p.card_numbers = true;
+        p.save(&path).unwrap();
+        assert!(Preferences::load(&path).unwrap().card_numbers);
+        std::fs::remove_file(&path).ok();
+    }
 
     #[test]
     fn tub_files_default_empty_and_round_trip_as_lines() {

@@ -14976,3 +14976,198 @@ fn rich_text_for_copy_uses_the_selection_or_the_card() {
     s.workspace.tabs[0].selection = Some((3, 5));
     assert_eq!(s.rich_text_for_copy().unwrap().0, "b1");
 }
+
+#[test]
+fn apply_undertag_style_formats_the_line_and_is_not_a_heading() {
+    let mut s = make_state_with_paragraphs(vec![tag_para("T"), para_plain("note")], 3);
+    s.apply_undertag_style();
+    let p = &s.workspace.tabs[0].document.paragraphs()[1];
+    let r = &p.runs[0];
+    assert_eq!(
+        (
+            r.style,
+            r.italic,
+            r.size,
+            r.color.as_deref(),
+            r.font.as_deref()
+        ),
+        (
+            Some(CardStyle::Undertag),
+            true,
+            24,
+            Some("385623"),
+            Some("Times New Roman")
+        )
+    );
+    assert_eq!(p.heading, 0);
+}
+
+#[test]
+fn toggle_card_numbers_flips_and_never_changes_the_document() {
+    let dir = temp_test_dir("card_numbers_toggle");
+    let mut s = make_state_with_paragraphs(vec![tag_para("T"), para_plain("body")], 0);
+    s.settings_path = dir.join("settings.conf");
+    std::fs::write(&s.settings_path, "").unwrap();
+    let before = s.workspace.tabs[0].document.paragraphs().to_vec();
+    let undo = s.workspace.tabs[0].document.undo_stack.len();
+    s.toggle_card_numbers();
+    assert!(s.preferences.card_numbers);
+    assert_eq!(s.workspace.tabs[0].document.paragraphs(), &before[..]);
+    assert_eq!(s.workspace.tabs[0].document.undo_stack.len(), undo);
+    s.toggle_card_numbers();
+    assert!(!s.preferences.card_numbers);
+}
+
+/// Card numbers are display-only: a saved file carries no number text.
+#[test]
+fn card_numbers_are_never_saved() {
+    let dir = temp_test_dir("card_numbers_save");
+    let path = dir.join("n.docx");
+    let mut s = make_state_with_paragraphs(
+        vec![tag_para("Alpha"), para_plain("body"), tag_para("Beta")],
+        0,
+    );
+    s.settings_path = dir.join("settings.conf");
+    std::fs::write(&s.settings_path, "").unwrap();
+    s.toggle_card_numbers();
+    create_new_docx(
+        s.workspace.tabs[0].document.paragraphs(),
+        &path,
+        Default::default(),
+    )
+    .unwrap();
+    let (back, _) = crate::docx_parser::parse_docx(&path).unwrap();
+    assert_eq!(paragraphs_to_plain_text(&back), "Alpha\nbody\nBeta");
+}
+
+#[test]
+fn extract_card_inserts_a_copy_and_leaves_source_and_selection_alone() {
+    let paras = vec![
+        tag_para("T1"),
+        cite_para("Smith 19"),
+        para_plain("body-a"),
+        tag_para("T2"),
+    ];
+    let start = "T1\nSmith 19\nbo".len();
+    let mut s = make_state_with_paragraphs(paras, start);
+    s.workspace.tabs[0].selection = Some((start, start + 3));
+    s.extract_card();
+    let p = s.workspace.tabs[0].document.paragraphs();
+    assert_eq!(p.len(), 7); // 4 + tag, cite, extract
+    assert_eq!(p[3].runs[0].text, "T1");
+    assert_eq!(s.workspace.tabs[0].selection, Some((start, start + 3)));
+    assert_eq!(s.workspace.tabs[0].cursor, start);
+    s.undo();
+    assert_eq!(s.workspace.tabs[0].document.paragraphs().len(), 4);
+}
+
+#[test]
+fn extract_card_with_a_bad_selection_changes_nothing() {
+    let mut s = make_state_with_paragraphs(vec![tag_para("T1"), para_plain("body")], 0);
+    s.workspace.tabs[0].selection = Some((0, 2)); // the tag itself
+    s.extract_card();
+    assert_eq!(s.workspace.tabs[0].document.paragraphs().len(), 2);
+    assert!(s.workspace.tabs[0].document.undo_stack.is_empty());
+    assert!(!s.ui.notifications.is_empty());
+}
+
+#[test]
+fn extract_undertag_inserts_below_the_tag_and_respects_the_quotes_setting() {
+    let mut s = make_state_with_paragraphs(vec![tag_para("T1"), para_plain("body words")], 5);
+    s.workspace.tabs[0].selection = Some((3, 7)); // "body"
+    s.preferences.extract_undertag_quotes = true;
+    s.extract_undertag();
+    let p = s.workspace.tabs[0].document.paragraphs();
+    assert_eq!(p[1].runs[0].text, "“body”");
+    assert_eq!(p[1].runs[0].style, Some(CardStyle::Undertag));
+    assert_eq!(p[2].runs[0].text, "body words"); // original stays
+}
+
+#[test]
+fn delete_sections_removes_two_separate_sections_in_one_undo_step() {
+    let paras = vec![
+        para_plain("B"),
+        tag_para("t1"),
+        para_plain("body"),
+        tag_para("t2"),
+        para_plain("body2"),
+        tag_para("t3"),
+    ];
+    let mut s = make_state_with_paragraphs(paras, 0);
+    s.delete_sections(&[1, 5]);
+    assert_eq!(s.workspace.tabs[0].document.content(), "B\nt2\nbody2");
+    s.undo();
+    assert_eq!(s.workspace.tabs[0].document.paragraphs().len(), 6);
+}
+
+#[test]
+fn delete_sections_with_a_block_and_its_own_tag_deletes_the_range_once() {
+    let mut b = tag_para("Block");
+    b.heading = 3;
+    let mut next = tag_para("after");
+    next.heading = 3; // a plain line would belong to Block's section
+    let mut s = make_state_with_paragraphs(vec![b, tag_para("t"), para_plain("body"), next], 0);
+    s.delete_sections(&[0, 1]);
+    assert_eq!(s.workspace.tabs[0].document.content(), "after"); // not "body" or a panic
+}
+
+#[test]
+fn delete_every_section_leaves_one_empty_paragraph() {
+    let mut s = make_state_with_paragraphs(vec![tag_para("a"), tag_para("b")], 0);
+    s.delete_sections(&[0, 1]);
+    assert_eq!(s.workspace.tabs[0].document.paragraphs().len(), 1);
+}
+
+#[test]
+fn copy_sections_returns_both_sections_in_document_order() {
+    let paras = vec![
+        tag_para("t1"),
+        para_plain("b1"),
+        tag_para("t2"),
+        para_plain("b2"),
+    ];
+    let s = make_state_with_paragraphs(paras, 0);
+    let (plain, meta) = s.copy_sections(&[2, 0]).unwrap();
+    assert_eq!(plain, "t1\nb1\nt2\nb2");
+    assert!(!meta.is_empty());
+}
+
+#[test]
+fn alphabetize_sections_at_is_one_undo_step() {
+    let mut s = make_state_with_paragraphs(vec![tag_para("Z"), tag_para("A")], 0);
+    s.alphabetize_sections_at(&[0, 1]);
+    assert_eq!(s.workspace.tabs[0].document.content(), "A\nZ");
+    s.undo();
+    assert_eq!(s.workspace.tabs[0].document.content(), "Z\nA");
+}
+
+#[test]
+fn drop_on_page_moves_the_section_like_the_nav() {
+    let paras = vec![
+        tag_para("a"),
+        para_plain("a1"),
+        tag_para("b"),
+        para_plain("b1"),
+    ];
+    let mut via_page = make_state_with_paragraphs(paras.clone(), 0);
+    let mut via_nav = make_state_with_paragraphs(paras, 0);
+    assert!(via_page.drop_heading_on_line(0, 4, false)); // 4 == paragraph count: the end
+    via_nav.move_heading_section(0, 4);
+    assert_eq!(
+        via_page.workspace.tabs[0].document.content(),
+        via_nav.workspace.tabs[0].document.content()
+    );
+    assert_eq!(
+        via_page.workspace.tabs[0].document.content(),
+        "b\nb1\na\na1"
+    );
+}
+
+#[test]
+fn drop_with_copy_duplicates_and_a_noop_drop_returns_false() {
+    let mut s = make_state_with_paragraphs(vec![tag_para("a"), tag_para("b")], 0);
+    assert!(s.drop_heading_on_line(0, 2, true));
+    assert_eq!(s.workspace.tabs[0].document.paragraphs().len(), 3);
+    let mut t = make_state_with_paragraphs(vec![tag_para("a"), tag_para("b")], 0);
+    assert!(!t.drop_heading_on_line(0, 0, false)); // dropped where it already is
+}

@@ -194,6 +194,7 @@ pub enum CardStyle {
     Tag,
     Cite,
     Analytic,
+    Undertag,
 }
 
 impl CardStyle {
@@ -212,6 +213,7 @@ impl CardStyle {
             CardStyle::Tag => "VimbatimTag",
             CardStyle::Cite => "VimbatimCite",
             CardStyle::Analytic => "VimbatimAnalytic",
+            CardStyle::Undertag => "VimbatimUndertag",
         }
     }
 
@@ -235,6 +237,7 @@ impl CardStyle {
             CardStyle::Pocket | CardStyle::Hat | CardStyle::Block | CardStyle::Tag => None,
             CardStyle::Cite => Some("Style13ptBold"),
             CardStyle::Analytic => Some("VimbatimAnalytic"),
+            CardStyle::Undertag => Some("UndertagChar"),
         }
     }
 
@@ -243,7 +246,8 @@ impl CardStyle {
             // Verbatim's own ids, and this app's for Analytic — what
             // `docx_rstyle_id` writes today.
             "Style13ptBold" => Some(CardStyle::Cite),
-            "VimbatimAnalytic" => Some(CardStyle::Analytic),
+            "VimbatimAnalytic" | "AnalyticChar" | "Analytic" => Some(CardStyle::Analytic),
+            "UndertagChar" | "Undertag" => Some(CardStyle::Undertag),
 
             // LEGACY (remove once no file in circulation predates the switch
             // to Verbatim's style ids — see `docx_rstyle_id`). Read-only: none
@@ -674,6 +678,50 @@ pub mod normalize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn undertag_and_cardmirror_ids() {
+        use crate::docx_parser::is_undertag;
+        assert_eq!(
+            CardStyle::from_style_id("UndertagChar"),
+            Some(CardStyle::Undertag)
+        );
+        assert_eq!(
+            CardStyle::from_style_id("Undertag"),
+            Some(CardStyle::Undertag)
+        );
+        assert_eq!(
+            CardStyle::from_style_id("Analytic"),
+            Some(CardStyle::Analytic)
+        );
+        assert_eq!(
+            CardStyle::from_style_id("AnalyticChar"),
+            Some(CardStyle::Analytic)
+        );
+        assert_eq!(CardStyle::Undertag.docx_rstyle_id(), Some("UndertagChar"));
+        let run = |t: &str, style| Run {
+            text: t.into(),
+            style,
+            ..Run::default()
+        };
+        let para = |runs| Paragraph {
+            runs,
+            ..Paragraph::default()
+        };
+        assert!(!is_undertag(&Paragraph::default()));
+        assert!(!is_undertag(&para(vec![run(
+            "",
+            Some(CardStyle::Undertag)
+        )])));
+        assert!(!is_undertag(&para(vec![
+            run("a", Some(CardStyle::Undertag)),
+            run("b", None)
+        ])));
+        assert!(is_undertag(&para(vec![
+            run("a", Some(CardStyle::Undertag)),
+            run("", None)
+        ])));
+    }
 
     #[test]
     fn buffer_validation_accepts_synced_text_and_runs() {

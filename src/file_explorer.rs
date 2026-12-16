@@ -1,7 +1,7 @@
 use gpui::prelude::*;
 use gpui::*;
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::PathBuf;
 
 use crate::state::{
@@ -104,6 +104,12 @@ pub struct FileExplorer {
     nav_focus: FocusHandle,
     /// The tab the query was typed against; switching tabs clears it.
     nav_query_tab: Option<crate::document::TabId>,
+    /// Nav multi-select (E12): Shift/Ctrl-clicked heading lines, the
+    /// Shift-click anchor, and the (tab, content_version) they were picked
+    /// at. Any edit or tab switch clears them.
+    nav_selected: BTreeSet<usize>,
+    nav_anchor: Option<usize>,
+    nav_selected_at: Option<(crate::document::TabId, u64)>,
 }
 
 impl FileExplorer {
@@ -124,6 +130,9 @@ impl FileExplorer {
             nav_search_text: false,
             nav_focus: cx.focus_handle(),
             nav_query_tab: None,
+            nav_selected: BTreeSet::new(),
+            nav_anchor: None,
+            nav_selected_at: None,
         }
     }
 
@@ -1058,6 +1067,7 @@ impl FileExplorer {
     /// `nav_max_level` filter (clicking the active level clears it).
     fn render_nav_context_menu(
         menu: crate::state::NavContextMenu,
+        multi: Option<Vec<usize>>,
         p: Palette,
         state_handle: &Entity<AppState>,
         cx: &mut Context<FileExplorer>,
@@ -1066,7 +1076,8 @@ impl FileExplorer {
         let heading_line = match menu.target {
             NavContextMenuTarget::Heading(line) => Some(line),
             NavContextMenuTarget::Background => None,
-        };
+        }
+        .filter(|_| multi.is_none());
 
         let panel = div()
             .flex()
@@ -1142,6 +1153,54 @@ impl FileExplorer {
                             cx.notify();
                         });
                     },
+                ))
+                .child(Self::menu_separator(p))
+            })
+            // Nav multi-select: the same actions on every selected section.
+            .when_some(multi, |d, set| {
+                let n = set.len();
+                let set: std::rc::Rc<[usize]> = set.into();
+                let item = |id, label: String, danger, f: fn(&mut AppState, &[usize], &mut App)| {
+                    let (set, st) = (set.clone(), state_handle.clone());
+                    Self::menu_item(id, label, danger, p, move |_, _, cx| {
+                        st.update(cx, |s, cx| {
+                            s.close_nav_context_menu();
+                            f(s, &set, cx);
+                            cx.notify();
+                        });
+                    })
+                };
+                fn copy(s: &mut AppState, set: &[usize], cx: &mut App) {
+                    if let Some((text, meta)) = s.copy_sections(set) {
+                        cx.write_to_clipboard(ClipboardItem::new_string_with_metadata(text, meta));
+                    }
+                }
+                d.child(item(
+                    "nav-ctx-multi-copy",
+                    format!("Copy {n} headings"),
+                    false,
+                    copy,
+                ))
+                .child(item(
+                    "nav-ctx-multi-cut",
+                    format!("Cut {n} headings"),
+                    false,
+                    |s, set, cx| {
+                        copy(s, set, cx);
+                        s.delete_sections(set);
+                    },
+                ))
+                .child(item(
+                    "nav-ctx-multi-delete",
+                    format!("Delete {n} headings"),
+                    true,
+                    |s, set, _| s.delete_sections(set),
+                ))
+                .child(item(
+                    "nav-ctx-multi-alpha",
+                    format!("Alphabetize {n} headings"),
+                    false,
+                    |s, set, _| s.alphabetize_sections_at(set),
                 ))
                 .child(Self::menu_separator(p))
             })
@@ -1353,6 +1412,12 @@ impl FileExplorer {
         }
 
         let entries = build_nav_entries(&headings, &self.nav_collapsed);
+        // Display-only, recomputed from the current paragraphs each render.
+        let card_nums = if state.preferences().card_numbers {
+            crate::document_ops::card_numbers(tab.document.paragraphs())
+        } else {
+            Vec::new()
+        };
 
         // Which row the cursor is currently "inside" — the last shown heading
         // at or before the cursor's line. Because `entries` is already the
@@ -1362,6 +1427,7 @@ impl FileExplorer {
         // a collapsed parent, the nearest ancestor that *is* shown highlights
         // instead of nothing at all.
         let active_line_idx = current_nav_line_idx(&entries, state.cursor_line_col().0);
+        let visible: std::rc::Rc<[usize]> = entries.iter().map(|e| e.line_idx).collect();
 
         div()
             .id("nav-scroll")
@@ -1374,6 +1440,8 @@ impl FileExplorer {
                 let line_idx = entry.line_idx;
                 let is_collapsed = self.nav_collapsed.contains(&line_idx);
                 let is_current = active_line_idx == Some(line_idx);
+                let is_selected = self.nav_selected.contains(&line_idx);
+                let visible = visible.clone();
                 let state_clone = state_handle.clone();
                 let state_for_ctx = state_handle.clone();
 
@@ -1388,7 +1456,9 @@ impl FileExplorer {
                     // so "where am I" reads the same way in both sidebar
                     // modes. The indent is reduced by the bar's own width so
                     // adding it doesn't shift the row's text sideways.
-                    .bg(if is_current {
+                    .bg(if is_selected {
+                        rgb(p.accent_wash)
+                    } else if is_current {
                         rgb(p.selection)
                     } else {
                         rgb(p.sidebar)
@@ -1494,13 +1564,30 @@ impl FileExplorer {
                             .truncate()
                             .hover(move |s| s.bg(rgb(p.chrome_hover)))
                             .active(move |s| s.bg(rgb(p.chrome_active)))
-                            .on_click(move |_ev, _window, cx| {
-                                state_clone.update(cx, |s, cx| {
-                                    s.jump_to_line(line_idx);
-                                    cx.notify();
-                                });
-                            })
-                            .child(entry.text),
+                            .on_click(cx.listener(move |this, _ev, window, cx| {
+                                let m = window.modifiers();
+                                apply_nav_click(
+                                    &mut this.nav_selected,
+                                    &mut this.nav_anchor,
+                                    line_idx,
+                                    m.shift,
+                                    m.secondary(),
+                                    &visible,
+                                );
+                                // A plain click navigates, as before.
+                                if !m.shift && !m.secondary() {
+                                    this.nav_selected.clear();
+                                    state_clone.update(cx, |s, cx| {
+                                        s.jump_to_line(line_idx);
+                                        cx.notify();
+                                    });
+                                }
+                                cx.notify();
+                            }))
+                            .child(match card_nums.get(line_idx).copied().flatten() {
+                                Some(n) => format!("{n}. {}", entry.text),
+                                None => entry.text,
+                            }),
                     )
             }))
             // Below the last heading: drop a heading here to move its section
@@ -1532,6 +1619,36 @@ impl FileExplorer {
                     })),
             )
             .into_any_element()
+    }
+}
+
+/// Nav multi-select click: plain click selects only `line`; `toggle`
+/// (Ctrl/Cmd) adds or removes it; `shift` selects the `visible` lines between
+/// `anchor` and `line`. Non-shift clicks move the anchor.
+fn apply_nav_click(
+    selected: &mut BTreeSet<usize>,
+    anchor: &mut Option<usize>,
+    line: usize,
+    shift: bool,
+    toggle: bool,
+    visible: &[usize],
+) {
+    if shift {
+        let a = anchor.unwrap_or(line);
+        let (lo, hi) = (a.min(line), a.max(line));
+        *selected = visible
+            .iter()
+            .copied()
+            .filter(|l| (lo..=hi).contains(l))
+            .collect();
+        return;
+    }
+    *anchor = Some(line);
+    if !toggle {
+        selected.clear();
+    }
+    if !selected.remove(&line) {
+        selected.insert(line);
     }
 }
 
@@ -1705,6 +1822,16 @@ impl Render for FileExplorer {
         if active_tab_id != self.nav_query_tab {
             self.nav_query_tab = active_tab_id;
             self.nav_query.clear();
+        }
+        let selected_at = state
+            .workspace()
+            .tabs
+            .get(state.workspace().active_tab)
+            .map(|t| (t.id, t.document.content_version));
+        if selected_at != self.nav_selected_at {
+            self.nav_selected_at = selected_at;
+            self.nav_selected.clear();
+            self.nav_anchor = None;
         }
         let p = state.current_palette();
         let sidebar_mode = state.sidebar_mode();
@@ -2091,7 +2218,17 @@ impl Render for FileExplorer {
             )
             .when_some(
                 self.state.read(cx).ui().nav_context_menu.clone(),
-                |el, menu| el.child(Self::render_nav_context_menu(menu, p, &state_handle, cx)),
+                |el, menu| {
+                    let multi = match menu.target {
+                        NavContextMenuTarget::Heading(line)
+                            if self.nav_selected.len() > 1 && self.nav_selected.contains(&line) =>
+                        {
+                            Some(self.nav_selected.iter().copied().collect())
+                        }
+                        _ => None,
+                    };
+                    el.child(Self::render_nav_context_menu(menu, multi, p, &state_handle, cx))
+                },
             )
             // ── Resize handle ────────────────────────────────────────────────
             // A thin strip on the sidebar's right edge (the border shared
@@ -2126,8 +2263,31 @@ mod tests {
     // attribute macro (for async GPUI tests) that shadows std's `#[test]`
     // and sends the test-attribute expansion into infinite recursion if
     // it's in scope here (same fix as text_editor.rs's own test module).
-    use super::{build_nav_entries, current_nav_line_idx, nav_filter, nav_headings};
-    use std::collections::HashSet;
+    use super::{
+        apply_nav_click, build_nav_entries, current_nav_line_idx, nav_filter, nav_headings,
+    };
+    use std::collections::{BTreeSet, HashSet};
+
+    #[test]
+    fn plain_click_selects_one_and_toggle_adds_and_removes() {
+        let (mut sel, mut anchor) = (BTreeSet::new(), None);
+        let vis = [0, 2, 5, 9];
+        apply_nav_click(&mut sel, &mut anchor, 2, false, false, &vis);
+        assert_eq!(sel, [2].into_iter().collect());
+        apply_nav_click(&mut sel, &mut anchor, 9, false, true, &vis);
+        assert_eq!(sel, [2, 9].into_iter().collect());
+        apply_nav_click(&mut sel, &mut anchor, 2, false, true, &vis);
+        assert_eq!(sel, [9].into_iter().collect());
+    }
+
+    #[test]
+    fn shift_click_selects_the_visible_range_from_the_anchor() {
+        let (mut sel, mut anchor) = (BTreeSet::new(), None);
+        let vis = [0, 2, 5, 9];
+        apply_nav_click(&mut sel, &mut anchor, 2, false, false, &vis);
+        apply_nav_click(&mut sel, &mut anchor, 9, true, false, &vis);
+        assert_eq!(sel, [2, 5, 9].into_iter().collect());
+    }
 
     /// (line_idx, heading_level, text) shorthand matching build_nav_entries'
     /// own input shape, so test cases read as close to real headings as

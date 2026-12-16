@@ -16,11 +16,14 @@ pub fn is_marker(run: &Run) -> bool {
         && MARKER_TEXT.is_match(&run.text)
 }
 
-/// Drops analytics paragraphs: those whose non-empty runs are all Analytic.
+/// Drops analytics and undertag paragraphs: those whose non-empty runs are
+/// all Analytic, or all Undertag.
 pub fn send_doc(p: &[Paragraph]) -> Vec<Paragraph> {
     p.iter()
         .filter(|q| {
-            // ponytail: CardStyle::Undertag arrives in Phase 10; filter it here then.
+            if crate::docx_parser::is_undertag(q) {
+                return false;
+            }
             let mut live = q.runs.iter().filter(|r| !r.text.is_empty()).peekable();
             live.peek().is_none() || !live.all(|r| r.style == Some(CardStyle::Analytic))
         })
@@ -259,6 +262,13 @@ mod tests {
             color: Some("FF0000".into()),
             ..Run::default()
         }));
+    }
+
+    #[test]
+    fn send_doc_now_drops_undertags_too() {
+        let u = styled("note", CardStyle::Undertag);
+        let out = send_doc(&[hp("T", 4), u, para("body")]);
+        assert_eq!(out.len(), 2);
     }
 
     #[test]
