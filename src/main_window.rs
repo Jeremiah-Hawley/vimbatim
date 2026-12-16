@@ -1344,6 +1344,12 @@ impl MainWindow {
 
         let s = state.clone();
         cx.on_action(move |_: &AutoCiteAction, cx| {
+            if s.read(cx).cite_line_is_url() {
+                if let Some(store) = crate::ai::store(cx) {
+                    store.update(cx, |s, cx| s.run_skill_or_report("cite", cx));
+                }
+                return;
+            }
             s.update(cx, |st, cx| {
                 st.auto_cite();
                 cx.notify();

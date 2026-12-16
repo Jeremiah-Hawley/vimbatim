@@ -3,6 +3,12 @@ use std::path::{Path, PathBuf};
 pub fn skills_dir() -> PathBuf {
     crate::recovery::app_data_dir().join("ai/skills")
 }
+/// `file://` URL of `skills_dir()`, created first so the file manager can open it.
+pub fn skills_folder_url() -> String {
+    let dir = skills_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    format!("file://{}", dir.display())
+}
 fn valid(s: &str) -> bool {
     !s.is_empty()
         && s.chars()
@@ -11,8 +17,19 @@ fn valid(s: &str) -> bool {
 /// Skills compiled into the app from `skills/`. A user file with the same
 /// name in `skills_dir()` replaces one, so a shipped skill can be tailored.
 const BUNDLED: &[(&str, &str)] = &[
+    ("cite", include_str!("../../skills/cite.md")),
     ("cut", include_str!("../../skills/cut.md")),
     ("cut-style", include_str!("../../skills/cut-style.md")),
+    (
+        "repair-formatting",
+        include_str!("../../skills/repair-formatting.md"),
+    ),
+    ("repair-text", include_str!("../../skills/repair-text.md")),
+    ("translate", include_str!("../../skills/translate.md")),
+    (
+        "underline-card",
+        include_str!("../../skills/underline-card.md"),
+    ),
 ];
 /// Lists valid skill names: the user's files in `dir` plus the bundled ones.
 pub fn list(dir: &Path) -> Vec<String> {
@@ -65,13 +82,65 @@ pub fn expand(dir: &Path, prompt: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    const BUNDLED_NAMES: [&str; 7] = [
+        "cite",
+        "cut",
+        "cut-style",
+        "repair-formatting",
+        "repair-text",
+        "translate",
+        "underline-card",
+    ];
+
+    #[test]
+    fn the_five_ai_command_skills_are_bundled_and_name_their_tools() {
+        let dir = crate::ai::test_dir("skills-new5");
+        for (name, tool) in [
+            ("repair-text", "replace_text"),
+            ("repair-formatting", "mark_card"),
+            ("translate", "insert_paragraphs"),
+            ("cite", "apply_style"),
+            ("underline-card", "read_skill"),
+        ] {
+            let text = load(&dir, name).unwrap_or_else(|| panic!("{name} is not bundled"));
+            assert!(text.contains(tool), "{name} should name {tool}");
+        }
+        assert_eq!(list(&dir.join("missing")), BUNDLED_NAMES);
+    }
+
+    #[test]
+    fn user_skill_overrides_bundled_translate() {
+        let dir = crate::ai::test_dir("skills-translate-override");
+        std::fs::write(dir.join("translate.md"), "My translation rules.").unwrap();
+        assert_eq!(
+            load(&dir, "translate").as_deref(),
+            Some("My translation rules.")
+        );
+        assert_eq!(
+            expand(&dir, "/translate to French"),
+            "My translation rules.\n\nto French"
+        );
+    }
+
     #[test]
     fn expands_only_valid_skill_names_and_preserves_tail() {
         let dir = std::env::temp_dir().join(format!("vimbatim-skills-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("outline.md"), "Make an outline.\n").unwrap();
-        assert_eq!(list(&dir), vec!["cut", "cut-style", "outline"]);
+        assert_eq!(
+            list(&dir),
+            vec![
+                "cite",
+                "cut",
+                "cut-style",
+                "outline",
+                "repair-formatting",
+                "repair-text",
+                "translate",
+                "underline-card"
+            ]
+        );
         assert_eq!(
             expand(&dir, "/outline  for two cases"),
             "Make an outline.\n\nfor two cases"
@@ -92,8 +161,21 @@ mod tests {
         ] {
             std::fs::write(dir.join(name), text).unwrap();
         }
-        assert_eq!(list(&dir), vec!["Block_2", "cut", "cut-card", "cut-style"]);
-        assert_eq!(list(&dir.join("missing")), vec!["cut", "cut-style"]);
+        assert_eq!(
+            list(&dir),
+            vec![
+                "Block_2",
+                "cite",
+                "cut",
+                "cut-card",
+                "cut-style",
+                "repair-formatting",
+                "repair-text",
+                "translate",
+                "underline-card"
+            ]
+        );
+        assert_eq!(list(&dir.join("missing")), BUNDLED_NAMES);
     }
 
     #[test]
@@ -114,6 +196,20 @@ mod tests {
         assert!(shipped.ends_with("\n\nSmith article"));
         std::fs::write(dir.join("cut.md"), "My own cutting rules.").unwrap();
         assert_eq!(expand(&dir, "/cut"), "My own cutting rules.");
-        assert_eq!(list(&dir), vec!["cut", "cut-style"]);
+        assert_eq!(list(&dir), BUNDLED_NAMES);
+    }
+
+    #[test]
+    fn a_user_skill_with_a_new_name_is_listed_and_runnable() {
+        let dir = crate::ai::test_dir("skills-user-new");
+        std::fs::write(dir.join("rebuttal.md"), "Write a rebuttal.").unwrap();
+        assert!(list(&dir).contains(&"rebuttal".to_string()));
+        assert_eq!(expand(&dir, "/rebuttal"), "Write a rebuttal.");
+    }
+
+    #[test]
+    fn skills_folder_url_points_at_the_skills_dir() {
+        let url = skills_folder_url();
+        assert!(url.starts_with("file://") && url.contains("ai"), "{url}");
     }
 }

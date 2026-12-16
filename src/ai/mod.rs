@@ -63,6 +63,37 @@ pub fn context_block(selection: &crate::state::AiSelection) -> String {
     };
     format!("[Context: the active document is \"{}\". The user selected paragraphs {}-{}{note}:\n{cut}\n]\n\n", selection.title, selection.first_paragraph, selection.last_paragraph)
 }
+pub fn skill_label(name: &str) -> &'static str {
+    match name {
+        "repair-text" => "Repair Text",
+        "repair-formatting" => "Repair Formatting",
+        "translate" => "Translate",
+        "cite" => "Cite From Link",
+        "underline-card" => "Auto Underline Card",
+        _ => "this command",
+    }
+}
+pub fn skill_gate(enabled: bool, streaming: bool, name: &str) -> Result<(), String> {
+    if !enabled {
+        return Err(format!(
+            "Turn on AI in Settings → AI to use {}",
+            skill_label(name)
+        ));
+    }
+    if streaming {
+        return Err("The AI is busy; try again when it finishes".into());
+    }
+    Ok(())
+}
+pub fn skill_needs_selection(name: &str) -> bool {
+    name == "translate"
+}
+pub fn compose_prompt(expanded: &str, context: Option<&str>, attach: bool) -> String {
+    match context {
+        Some(c) if attach => format!("{c}{expanded}"),
+        _ => expanded.to_string(),
+    }
+}
 /// Built-in `/` commands. Vimbatim runs these itself (or, for `/compact`,
 /// hands them to the CLI untouched) instead of sending them as a prompt. A
 /// skill file with the same name is shadowed.
@@ -136,6 +167,18 @@ pub fn install(
             cx.notify();
         });
     });
+    macro_rules! skill_action {
+        ($action:ident, $name:literal) => {
+            let s = store.clone();
+            cx.on_action(move |_: &crate::keybinds::$action, cx| {
+                s.update(cx, |s, cx| s.run_skill_or_report($name, cx));
+            });
+        };
+    }
+    skill_action!(AiRepairTextAction, "repair-text");
+    skill_action!(AiRepairFormattingAction, "repair-formatting");
+    skill_action!(AiTranslateAction, "translate");
+    skill_action!(AiUnderlineCardAction, "underline-card");
     (store, sidebar)
 }
 pub struct AiGlobal {
@@ -441,7 +484,30 @@ impl AiStore {
             self.run_command(name, arg, cx);
             return cx.notify();
         }
-        self.begin(&typed, false, cx)
+        self.begin(&typed, false, self.settings.include_selection, cx)
+    }
+    pub fn run_skill(&mut self, name: &str, cx: &mut Context<Self>) -> Result<(), String> {
+        skill_gate(self.settings.enabled, self.streaming, name)?;
+        if skill_needs_selection(name)
+            && self
+                .app
+                .read(cx)
+                .ai_active_context()
+                .is_none_or(|c| c.text.is_empty())
+        {
+            return Err("Select the text to translate first".into());
+        }
+        self.visible = true;
+        self.begin(&format!("/{name}"), false, true, cx);
+        Ok(())
+    }
+    pub fn run_skill_or_report(&mut self, name: &str, cx: &mut Context<Self>) {
+        if let Err(msg) = self.run_skill(name, cx) {
+            self.app.update(cx, |s, cx| {
+                s.info(msg);
+                cx.notify()
+            });
+        }
     }
     /// A reply from Vimbatim itself, shown in the chat but never sent.
     fn say(&mut self, text: String) {
@@ -459,7 +525,7 @@ impl AiStore {
             "compact" if self.provider.id() == pi::ID => {
                 self.say("/compact is only available with Claude Code; Pi compacts long conversations on its own.".into())
             }
-            "compact" => self.begin("/compact", true, cx),
+            "compact" => self.begin("/compact", true, false, cx),
             "model" => {
                 let models = self.models();
                 if arg.is_empty() {
@@ -491,12 +557,12 @@ impl AiStore {
             }
         }
     }
-    fn begin(&mut self, typed: &str, raw: bool, cx: &mut Context<Self>) {
+    fn begin(&mut self, typed: &str, raw: bool, force_selection: bool, cx: &mut Context<Self>) {
         if self.streaming {
             return;
         }
         self.conversation.push_user(typed);
-        match self.start_turn(typed, raw, cx) {
+        match self.start_turn(typed, raw, force_selection, cx) {
             Ok(()) => {
                 self.streaming = true;
                 self.start_pump(cx)
@@ -508,7 +574,13 @@ impl AiStore {
         }
         cx.notify()
     }
-    fn start_turn(&mut self, typed: &str, raw: bool, cx: &mut Context<Self>) -> Result<(), String> {
+    fn start_turn(
+        &mut self,
+        typed: &str,
+        raw: bool,
+        force_selection: bool,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
         let cli = self.provider.locate(self.settings.cli_override())?;
         let dir = run_dir();
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
@@ -545,15 +617,12 @@ impl AiStore {
                 typed.to_string()
             } else {
                 let expanded = skills::expand(&skills::skills_dir(), typed);
-                if self.settings.include_selection {
-                    self.app
-                        .read(cx)
-                        .ai_active_context()
-                        .map(|s| format!("{}{expanded}", context_block(&s)))
-                        .unwrap_or(expanded)
-                } else {
-                    expanded
-                }
+                let context = self
+                    .app
+                    .read(cx)
+                    .ai_active_context()
+                    .map(|s| context_block(&s));
+                compose_prompt(&expanded, context.as_deref(), force_selection)
             },
             // A conversation opened from history may belong to the other CLI.
             session_id: self
@@ -765,5 +834,92 @@ mod tests {
         drop(tx);
         assert_eq!(drain(&rx, &mut c), TurnState::Finished);
         assert_eq!(c.items, vec![ChatItem::Assistant { text: "ab".into() }]);
+    }
+
+    #[test]
+    fn skill_gate_reports_disabled_before_busy_and_names_the_command() {
+        let e = skill_gate(false, true, "translate").unwrap_err();
+        assert!(e.contains("Turn on AI") && e.contains("Translate"), "{e}");
+        assert_eq!(
+            skill_gate(true, true, "translate").unwrap_err(),
+            "The AI is busy; try again when it finishes"
+        );
+        assert!(skill_gate(true, false, "translate").is_ok());
+    }
+    #[test]
+    fn only_translate_needs_a_selection() {
+        assert!(skill_needs_selection("translate"));
+        for n in ["repair-text", "repair-formatting", "underline-card", "cite"] {
+            assert!(!skill_needs_selection(n), "{n}");
+        }
+    }
+    #[test]
+    fn compose_prompt_attaches_context_only_when_asked() {
+        assert_eq!(
+            compose_prompt("Do it.", Some("[ctx]\n"), true),
+            "[ctx]\nDo it."
+        );
+        assert_eq!(compose_prompt("Do it.", Some("[ctx]\n"), false), "Do it.");
+        assert_eq!(compose_prompt("Do it.", None, true), "Do it.");
+    }
+    #[gpui::test]
+    fn run_skill_when_disabled_returns_the_message_and_reports_it(cx: &mut gpui::TestAppContext) {
+        use gpui::AppContext;
+        let app = cx.new(|_| crate::state::AppState::ai_test_state(&["card text"]));
+        let store = cx.new(|cx| AiStore::new(app.clone(), cx));
+        store.update(cx, |s, cx| {
+            s.settings.enabled = false;
+            s.run_skill_or_report("repair-text", cx);
+        });
+        let msg = app.read_with(cx, |a, _| a.notifications().last().unwrap().message.clone());
+        assert!(
+            msg.contains("Turn on AI") && msg.contains("Repair Text"),
+            "{msg}"
+        );
+    }
+    #[gpui::test]
+    fn run_skill_while_busy_is_refused_and_sends_nothing(cx: &mut gpui::TestAppContext) {
+        use gpui::AppContext;
+        let app = cx.new(|_| crate::state::AppState::ai_test_state(&["card text"]));
+        let store = cx.new(|cx| AiStore::new(app, cx));
+        let err = store.update(cx, |s, cx| {
+            s.settings.enabled = true;
+            s.streaming = true;
+            s.run_skill("repair-text", cx).unwrap_err()
+        });
+        assert!(err.contains("busy"));
+        assert!(store.read_with(cx, |s, _| s.conversation.items.is_empty()));
+    }
+    #[gpui::test]
+    fn translate_without_a_selection_says_so(cx: &mut gpui::TestAppContext) {
+        use gpui::AppContext;
+        let app = cx.new(|_| crate::state::AppState::ai_test_state(&["card text"]));
+        let store = cx.new(|cx| AiStore::new(app, cx));
+        let err = store.update(cx, |s, cx| {
+            s.settings.enabled = true;
+            s.run_skill("translate", cx).unwrap_err()
+        });
+        assert!(err.contains("Select"), "{err}");
+    }
+    #[gpui::test]
+    fn run_skill_shows_the_sidebar_and_sends_the_skill_command_even_with_include_selection_off(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::AppContext;
+        let app = cx.new(|_| crate::state::AppState::ai_test_state(&["card text"]));
+        let store = cx.new(|cx| AiStore::new(app, cx));
+        store.update(cx, |s, cx| {
+            s.settings.enabled = true;
+            s.settings.include_selection = false;
+            s.settings.cli_path = Some("/nonexistent/claude".into()); // no real CLI is started
+            s.visible = false;
+            s.run_skill("repair-text", cx).unwrap();
+            assert!(s.visible);
+            assert!(s
+                .conversation
+                .items
+                .iter()
+                .any(|i| matches!(i, ChatItem::User { text } if text == "/repair-text")));
+        });
     }
 }

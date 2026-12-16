@@ -337,6 +337,10 @@ pub enum KeybindAction {
     OpenStats,
     AutoCite,
     CopyPreviousCite,
+    AiRepairText,
+    AiRepairFormatting,
+    AiTranslate,
+    AiUnderlineCard,
     EmphasizeAcronym,
     HighlightAcronym,
     UnderlineAcronym,
@@ -441,6 +445,10 @@ impl KeybindAction {
             OpenStats,
             AutoCite,
             CopyPreviousCite,
+            AiRepairText,
+            AiRepairFormatting,
+            AiTranslate,
+            AiUnderlineCard,
             EmphasizeAcronym,
             HighlightAcronym,
             UnderlineAcronym,
@@ -549,6 +557,10 @@ impl KeybindAction {
             OpenStats => "Word Count",
             AutoCite => "Auto Cite",
             CopyPreviousCite => "Copy Previous Cite",
+            AiRepairText => "Repair Text",
+            AiRepairFormatting => "Repair Formatting",
+            AiTranslate => "Translate",
+            AiUnderlineCard => "Auto Underline Card",
             EmphasizeAcronym => "Emphasize Acronym",
             HighlightAcronym => "Highlight Acronym",
             UnderlineAcronym => "Underline Acronym",
@@ -640,6 +652,10 @@ impl KeybindAction {
             | OpenStats
             | AutoCite
             | CopyPreviousCite
+            | AiRepairText
+            | AiRepairFormatting
+            | AiTranslate
+            | AiUnderlineCard
             | CreateReference
             | Wikifi
             | RepairParagraphIntegrity => C::CaselistTools,
@@ -719,6 +735,10 @@ impl KeybindAction {
             OpenStats => "open_stats",
             AutoCite => "auto_cite",
             CopyPreviousCite => "copy_previous_cite",
+            AiRepairText => "ai_repair_text",
+            AiRepairFormatting => "ai_repair_formatting",
+            AiTranslate => "ai_translate",
+            AiUnderlineCard => "ai_underline_card",
             EmphasizeAcronym => "emphasize_acronym",
             HighlightAcronym => "highlight_acronym",
             UnderlineAcronym => "underline_acronym",
@@ -835,6 +855,10 @@ impl KeybindAction {
             OpenStats => KeyCombo::new(true, true, false, "i"),
             AutoCite => KeyCombo::new(true, false, false, "f8"),
             CopyPreviousCite => KeyCombo::new(false, false, true, "f8"),
+            AiRepairText => KeyCombo::new(false, false, false, ""),
+            AiRepairFormatting => KeyCombo::new(false, false, false, ""),
+            AiTranslate => KeyCombo::new(false, false, false, ""),
+            AiUnderlineCard => KeyCombo::new(false, false, false, ""),
             EmphasizeAcronym => KeyCombo::new(false, false, true, "f10"),
             HighlightAcronym => KeyCombo::new(false, false, true, "f11"),
             UnderlineAcronym => KeyCombo::new(false, false, false, ""),
@@ -1244,6 +1268,10 @@ actions!(
         OpenStatsAction,
         AutoCiteAction,
         CopyPreviousCiteAction,
+        AiRepairTextAction,
+        AiRepairFormattingAction,
+        AiTranslateAction,
+        AiUnderlineCardAction,
         EmphasizeAcronymAction,
         HighlightAcronymAction,
         UnderlineAcronymAction,
@@ -1401,6 +1429,14 @@ pub fn rebuild_keymap(cx: &mut App, keybinds: &Keybinds) {
     bindings.extend(bind_all(keybinds, OpenStats, OpenStatsAction));
     bindings.extend(bind_all(keybinds, AutoCite, AutoCiteAction));
     bindings.extend(bind_all(keybinds, CopyPreviousCite, CopyPreviousCiteAction));
+    bindings.extend(bind_all(keybinds, AiRepairText, AiRepairTextAction));
+    bindings.extend(bind_all(
+        keybinds,
+        AiRepairFormatting,
+        AiRepairFormattingAction,
+    ));
+    bindings.extend(bind_all(keybinds, AiTranslate, AiTranslateAction));
+    bindings.extend(bind_all(keybinds, AiUnderlineCard, AiUnderlineCardAction));
     bindings.extend(bind_all(keybinds, EmphasizeAcronym, EmphasizeAcronymAction));
     bindings.extend(bind_all(keybinds, HighlightAcronym, HighlightAcronymAction));
     bindings.extend(bind_all(keybinds, UnderlineAcronym, UnderlineAcronymAction));
@@ -1530,6 +1566,10 @@ pub fn action_for(action: KeybindAction) -> Box<dyn Action> {
         OpenStats => Box::new(OpenStatsAction),
         AutoCite => Box::new(AutoCiteAction),
         CopyPreviousCite => Box::new(CopyPreviousCiteAction),
+        AiRepairText => Box::new(AiRepairTextAction),
+        AiRepairFormatting => Box::new(AiRepairFormattingAction),
+        AiTranslate => Box::new(AiTranslateAction),
+        AiUnderlineCard => Box::new(AiUnderlineCardAction),
         EmphasizeAcronym => Box::new(EmphasizeAcronymAction),
         HighlightAcronym => Box::new(HighlightAcronymAction),
         UnderlineAcronym => Box::new(UnderlineAcronymAction),

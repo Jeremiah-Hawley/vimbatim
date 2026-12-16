@@ -36,7 +36,7 @@ use crate::theme::{radius, space};
 pub enum PaletteAction {
     Keybind(KeybindAction),
     State(fn(&mut AppState)),
-    Url(&'static str),
+    Url(String),
     InsertParagraphs(Arc<Vec<Paragraph>>),
     OpenFile(PathBuf),
     InsertFromFile { path: PathBuf, heading: usize },
@@ -309,12 +309,18 @@ pub fn registry(timer_panel_enabled: bool) -> Vec<PaletteCommand> {
     out.push(PaletteCommand {
         label: "Open opencaselist".to_string(),
         detail: None,
-        action: PaletteAction::Url("https://opencaselist.com/"),
+        action: PaletteAction::Url("https://opencaselist.com/".into()),
     });
     out.push(PaletteCommand {
         label: "Open Tabroom".to_string(),
         detail: None,
-        action: PaletteAction::Url("https://www.tabroom.com/index/index.mhtml"),
+        action: PaletteAction::Url("https://www.tabroom.com/index/index.mhtml".into()),
+    });
+
+    out.push(PaletteCommand {
+        label: "Open AI skills folder".to_string(),
+        detail: None,
+        action: PaletteAction::Url(crate::ai::skills::skills_folder_url()),
     });
 
     if timer_panel_enabled {
@@ -645,7 +651,7 @@ impl CommandPaletteView {
                     cx.notify();
                 });
             }
-            PaletteAction::Url(url) => cx.open_url(url),
+            PaletteAction::Url(url) => cx.open_url(&url),
             PaletteAction::InsertParagraphs(p) => self.state.update(cx, |s, cx| {
                 s.insert_at_cursor((*p).clone());
                 cx.notify();

@@ -13836,17 +13836,26 @@ fn auto_cite_on_a_non_cite_line_changes_nothing_and_says_so() {
 }
 
 #[test]
-fn auto_cite_on_a_url_line_says_ai_commands_are_coming() {
+fn cite_line_is_url_only_for_a_bare_link() {
+    let s = make_state_with_paragraphs(vec![para_plain("https://example.com/a")], 0);
+    assert!(s.cite_line_is_url());
+    let s = make_state_with_paragraphs(
+        vec![para_plain(
+            "Smith 24 [John Smith, Professor, 3-1-2024, T, P, https://x.y]",
+        )],
+        0,
+    );
+    assert!(!s.cite_line_is_url());
+    let s = make_state_with_paragraphs(vec![para_plain("just words")], 0);
+    assert!(!s.cite_line_is_url());
+}
+
+#[test]
+fn auto_cite_itself_never_edits_a_url_line() {
+    // The handler sends URL lines to the AI, so the local flow only has to leave them alone.
     let mut s = make_state_with_paragraphs(vec![para_plain("https://example.com/a")], 0);
     s.auto_cite_with_year(2026);
     assert!(s.workspace.tabs[0].document.undo_stack.is_empty());
-    assert!(s
-        .ui
-        .notifications
-        .last()
-        .unwrap()
-        .message
-        .contains("AI commands"));
 }
 
 #[test]

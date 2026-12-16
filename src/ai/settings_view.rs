@@ -348,6 +348,27 @@ impl Render for AiSettingsView {
             .child(self.text_field("Instructions", Field::Instructions, p, cx))
             .child(div().child("Environment variables (NAME=value per line)"))
             .child(self.text_field("Environment", Field::Env, p, cx))
+            .child(
+                div()
+                    .flex()
+                    .justify_between()
+                    .gap(px(space::XS))
+                    .child(div().text_xs().child(format!(
+                        "Your skills: put name.md files in {} to add /name commands or replace the built-in ones",
+                        crate::ai::skills::skills_dir().display()
+                    )))
+                    .child(
+                        div()
+                            .id("ai-open-skills")
+                            .px(px(space::SM))
+                            .cursor_pointer()
+                            .bg(rgb(p.chrome_elevated))
+                            .child("Open folder")
+                            .on_click(|_, _, cx| {
+                                cx.open_url(&crate::ai::skills::skills_folder_url())
+                            }),
+                    ),
+            )
             .child(self.toggle(
                 "ai-inherit-mcp",
                 "Inherit CLI MCP servers, plugins and hooks",

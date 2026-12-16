@@ -315,18 +315,11 @@ impl AppState {
         self.edit_target(crate::cutting::fix_formatting_gaps);
     }
 
-    pub fn auto_cite(&mut self) {
-        self.auto_cite_with_year(jiff::Zoned::now().year() as u16);
-    }
-
-    /// One Cite flow: the selection, else the cursor's paragraph.
-    pub fn auto_cite_with_year(&mut self, year: u16) {
-        use crate::cutting::{classify_cite_line, style_cite_spans, CiteLine};
-        let Some(tab) = self.workspace.tabs.get(self.workspace.active_tab) else {
-            return;
-        };
+    /// The Cite flow's input: the selection, else the cursor's paragraph, as a byte range.
+    fn cite_line_range(&self) -> Option<(usize, usize)> {
+        let tab = self.workspace.tabs.get(self.workspace.active_tab)?;
         let content = tab.document.content();
-        let (base, end) = match tab.selection.filter(|(a, b)| a != b) {
+        Some(match tab.selection.filter(|(a, b)| a != b) {
             Some((a, b)) => (a.min(b), a.max(b)),
             None => (
                 content[..tab.cursor].rfind('\n').map_or(0, |i| i + 1),
@@ -334,9 +327,39 @@ impl AppState {
                     .find('\n')
                     .map_or(content.len(), |i| tab.cursor + i),
             ),
+        })
+    }
+
+    pub fn cite_line_is_url(&self) -> bool {
+        use crate::cutting::{classify_cite_line, CiteLine};
+        let Some((base, end)) = self.cite_line_range() else {
+            return false;
         };
+        let content = self.workspace.tabs[self.workspace.active_tab]
+            .document
+            .content();
+        let year = jiff::Zoned::now().year() as u16;
+        matches!(
+            classify_cite_line(&content[base..end], year),
+            CiteLine::Url(_)
+        )
+    }
+
+    pub fn auto_cite(&mut self) {
+        self.auto_cite_with_year(jiff::Zoned::now().year() as u16);
+    }
+
+    /// One Cite flow: the selection, else the cursor's paragraph.
+    pub fn auto_cite_with_year(&mut self, year: u16) {
+        use crate::cutting::{classify_cite_line, style_cite_spans, CiteLine};
+        let Some((base, end)) = self.cite_line_range() else {
+            return;
+        };
+        let content = self.workspace.tabs[self.workspace.active_tab]
+            .document
+            .content();
         match classify_cite_line(&content[base..end], year) {
-            CiteLine::Url(_) => self.info("Writing cites from links comes with AI commands"),
+            CiteLine::Url(_) => {} // the AutoCite handler sends URL lines to the AI
             CiteLine::NotACite => self.info("Couldn't find a cite on this line"),
             CiteLine::Spans(spans) => {
                 let size = self.preferences.cite_size_half_points;
