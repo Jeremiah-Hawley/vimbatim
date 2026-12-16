@@ -1274,6 +1274,32 @@ pub fn alphabetize_sections(p: &mut Vec<Paragraph>, first: usize, last: usize) -
     true
 }
 
+fn text_of(p: &Paragraph) -> String {
+    p.runs.iter().map(|r| r.text.as_str()).collect()
+}
+
+/// Dropzone label: the first heading 1-4, else the first non-empty paragraph (40 chars), else "(empty)".
+pub fn shelf_label(p: &[Paragraph]) -> String {
+    if let Some(h) = p.iter().find(|x| (1..=4).contains(&x.heading)) {
+        return text_of(h);
+    }
+    match p.iter().map(text_of).find(|t| !t.is_empty()) {
+        Some(t) => t.chars().take(40).collect(),
+        None => "(empty)".into(),
+    }
+}
+
+/// Dropzone detail: all paragraph text joined by spaces, truncated to 80 chars.
+pub fn shelf_detail(p: &[Paragraph]) -> String {
+    p.iter()
+        .map(text_of)
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(80)
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -1365,6 +1391,29 @@ mod tests {
             alignment: Alignment::default(),
             unsupported_xml: None,
         }
+    }
+
+    #[test]
+    fn shelf_label_prefers_the_first_heading_then_text() {
+        let mut tag = para(vec![run("Econ tag")]);
+        tag.heading = 4;
+        assert_eq!(shelf_label(&[para(vec![run("body")]), tag]), "Econ tag");
+        assert_eq!(shelf_label(&[para(vec![run("just body")])]), "just body");
+        assert_eq!(shelf_label(&[para(vec![run("")])]), "(empty)");
+        let long = "x".repeat(60);
+        assert_eq!(shelf_label(&[para(vec![run(&long)])]).chars().count(), 40);
+    }
+
+    #[test]
+    fn shelf_detail_joins_and_truncates() {
+        let p = [para(vec![run("a")]), para(vec![run("b")])];
+        assert_eq!(shelf_detail(&p), "a b");
+        assert_eq!(
+            shelf_detail(&[para(vec![run(&"y".repeat(200))])])
+                .chars()
+                .count(),
+            80
+        );
     }
 
     #[test]

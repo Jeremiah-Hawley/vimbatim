@@ -171,6 +171,38 @@ impl AppState {
         self.ui.command_palette = Some(CommandPaletteState::default());
     }
 
+    /// Enters a file's outline; the palette reads "Reading…" until `finish_dive`.
+    pub fn begin_dive(&mut self, path: PathBuf, saved_query: String) {
+        if let Some(p) = &mut self.ui.command_palette {
+            p.query.clear();
+            p.dive = Some(DiveState {
+                path,
+                headings: None,
+                saved_query,
+            });
+        }
+    }
+
+    pub fn finish_dive(&mut self, headings: Vec<(usize, u8, String)>) {
+        if let Some(d) = self
+            .ui
+            .command_palette
+            .as_mut()
+            .and_then(|p| p.dive.as_mut())
+        {
+            d.headings = Some(headings);
+        }
+    }
+
+    /// Leaves the outline and restores the query it was entered from.
+    pub fn end_dive(&mut self) {
+        if let Some(p) = &mut self.ui.command_palette {
+            if let Some(d) = p.dive.take() {
+                p.query = d.saved_query;
+            }
+        }
+    }
+
     pub fn close_command_palette(&mut self) {
         self.ui.command_palette = None;
         self.workspace.pending_focus_editor = Some(self.workspace.focused_pane);

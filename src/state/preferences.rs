@@ -55,6 +55,12 @@ impl AppState {
         self.save_setting("acronym_rules", &text.replace('\n', ";"));
     }
 
+    /// Saves the virtual tub's file list; newlines are stored as `;`.
+    pub fn set_tub_files(&mut self, text: &str) {
+        self.preferences.tub_files = text.to_string();
+        self.save_setting("tub_files", &text.replace('\n', ";"));
+    }
+
     pub fn toggle_page_keys_jump_headings(&mut self) {
         self.preferences.page_keys_jump_headings = !self.preferences.page_keys_jump_headings;
         self.save_flag(

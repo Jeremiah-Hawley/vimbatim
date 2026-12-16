@@ -9,11 +9,14 @@
  * document state) would separate it from the only thing that reads it.
  */
 
+use std::path::PathBuf;
+use std::sync::Arc;
+
 use gpui::prelude::*;
 use gpui::*;
 
 use crate::document_ops::FormatOp;
-use crate::docx_parser::Alignment;
+use crate::docx_parser::{Alignment, Paragraph};
 use crate::keybinds::{action_for, KeybindAction};
 use crate::state::{AppState, SidebarMode};
 use crate::theme::{radius, space};
@@ -29,16 +32,40 @@ use crate::theme::{radius, space};
 /// non-capturing closures coerce to `fn` pointers, so a ribbon format op, a
 /// Doc/Card menu row, and a settings toggle are all the same shape —
 /// `AppState::delete_tags` already had it, in the ribbon's own menu tables.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub enum PaletteAction {
     Keybind(KeybindAction),
     State(fn(&mut AppState)),
     Url(&'static str),
+    InsertParagraphs(Arc<Vec<Paragraph>>),
+    OpenFile(PathBuf),
+    InsertFromFile { path: PathBuf, heading: usize },
+    InsertQuickCard(String),
 }
 
 pub struct PaletteCommand {
-    pub label: &'static str,
+    pub label: String,
+    pub detail: Option<String>,
     pub action: PaletteAction,
+}
+
+/// Splits a scope prefix (`q`, `d`, `f` or `v` followed by a space) off the query.
+pub fn split_prefix(query: &str) -> (Option<char>, &str) {
+    let mut chars = query.chars();
+    match (chars.next(), chars.next()) {
+        (Some(c @ ('q' | 'd' | 'f' | 'v')), Some(' ')) => (Some(c), &query[2..]),
+        _ => (None, query),
+    }
+}
+
+/// Items the scoped palette searches: Quick Card names, dropzone `(label, detail)`,
+/// files, and tub `(label, file, heading paragraph index)`.
+#[derive(Default)]
+pub struct PaletteSources {
+    pub quick_cards: Vec<String>,
+    pub dropzone: Vec<(String, String)>,
+    pub files: Vec<PathBuf>,
+    pub tub: Vec<(String, PathBuf, usize)>,
 }
 
 /// Every command the palette can run, in registry order.
@@ -87,7 +114,8 @@ pub fn registry(timer_panel_enabled: bool) -> Vec<PaletteCommand> {
             continue;
         }
         out.push(PaletteCommand {
-            label: action.label(),
+            label: action.label().to_string(),
+            detail: None,
             action: PaletteAction::Keybind(*action),
         });
     }
@@ -139,7 +167,8 @@ pub fn registry(timer_panel_enabled: bool) -> Vec<PaletteCommand> {
     ];
     for (label, run) in menu_rows {
         out.push(PaletteCommand {
-            label,
+            label: label.to_string(),
+            detail: None,
             action: PaletteAction::State(*run),
         });
     }
@@ -237,7 +266,8 @@ pub fn registry(timer_panel_enabled: bool) -> Vec<PaletteCommand> {
     ];
     for (label, run) in ribbon {
         out.push(PaletteCommand {
-            label,
+            label: label.to_string(),
+            detail: None,
             action: PaletteAction::State(*run),
         });
     }
@@ -269,42 +299,41 @@ pub fn registry(timer_panel_enabled: bool) -> Vec<PaletteCommand> {
     ];
     for (label, run) in toggles {
         out.push(PaletteCommand {
-            label,
+            label: label.to_string(),
+            detail: None,
             action: PaletteAction::State(*run),
         });
     }
 
     // ── 5. Links ───────────────────────────────────────────────────────────
     out.push(PaletteCommand {
-        label: "Open opencaselist",
+        label: "Open opencaselist".to_string(),
+        detail: None,
         action: PaletteAction::Url("https://opencaselist.com/"),
     });
     out.push(PaletteCommand {
-        label: "Open Tabroom",
+        label: "Open Tabroom".to_string(),
+        detail: None,
         action: PaletteAction::Url("https://www.tabroom.com/index/index.mhtml"),
     });
 
     if timer_panel_enabled {
         out.push(PaletteCommand {
-            label: "Switch to Timer",
+            label: "Switch to Timer".to_string(),
+            detail: None,
             action: PaletteAction::State(|s| s.switch_sidebar_mode(SidebarMode::Timer)),
         });
         out.push(PaletteCommand {
-            label: "Toggle Timer Side Bar",
+            label: "Toggle Timer Side Bar".to_string(),
+            detail: None,
             action: PaletteAction::State(AppState::toggle_timer),
         });
     }
 
     // First-wins dedupe. Order matters: block 1 gets to keep its entry so the
     // command shows its key combo.
-    let mut seen: Vec<&'static str> = Vec::new();
-    out.retain(|c| {
-        let fresh = !seen.contains(&c.label);
-        if fresh {
-            seen.push(c.label);
-        }
-        fresh
-    });
+    let mut seen = std::collections::HashSet::new();
+    out.retain(|c| seen.insert(c.label.clone()));
     out
 }
 
@@ -388,13 +417,181 @@ pub fn fuzzy_score(query: &str, label: &str) -> Option<i32> {
 /// Sorted by `(score desc, label asc)` — a **total** order. Enter runs the top
 /// row, so a tie that reordered between frames would make "the top command"
 /// genuinely unpredictable.
-pub fn filtered(query: &str, timer_panel_enabled: bool) -> Vec<PaletteCommand> {
-    let mut scored: Vec<(i32, PaletteCommand)> = registry(timer_panel_enabled)
+pub fn filtered(
+    query: &str,
+    timer_panel_enabled: bool,
+    sources: &PaletteSources,
+) -> Vec<PaletteCommand> {
+    let (prefix, q) = split_prefix(query);
+    let cmd = |label: String, detail: Option<String>, action| PaletteCommand {
+        label,
+        detail,
+        action,
+    };
+    let quick = || {
+        sources
+            .quick_cards
+            .iter()
+            .map(|n| cmd(n.clone(), None, PaletteAction::InsertQuickCard(n.clone())))
+    };
+    let shelf = || {
+        sources.dropzone.iter().map(|(l, d)| {
+            // ponytail: the shelf is rebuilt per keystroke; paragraphs are fetched on activation.
+            cmd(
+                l.clone(),
+                Some(d.clone()),
+                PaletteAction::InsertParagraphs(Arc::default()),
+            )
+        })
+    };
+    let all: Vec<PaletteCommand> = match prefix {
+        Some('q') => quick().collect(),
+        Some('d') => shelf().collect(),
+        Some('f') => sources
+            .files
+            .iter()
+            .map(|p| {
+                let name = p
+                    .file_name()
+                    .map_or_else(String::new, |n| n.to_string_lossy().into());
+                cmd(name, None, PaletteAction::OpenFile(p.clone()))
+            })
+            .collect(),
+        Some(_) => sources
+            .tub
+            .iter()
+            .map(|(l, p, h)| {
+                cmd(
+                    l.clone(),
+                    None,
+                    PaletteAction::InsertFromFile {
+                        path: p.clone(),
+                        heading: *h,
+                    },
+                )
+            })
+            .collect(),
+        None => registry(timer_panel_enabled)
+            .into_iter()
+            .chain(quick())
+            .chain(shelf())
+            .collect(),
+    };
+    let mut scored: Vec<(i32, PaletteCommand)> = all
         .into_iter()
-        .filter_map(|c| fuzzy_score(query, c.label).map(|s| (s, c)))
+        .filter_map(|c| fuzzy_score(q, &c.label).map(|s| (s, c)))
         .collect();
-    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.label.cmp(b.1.label)));
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.label.cmp(&b.1.label)));
     scored.into_iter().map(|(_, c)| c).collect()
+}
+
+/// Gives dropzone rows their paragraphs: `filtered` only has labels, so match
+/// each placeholder back to the shelf by label and detail.
+// ponytail: two shelf cards with identical label and first 80 chars resolve to the first.
+fn rows(st: &mut AppState, query: &str) -> Vec<PaletteCommand> {
+    if let Some(d) = st
+        .ui()
+        .command_palette
+        .as_ref()
+        .and_then(|p| p.dive.as_ref())
+    {
+        return dive_rows(d, query);
+    }
+    let mut cmds = filtered(
+        query,
+        st.preferences().timer_panel_enabled,
+        &st.palette_sources(query),
+    );
+    for c in &mut cmds {
+        if let PaletteAction::InsertParagraphs(p) = &mut c.action {
+            if let Some((_, paras)) = st.ui().dropzone.iter().find(|(l, ps)| {
+                *l == c.label && Some(crate::document_ops::shelf_detail(ps)) == c.detail
+            }) {
+                *p = Arc::new(paras.clone());
+            }
+        }
+    }
+    cmds
+}
+
+/// A dived file's headings ranked for `query` (document order on ties),
+/// indented by level. Empty while the file is still being read.
+fn dive_rows(d: &crate::state::DiveState, query: &str) -> Vec<PaletteCommand> {
+    let mut hits: Vec<_> = d
+        .headings
+        .iter()
+        .flatten()
+        .filter_map(|(i, lvl, text)| fuzzy_score(query, text).map(|s| (s, *i, *lvl, text)))
+        .collect();
+    hits.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    hits.into_iter()
+        .map(|(_, i, lvl, text)| PaletteCommand {
+            label: format!("{}{text}", "    ".repeat(lvl as usize - 1)),
+            detail: Some(["Pocket", "Hat", "Block", "Tag"][lvl as usize - 1].into()),
+            action: PaletteAction::InsertFromFile {
+                path: d.path.clone(),
+                heading: i,
+            },
+        })
+        .collect()
+}
+
+/// Tab on an `f` row: show that file's outline. The parse runs on the
+/// background executor so typing never waits on a large file.
+fn dive(
+    state: &Entity<AppState>,
+    path: PathBuf,
+    query: String,
+    cx: &mut Context<CommandPaletteView>,
+) {
+    let open = state.update(cx, |s, cx| {
+        s.begin_dive(path.clone(), query);
+        cx.notify();
+        // An open tab wins (unsaved edits), and costs nothing to read.
+        s.workspace()
+            .tabs
+            .iter()
+            .any(|t| t.file_path.as_deref() == Some(path.as_path()))
+            .then(|| s.paragraphs_for_path(&path))
+    });
+    if let Some(Ok(p)) = open {
+        return state.update(cx, |s, _| s.finish_dive(crate::outline_cache::headings(&p)));
+    }
+    let state = state.clone();
+    cx.spawn(async move |_this, cx| {
+        let bg_path = path.clone();
+        let (stamp, parsed) = cx
+            .background_executor()
+            .spawn(async move {
+                let stamp = crate::file_safety::disk_stamp(&bg_path);
+                let parsed = crate::docx_parser::parse_docx(&bg_path)
+                    .map(|(p, _)| p)
+                    .map_err(|e| e.to_string());
+                (stamp, parsed)
+            })
+            .await;
+        state.update(cx, |s, cx| {
+            // ponytail: parses even when the cache already has this file; check the stamp first if dives feel slow.
+            let result = s.outline_cache.get_or_parse_with(&path, stamp, |_| parsed);
+            // Esc or another dive may have happened meanwhile.
+            let current = s
+                .ui()
+                .command_palette
+                .as_ref()
+                .and_then(|c| c.dive.as_ref())
+                .is_some_and(|d| d.path == path);
+            match result {
+                Ok(p) if current => s.finish_dive(crate::outline_cache::headings(&p)),
+                Err(e) if current => {
+                    s.end_dive();
+                    s.info(format!("Could not read {}: {e}", path.display()));
+                }
+                _ => {}
+            }
+            cx.notify();
+        });
+    })
+    .detach();
 }
 
 /// How many rows the panel shows at once. Enter runs the first of them, so
@@ -449,6 +646,28 @@ impl CommandPaletteView {
                 });
             }
             PaletteAction::Url(url) => cx.open_url(url),
+            PaletteAction::InsertParagraphs(p) => self.state.update(cx, |s, cx| {
+                s.insert_at_cursor((*p).clone());
+                cx.notify();
+            }),
+            PaletteAction::OpenFile(path) => self.state.update(cx, |s, cx| {
+                s.open_file(path);
+                cx.notify();
+            }),
+            PaletteAction::InsertQuickCard(name) => self.state.update(cx, |s, cx| {
+                let profile = s.preferences().quick_card_profile.clone();
+                match crate::quick_cards::load(&s.quick_cards_root, &profile, &name) {
+                    Some(card) => {
+                        s.insert_at_cursor(card);
+                    }
+                    None => s.info(format!("No Quick Card named {name}")),
+                }
+                cx.notify();
+            }),
+            PaletteAction::InsertFromFile { path, heading } => self.state.update(cx, |s, cx| {
+                s.insert_from_file(&path, heading);
+                cx.notify();
+            }),
         }
         cx.notify();
     }
@@ -471,20 +690,42 @@ impl CommandPaletteView {
         match key {
             "escape" => {
                 self.state.update(cx, |s, cx| {
-                    s.close_command_palette();
+                    if s.ui()
+                        .command_palette
+                        .as_ref()
+                        .is_some_and(|p| p.dive.is_some())
+                    {
+                        s.end_dive();
+                    } else {
+                        s.close_command_palette();
+                    }
                     cx.notify();
                 });
+            }
+            "tab" => {
+                let query = self.query(cx);
+                let top = self
+                    .state
+                    .update(cx, |s, _| rows(s, &query))
+                    .into_iter()
+                    .next();
+                if let Some(PaletteCommand {
+                    action: PaletteAction::OpenFile(path),
+                    ..
+                }) = top
+                {
+                    dive(&self.state, path, query, cx);
+                }
             }
             "enter" => {
                 // Per the spec, Enter runs "the top recommended command" —
                 // there is no separate selection to track.
                 let query = self.query(cx);
-                if let Some(top) = filtered(
-                    &query,
-                    self.state.read(cx).preferences().timer_panel_enabled,
-                )
-                .into_iter()
-                .next()
+                if let Some(top) = self
+                    .state
+                    .update(cx, |s, _| rows(s, &query))
+                    .into_iter()
+                    .next()
                 {
                     self.activate(top.action, window, cx);
                 }
@@ -543,10 +784,8 @@ impl Render for CommandPaletteView {
             self.focus_handle.clone().focus(window, cx);
         }
 
-        let results = filtered(
-            &palette.query,
-            self.state.read(cx).preferences().timer_panel_enabled,
-        );
+        let results = self.state.update(cx, |s, _| rows(s, &palette.query));
+        let reading = palette.dive.as_ref().is_some_and(|d| d.headings.is_none());
         let total = results.len();
 
         div()
@@ -586,7 +825,13 @@ impl Render for CommandPaletteView {
                     .child(if palette.query.is_empty() {
                         div()
                             .text_color(rgb(p.text_faint))
-                            .child("Search commands…")
+                            .child(match &palette.dive {
+                                Some(d) => format!(
+                                    "Search {}…",
+                                    d.path.file_name().unwrap_or_default().to_string_lossy()
+                                ),
+                                None => "Search commands…".into(),
+                            })
                             .into_any_element()
                     } else {
                         div().child(palette.query.clone()).into_any_element()
@@ -601,7 +846,11 @@ impl Render for CommandPaletteView {
                         .py(px(space::XS))
                         .text_xs()
                         .text_color(rgb(p.text_faint))
-                        .child("No matching command"),
+                        .child(if reading {
+                            "Reading…"
+                        } else {
+                            "No matching command"
+                        }),
                 )
             })
             // ── Results ────────────────────────────────────────────────────
@@ -613,11 +862,11 @@ impl Render for CommandPaletteView {
                     .map(|(i, command)| {
                         // The top row is what Enter runs, so it reads as selected.
                         let is_top = i == 0;
-                        let action = command.action;
+                        let action = command.action.clone();
                         // Only a bindable action has a combo to show.
-                        let combo = match action {
+                        let combo = match &action {
                             PaletteAction::Keybind(a) => {
-                                let c = keybinds.get(a);
+                                let c = keybinds.get(*a);
                                 (!c.is_unbound()).then(|| c.display_string())
                             }
                             _ => None,
@@ -642,9 +891,19 @@ impl Render for CommandPaletteView {
                                 })
                             })
                             .on_click(cx.listener(move |this, _ev, window, cx| {
-                                this.activate(action, window, cx);
+                                this.activate(action.clone(), window, cx);
                             }))
                             .child(div().flex_1().min_w_0().truncate().child(command.label))
+                            .when_some(command.detail, |d, detail| {
+                                d.child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_xs()
+                                        .text_color(rgb(p.text_faint))
+                                        .child(detail),
+                                )
+                            })
                             .when_some(combo, |d, combo| {
                                 d.child(
                                     div()
@@ -674,8 +933,9 @@ mod tests {
     // Only what's needed — `use gpui::*` at module scope shadows std's
     // `#[test]` with gpui's own async-test macro (same trap `text_editor.rs`
     // and `file_explorer.rs` document in their own test modules).
-    use super::{filtered, fuzzy_score, registry, PaletteAction};
+    use super::{filtered, fuzzy_score, registry, split_prefix, PaletteAction, PaletteSources};
     use crate::keybinds::KeybindAction;
+    use std::path::PathBuf;
 
     #[test]
     fn registry_has_no_duplicate_labels() {
@@ -683,7 +943,7 @@ mod tests {
         // separate ways (keybind, ribbon, Card Menu row) and would otherwise
         // appear three times.
         let commands = registry(false);
-        let mut labels: Vec<&str> = commands.iter().map(|c| c.label).collect();
+        let mut labels: Vec<&str> = commands.iter().map(|c| c.label.as_str()).collect();
         labels.sort_unstable();
         let mut deduped = labels.clone();
         deduped.dedup();
@@ -702,7 +962,7 @@ mod tests {
             commands.len()
         );
         for c in &commands {
-            if let PaletteAction::Keybind(a) = c.action {
+            if let PaletteAction::Keybind(a) = c.action.clone() {
                 assert!(
                     KeybindAction::all().contains(&a),
                     "{a:?} is not a real action"
@@ -772,8 +1032,11 @@ mod tests {
     fn fuzzy_matches_initials_and_ranks_them_first() {
         // The headline case: "cf" should find Clear Formatting, and rank it
         // above a label that merely happens to contain a c before an f.
-        let ranked = filtered("cf", false);
-        assert_eq!(ranked.first().map(|c| c.label), Some("Clear Formatting"));
+        let ranked = filtered("cf", false, &PaletteSources::default());
+        assert_eq!(
+            ranked.first().map(|c| c.label.as_str()),
+            Some("Clear Formatting")
+        );
     }
 
     #[test]
@@ -781,7 +1044,9 @@ mod tests {
         // A contiguous run beats scattered initials: "hili" sits inside
         // "Highlight" as one block.
         assert_eq!(
-            filtered("hili", false).first().map(|c| c.label),
+            filtered("hili", false, &PaletteSources::default())
+                .first()
+                .map(|c| c.label.as_str()),
             Some("Highlight")
         );
     }
@@ -791,7 +1056,9 @@ mod tests {
         // "save" is a prefix of both "Save" and "Save As"; the exact one wins
         // on the length tiebreak.
         assert_eq!(
-            filtered("save", false).first().map(|c| c.label),
+            filtered("save", false, &PaletteSources::default())
+                .first()
+                .map(|c| c.label.as_str()),
             Some("Save")
         );
     }
@@ -804,21 +1071,104 @@ mod tests {
 
     #[test]
     fn empty_query_returns_the_whole_registry() {
-        assert_eq!(filtered("", false).len(), registry(false).len());
+        assert_eq!(
+            filtered("", false, &PaletteSources::default()).len(),
+            registry(false).len()
+        );
     }
 
     #[test]
     fn a_query_matching_nothing_returns_no_rows() {
-        assert!(filtered("zzzqqqxxx", false).is_empty());
+        assert!(filtered("zzzqqqxxx", false, &PaletteSources::default()).is_empty());
     }
 
     #[test]
     fn ranking_is_a_total_order_so_the_top_row_is_stable() {
         // Enter runs row 0; if ties reordered between frames, "the top
         // recommended command" would be unpredictable.
-        let a: Vec<&str> = filtered("to", false).iter().map(|c| c.label).collect();
-        let b: Vec<&str> = filtered("to", false).iter().map(|c| c.label).collect();
+        let a: Vec<String> = filtered("to", false, &PaletteSources::default())
+            .into_iter()
+            .map(|c| c.label)
+            .collect();
+        let b: Vec<String> = filtered("to", false, &PaletteSources::default())
+            .into_iter()
+            .map(|c| c.label)
+            .collect();
         assert_eq!(a, b);
         assert!(a.windows(2).all(|w| w[0] != w[1]));
+    }
+
+    #[test]
+    fn split_prefix_needs_the_space() {
+        assert_eq!(split_prefix("q over"), (Some('q'), "over"));
+        assert_eq!(split_prefix("quick"), (None, "quick"));
+        assert_eq!(split_prefix("f "), (Some('f'), ""));
+        assert_eq!(split_prefix("q"), (None, "q"));
+        assert_eq!(split_prefix("x thing"), (None, "x thing"));
+    }
+
+    fn sources() -> PaletteSources {
+        PaletteSources {
+            quick_cards: vec!["overview".into(), "other".into()],
+            dropzone: vec![("Econ tag".into(), "first 80 chars".into())],
+            files: vec![PathBuf::from("/d/Aff.docx"), PathBuf::from("/d/Neg.docx")],
+            tub: vec![(
+                "Econ DA \u{2014} Aff.docx".into(),
+                PathBuf::from("/d/Aff.docx"),
+                3,
+            )],
+        }
+    }
+
+    #[test]
+    fn quick_card_prefix_lists_only_quick_cards_ranked() {
+        let out = filtered("q over", false, &sources());
+        assert_eq!(out[0].label, "overview");
+        assert!(out
+            .iter()
+            .all(|c| matches!(c.action, PaletteAction::InsertQuickCard(_))));
+    }
+
+    #[test]
+    fn dropzone_file_and_tub_prefixes_pick_their_source() {
+        let d = filtered("d ", false, &sources());
+        assert_eq!(d.len(), 1);
+        assert!(matches!(d[0].action, PaletteAction::InsertParagraphs(_)));
+        assert_eq!(d[0].detail.as_deref(), Some("first 80 chars"));
+        let f = filtered("f neg", false, &sources());
+        assert_eq!(f[0].label, "Neg.docx");
+        assert!(matches!(f[0].action, PaletteAction::OpenFile(_)));
+        let v = filtered("v econ", false, &sources());
+        assert!(matches!(
+            v[0].action,
+            PaletteAction::InsertFromFile { heading: 3, .. }
+        ));
+    }
+
+    #[test]
+    fn no_prefix_blends_commands_quick_cards_and_dropzone() {
+        let out = filtered("over", false, &sources());
+        assert!(out.iter().any(|c| c.label == "overview"));
+    }
+
+    #[test]
+    fn f_source_makes_no_file_reads() {
+        let src = PaletteSources {
+            files: (0..2000)
+                .map(|i| PathBuf::from(format!("/no/such/dir/{i}.docx")))
+                .collect(),
+            ..Default::default()
+        };
+        let out = filtered("f ", false, &src);
+        assert_eq!(out.len(), 2000);
+        assert!(out
+            .iter()
+            .all(|c| matches!(c.action, PaletteAction::OpenFile(_))));
+    }
+
+    #[test]
+    fn registry_commands_are_unchanged_by_the_string_label_change() {
+        let out = filtered("save", false, &PaletteSources::default());
+        assert!(out.iter().any(|c| c.label == "Save"));
     }
 }

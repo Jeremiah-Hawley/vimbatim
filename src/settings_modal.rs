@@ -30,6 +30,7 @@ enum WordListTarget {
     Search,
     Autocorrect,
     Acronyms,
+    Tub,
 }
 
 /// Custom-dash choices: `(settings.conf value, label)`.
@@ -240,6 +241,7 @@ impl SettingsModal {
             WordListTarget::Search => self.state.read(cx).search_word_list_text(),
             WordListTarget::Autocorrect => self.state.read(cx).autocorrect_list_text(),
             WordListTarget::Acronyms => self.state.read(cx).preferences().acronym_rules.clone(),
+            WordListTarget::Tub => self.state.read(cx).preferences().tub_files.clone(),
         };
         self.editing_word_list = Some(target);
         self.focus_handle.clone().focus(window, cx);
@@ -293,6 +295,7 @@ impl SettingsModal {
             match target {
                 Some(WordListTarget::Autocorrect) => s.set_autocorrect_list(&text),
                 Some(WordListTarget::Acronyms) => s.set_acronym_rules(&text),
+                Some(WordListTarget::Tub) => s.set_tub_files(&text),
                 _ => s.set_search_word_list(&text),
             }
             cx.notify();
@@ -689,6 +692,14 @@ impl SettingsModal {
                 .lines()
                 .map(ToString::to_string)
                 .collect(),
+            WordListTarget::Tub => self
+                .state
+                .read(cx)
+                .preferences()
+                .tub_files
+                .lines()
+                .map(ToString::to_string)
+                .collect(),
         };
         let editing = self.editing_word_list == Some(target);
         // While editing, paint the live buffer (which can hold a trailing
@@ -725,6 +736,12 @@ impl SettingsModal {
                         (WordListTarget::Acronyms, true) => {
                             "One \"phrase = LETTERS\" per line. Enter starts a new line; Esc when you're done."
                         }
+                        (WordListTarget::Tub, true) => {
+                            "One file path per line. Enter starts a new line; Esc when you're done."
+                        }
+                        (WordListTarget::Tub, false) => {
+                            "Virtual tub: .docx files the \"v \" palette search reads blocks from, one path per line. Click to edit."
+                        }
                         (WordListTarget::Acronyms, false) => {
                             "Acronym rules, one \"phrase = LETTERS\" per line (e.g. weapons of mass destruction = WMD). Click to edit."
                         }
@@ -736,6 +753,7 @@ impl SettingsModal {
                         WordListTarget::Search => "search-word-list-box",
                         WordListTarget::Autocorrect => "autocorrect-list-box",
                         WordListTarget::Acronyms => "acronym-rules-box",
+                        WordListTarget::Tub => "tub-files-box",
                     })
                     .w_full()
                     .min_h(px(96.0))

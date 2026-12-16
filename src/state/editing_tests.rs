@@ -501,6 +501,9 @@ pub(crate) fn make_state(
         settings_path: std::env::temp_dir().join("vimbatim_test_settings.conf"),
         versions_root: std::env::temp_dir()
             .join(format!("vimbatim_test_versions_{}", std::process::id())),
+        quick_cards_root: std::env::temp_dir()
+            .join(format!("vimbatim_test_quickcards_{}", std::process::id())),
+        outline_cache: Default::default(),
         user_dictionary: Rc::new(HashSet::new()),
     }
 }
@@ -14603,4 +14606,232 @@ fn only_a_detached_damaged_tab_can_be_repaired() {
     assert!(!s.workspace.tabs[0].can_repair());
     s.workspace.tabs[0].damaged_path = Some("/r/Broken.docx".into());
     assert!(s.workspace.tabs[0].can_repair());
+}
+
+#[test]
+fn insert_at_cursor_is_one_undo_step() {
+    let mut s = make_state("one\ntwo", 0, None);
+    assert!(s.insert_at_cursor(vec![para_plain("x")]));
+    assert_eq!(s.workspace.tabs[0].document.content(), "x\none\ntwo");
+    s.undo();
+    assert_eq!(s.workspace.tabs[0].document.content(), "one\ntwo");
+}
+
+#[test]
+fn palette_sources_flattens_the_file_tree_without_reading_files() {
+    let mut s = make_state("", 0, None);
+    s.workspace.file_tree = vec![
+        FileNode::Dir {
+            name: "d".into(),
+            path: "/d".into(),
+            expanded: false,
+            children: vec![FileNode::File {
+                name: "a.docx".into(),
+                path: "/d/a.docx".into(),
+            }],
+        },
+        FileNode::File {
+            name: "b.docx".into(),
+            path: "/b.docx".into(),
+        },
+    ];
+    let src = s.palette_sources("");
+    assert_eq!(
+        src.files,
+        [PathBuf::from("/d/a.docx"), PathBuf::from("/b.docx")]
+    );
+}
+
+#[test]
+fn send_to_dropzone_parks_the_card_and_leaves_the_doc() {
+    let mut s = make_state_with_paragraphs(vec![tag_para("T1"), para_plain("b1")], 4);
+    s.send_to_dropzone();
+    assert_eq!(s.ui.dropzone.len(), 1);
+    assert_eq!(s.ui.dropzone[0].0, "T1");
+    assert_eq!(s.workspace.tabs[0].document.content(), "T1\nb1");
+    assert!(s.workspace.tabs[0].document.undo_stack.is_empty());
+}
+
+#[test]
+fn dropzone_insert_keeps_the_card_on_the_shelf() {
+    let mut s = make_state_with_paragraphs(vec![tag_para("T1"), para_plain("b1")], 4);
+    s.send_to_dropzone();
+    let card = s.ui.dropzone[0].1.clone();
+    assert!(s.insert_at_cursor(card));
+    assert_eq!(s.ui.dropzone.len(), 1);
+    s.undo();
+    assert_eq!(s.workspace.tabs[0].document.content(), "T1\nb1");
+}
+
+#[test]
+fn clear_dropzone_empties_it_and_the_palette_list() {
+    let mut s = make_state_with_paragraphs(vec![tag_para("T1")], 0);
+    s.send_to_dropzone();
+    assert_eq!(s.palette_sources("").dropzone.len(), 1);
+    s.clear_dropzone();
+    assert!(s.ui.dropzone.is_empty());
+    assert!(s.palette_sources("").dropzone.is_empty());
+}
+
+#[test]
+fn send_to_dropzone_with_nothing_to_park_says_so() {
+    let mut s = make_state_with_paragraphs(vec![para_plain("intro")], 0);
+    s.send_to_dropzone();
+    assert!(s.ui.dropzone.is_empty());
+    assert!(!s.ui.notifications.is_empty());
+}
+
+#[test]
+fn expand_quick_card_replaces_the_word_and_undoes_in_one_step() {
+    let mut s = make_state("see overview", 12, None);
+    s.quick_cards_root = fresh_dir("qc_expand");
+    crate::quick_cards::save(
+        &s.quick_cards_root,
+        "Default",
+        "overview",
+        &[tag_para("Tag"), para_plain("body")],
+        s.new_doc_style(),
+    )
+    .unwrap();
+    s.expand_quick_card();
+    assert_eq!(s.workspace.tabs[0].document.content(), "see \nTag\nbody");
+    s.undo();
+    assert_eq!(s.workspace.tabs[0].document.content(), "see overview");
+}
+
+#[test]
+fn expand_with_no_matching_card_changes_nothing_and_says_so() {
+    let mut s = make_state("see nothing", 11, None);
+    s.quick_cards_root = fresh_dir("qc_nomatch");
+    s.expand_quick_card();
+    assert_eq!(s.workspace.tabs[0].document.content(), "see nothing");
+    assert!(s.workspace.tabs[0].document.undo_stack.is_empty());
+    assert!(s
+        .ui
+        .notifications
+        .last()
+        .unwrap()
+        .message
+        .contains("No Quick Card named"));
+}
+
+#[test]
+fn expand_is_case_sensitive_and_needs_the_word_to_end_at_the_cursor() {
+    let mut s = make_state("see Overview more", 12, None); // cursor after "Overview"
+    s.quick_cards_root = fresh_dir("qc_case");
+    crate::quick_cards::save(
+        &s.quick_cards_root,
+        "Default",
+        "overview",
+        &[para_plain("x")],
+        s.new_doc_style(),
+    )
+    .unwrap();
+    s.expand_quick_card();
+    assert_eq!(s.workspace.tabs[0].document.content(), "see Overview more");
+}
+
+#[test]
+fn add_quick_card_saves_the_selection_under_the_name_and_rejects_bad_names() {
+    let mut s = make_state_with_paragraphs(vec![tag_para("T"), para_plain("b")], 0);
+    s.quick_cards_root = fresh_dir("qc_add");
+    s.workspace.tabs[0].selection = Some((0, 3));
+    s.add_quick_card("mine");
+    assert_eq!(
+        crate::quick_cards::list(&s.quick_cards_root, "Default"),
+        ["mine"]
+    );
+    s.add_quick_card("a/b");
+    assert_eq!(
+        crate::quick_cards::list(&s.quick_cards_root, "Default"),
+        ["mine"]
+    );
+    assert!(s.ui.notifications.last().unwrap().message.contains("name"));
+}
+
+#[test]
+fn insert_from_file_prefers_the_open_tabs_unsaved_paragraphs() {
+    let mut s =
+        make_state_with_paragraphs(vec![tag_para("Open tag"), para_plain("unsaved body")], 0);
+    s.workspace.tabs[0].file_path = Some("/never/read/Aff.docx".into()); // the file does not exist
+    let t = s.push_empty_tab();
+    s.workspace.active_tab = s.tab_index(t).unwrap();
+    assert!(s.insert_from_file(Path::new("/never/read/Aff.docx"), 0));
+    assert_eq!(
+        s.workspace.tabs[1].document.content(),
+        "Open tag\nunsaved body"
+    );
+}
+
+#[test]
+fn insert_from_file_reads_a_closed_file_through_the_cache() {
+    let dir = fresh_dir("h3_closed");
+    let path = dir.join("Neg.docx");
+    let mut s = make_state("", 0, None);
+    create_new_docx(&[tag_para("T"), para_plain("b")], &path, s.new_doc_style()).unwrap();
+    assert!(s.insert_from_file(&path, 0));
+    assert_eq!(s.workspace.tabs[0].document.content(), "T\nb");
+    s.undo();
+    assert_eq!(s.workspace.tabs[0].document.content(), "");
+}
+
+#[test]
+fn insert_from_file_with_a_missing_file_says_so() {
+    let mut s = make_state("", 0, None);
+    assert!(!s.insert_from_file(Path::new("/no/such.docx"), 0));
+    assert!(!s.ui.notifications.is_empty());
+}
+
+#[test]
+fn tub_rows_are_heading_dash_file_name_and_only_built_for_the_v_prefix() {
+    let dir = fresh_dir("h4_tub");
+    let path = dir.join("Aff.docx");
+    let mut s = make_state("", 0, None);
+    create_new_docx(
+        &[tag_para("Econ DA"), para_plain("b")],
+        &path,
+        s.new_doc_style(),
+    )
+    .unwrap();
+    s.preferences.tub_files = path.to_string_lossy().into_owned();
+    assert!(s.palette_sources("f ").tub.is_empty());
+    let tub = s.palette_sources("v ").tub;
+    assert_eq!(tub.len(), 1);
+    assert_eq!(tub[0].0, "Econ DA \u{2014} Aff.docx");
+    assert_eq!((tub[0].1.clone(), tub[0].2), (path, 0));
+}
+
+#[test]
+fn begin_dive_marks_the_palette_reading_until_headings_arrive() {
+    let mut s = make_state("", 0, None);
+    s.open_command_palette();
+    s.begin_dive(PathBuf::from("/d/Aff.docx"), "f aff".into());
+    let dive =
+        s.ui.command_palette
+            .as_ref()
+            .unwrap()
+            .dive
+            .as_ref()
+            .unwrap();
+    assert!(dive.headings.is_none()); // the row shows "Reading..."
+    s.finish_dive(vec![(0, 3, "Econ".into())]);
+    let dive =
+        s.ui.command_palette
+            .as_ref()
+            .unwrap()
+            .dive
+            .as_ref()
+            .unwrap();
+    assert_eq!(dive.headings.as_ref().unwrap().len(), 1);
+}
+
+#[test]
+fn leaving_a_dive_restores_the_old_query() {
+    let mut s = make_state("", 0, None);
+    s.open_command_palette();
+    s.begin_dive(PathBuf::from("/d/Aff.docx"), "f aff".into());
+    s.end_dive();
+    let st = s.ui.command_palette.as_ref().unwrap();
+    assert!(st.dive.is_none());
+    assert_eq!(st.query, "f aff");
 }

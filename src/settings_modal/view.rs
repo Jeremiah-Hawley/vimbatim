@@ -309,6 +309,7 @@ impl SettingsModal {
                     })),
             )
             .child(self.render_word_list_box(WordListTarget::Acronyms, p, cx))
+            .child(self.render_word_list_box(WordListTarget::Tub, p, cx))
             .child(div().h(px(1.0)).bg(rgb(p.border_subtle)))
             // ── Typing aids ───────────────────────────────────────────────
             .child(

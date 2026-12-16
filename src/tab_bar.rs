@@ -497,6 +497,11 @@ impl Render for TabBar {
         let secondary_idx = state.pane_tab_index(crate::state::Pane::Secondary);
         let speech_id = state.speech_tab_id();
         let speech_prompt = state.ui().speech_prompt.clone();
+        let prompt_label = if state.ui().quick_card_prompt {
+            "Quick Card name"
+        } else {
+            "Speech doc name"
+        };
         let _ = state;
         if speech_prompt.is_some() && !self.rename_focus.is_focused(window) {
             self.rename_focus.focus(window, cx);
@@ -994,7 +999,7 @@ impl Render for TabBar {
                 .bg(rgb(p.editor_bg))
                 .border_1()
                 .border_color(rgb(p.accent_muted))
-                .child(format!("Speech doc name: {buf}\u{258f}"))
+                .child(format!("{prompt_label}: {buf}\u{258f}"))
         });
         bar.child(tab_scroll_area)
             .child(new_btn_fixed)

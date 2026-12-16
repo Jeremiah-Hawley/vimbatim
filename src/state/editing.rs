@@ -69,6 +69,168 @@ impl AppState {
         true
     }
 
+    /// Inserts `paragraphs` at the active tab's cursor as one undo step.
+    pub(crate) fn insert_at_cursor(&mut self, paragraphs: Vec<Paragraph>) -> bool {
+        let Some(tab) = self
+            .workspace
+            .tabs
+            .get(self.workspace.active_tab)
+            .map(|t| t.id)
+        else {
+            return false;
+        };
+        let at = self.cursor_insert_index(tab);
+        self.insert_paragraphs_into(tab, at, paragraphs)
+    }
+
+    /// Parks the selection, else the cursor's card, on the session-only shelf.
+    pub(crate) fn send_to_dropzone(&mut self) {
+        let Some(p) = self.copy_source() else {
+            return self.info("Put the cursor in a card or select text");
+        };
+        // ponytail: shelf is unbounded; cap it if sessions park hundreds.
+        self.ui
+            .dropzone
+            .push((crate::document_ops::shelf_label(&p), p));
+        self.info("Sent to dropzone");
+    }
+
+    pub(crate) fn clear_dropzone(&mut self) {
+        self.ui.dropzone.clear();
+    }
+
+    /// Saves the selection, else the cursor's card, as a Quick Card in the current profile.
+    pub(crate) fn add_quick_card(&mut self, name: &str) {
+        let Some(card) = self.copy_source() else {
+            return self.info("Put the cursor in a card or select text");
+        };
+        let profile = self.preferences.quick_card_profile.clone();
+        let style = self.new_doc_style();
+        match crate::quick_cards::save(&self.quick_cards_root, &profile, name.trim(), &card, style)
+        {
+            Ok(()) => self.info(format!("Saved Quick Card {}", name.trim())),
+            Err(e) => self.info(e),
+        }
+    }
+
+    /// The current profile's folder, created so the OS file manager can open it.
+    pub(crate) fn quick_cards_dir(&self) -> PathBuf {
+        let d =
+            crate::quick_cards::dir(&self.quick_cards_root, &self.preferences.quick_card_profile);
+        std::fs::create_dir_all(&d).ok();
+        d
+    }
+
+    /// Opens the tab bar's one-line prompt for a Quick Card name.
+    pub(crate) fn ask_quick_card_name(&mut self) {
+        self.ui.quick_card_prompt = true;
+        self.ui.speech_prompt = Some(String::new());
+    }
+
+    /// Replaces the word ending at the cursor with the Quick Card of that name, one undo step.
+    pub(crate) fn expand_quick_card(&mut self) {
+        let Some(tab) = self.workspace.tabs.get(self.workspace.active_tab) else {
+            return;
+        };
+        let content = tab.document.content();
+        let cur = tab.cursor.min(content.len());
+        if !content.is_char_boundary(cur) {
+            return;
+        }
+        let line = content[..cur].rsplit('\n').next().unwrap_or("");
+        let Some((_, word)) = crate::quick_cards::word_before(line) else {
+            return self.info("No Quick Card named (put the cursor right after the word)");
+        };
+        let (start, word) = (cur - word.len(), word.to_string());
+        let profile = &self.preferences.quick_card_profile;
+        let Some(card) = crate::quick_cards::load(&self.quick_cards_root, profile, &word) else {
+            return self.info(format!("No Quick Card named {word}"));
+        };
+        let (paras, end) =
+            crate::quick_cards::expand_into(tab.document.paragraphs(), start, cur, &card);
+        self.push_undo_snapshot();
+        let tab = &mut self.workspace.tabs[self.workspace.active_tab];
+        tab.document.replace_paragraphs(paras);
+        tab.cursor = end;
+        tab.selection = None;
+        tab.document.is_modified = true;
+    }
+
+    /// A file's paragraphs: the open tab's (unsaved edits included) when one has the file, else the cache.
+    pub(crate) fn paragraphs_for_path(
+        &mut self,
+        path: &Path,
+    ) -> Result<Arc<Vec<Paragraph>>, String> {
+        if let Some(t) = self
+            .workspace
+            .tabs
+            .iter()
+            .find(|t| t.file_path.as_deref() == Some(path))
+        {
+            return Ok(Arc::new(t.document.paragraphs().to_vec()));
+        }
+        self.outline_cache.get_or_parse(path)
+    }
+
+    /// Inserts the section under `heading` (a paragraph index in that file) at the cursor.
+    pub(crate) fn insert_from_file(&mut self, path: &Path, heading: usize) -> bool {
+        let section = match self.paragraphs_for_path(path) {
+            Ok(p) => crate::outline_cache::section(&p, heading),
+            Err(e) => {
+                self.info(format!("Could not read {}: {e}", path.display()));
+                return false;
+            }
+        };
+        if section.is_empty() {
+            self.info("That heading is no longer in the file");
+            return false;
+        }
+        self.insert_at_cursor(section)
+    }
+
+    /// What the scoped palette searches. Reads no files.
+    pub(crate) fn palette_sources(
+        &mut self,
+        query: &str,
+    ) -> crate::command_palette::PaletteSources {
+        // ponytail: tub files parse on the UI thread the first time (then cached); move to the background if a big tub stutters.
+        let mut tub = Vec::new();
+        if crate::command_palette::split_prefix(query).0 == Some('v') {
+            for path in self
+                .preferences
+                .tub_files
+                .clone()
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+            {
+                let path = PathBuf::from(path);
+                let name = path
+                    .file_name()
+                    .map_or_else(String::new, |n| n.to_string_lossy().into());
+                if let Ok(p) = self.paragraphs_for_path(&path) {
+                    for (i, _, text) in crate::outline_cache::headings(&p) {
+                        tub.push((format!("{text} \u{2014} {name}"), path.clone(), i));
+                    }
+                }
+            }
+        }
+        crate::command_palette::PaletteSources {
+            dropzone: self
+                .ui
+                .dropzone
+                .iter()
+                .map(|(l, p)| (l.clone(), crate::document_ops::shelf_detail(p)))
+                .collect(),
+            quick_cards: crate::quick_cards::list(
+                &self.quick_cards_root,
+                &self.preferences.quick_card_profile,
+            ),
+            files: crate::outline_cache::flatten_files(&self.workspace.file_tree),
+            tub,
+        }
+    }
+
     /// Byte range cutting commands act on: a non-empty selection, else the
     /// cursor's card.
     pub fn cutting_target(&self) -> Option<(usize, usize)> {
@@ -569,6 +731,8 @@ impl AppState {
             zoom: 1.0,
             settings_path: settings_path.to_path_buf(),
             versions_root: crate::recovery::app_data_dir().join("versions"),
+            quick_cards_root: crate::recovery::app_data_dir().join("quickcards"),
+            outline_cache: Default::default(),
             user_dictionary: Rc::new(load_user_dictionary(&user_dictionary_path())),
         }
     }

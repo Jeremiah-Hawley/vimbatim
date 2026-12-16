@@ -307,6 +307,11 @@ pub enum KeybindAction {
     DeleteTags,
     SendToSpeech,
     SendToSpeechEnd,
+    SendToDropzone,
+    ClearDropzone,
+    AddQuickCard,
+    ExpandQuickCard,
+    ManageQuickCards,
     MarkSpeechDoc,
     NewSpeechDoc,
     DropMarker,
@@ -406,6 +411,11 @@ impl KeybindAction {
             DeleteTags,
             SendToSpeech,
             SendToSpeechEnd,
+            SendToDropzone,
+            ClearDropzone,
+            AddQuickCard,
+            ExpandQuickCard,
+            ManageQuickCards,
             MarkSpeechDoc,
             NewSpeechDoc,
             DropMarker,
@@ -505,6 +515,11 @@ impl KeybindAction {
             DeleteTags => "Delete Tags",
             SendToSpeech => "Send to Speech Doc",
             SendToSpeechEnd => "Send to End of Speech Doc",
+            SendToDropzone => "Send to Dropzone",
+            ClearDropzone => "Clear Dropzone",
+            AddQuickCard => "Add Quick Card",
+            ExpandQuickCard => "Expand Quick Card",
+            ManageQuickCards => "Manage Quick Cards",
             MarkSpeechDoc => "Mark Speech Doc",
             NewSpeechDoc => "New Speech Doc",
             DropMarker => "Drop Reading Marker",
@@ -584,6 +599,11 @@ impl KeybindAction {
             | SelectSimilarFormatting
             | SendToSpeech
             | SendToSpeechEnd
+            | SendToDropzone
+            | ClearDropzone
+            | AddQuickCard
+            | ExpandQuickCard
+            | ManageQuickCards
             | MarkSpeechDoc
             | NewSpeechDoc
             | DropMarker
@@ -669,6 +689,11 @@ impl KeybindAction {
             DeleteTags => "delete_tags",
             SendToSpeech => "send_to_speech",
             SendToSpeechEnd => "send_to_speech_end",
+            SendToDropzone => "send_to_dropzone",
+            ClearDropzone => "clear_dropzone",
+            AddQuickCard => "add_quick_card",
+            ExpandQuickCard => "expand_quick_card",
+            ManageQuickCards => "manage_quick_cards",
             MarkSpeechDoc => "mark_speech_doc",
             NewSpeechDoc => "new_speech_doc",
             DropMarker => "drop_marker",
@@ -781,6 +806,11 @@ impl KeybindAction {
             DeleteTags => KeyCombo::new(false, false, true, "f7"),
             SendToSpeech => KeyCombo::new(false, false, false, "`"),
             SendToSpeechEnd => KeyCombo::new(false, false, true, "`"),
+            SendToDropzone => KeyCombo::new(true, false, false, "`"),
+            ClearDropzone => KeyCombo::new(false, false, false, ""),
+            AddQuickCard => KeyCombo::new(false, false, false, ""),
+            ExpandQuickCard => KeyCombo::new(true, true, true, "v"),
+            ManageQuickCards => KeyCombo::new(false, false, false, ""),
             MarkSpeechDoc | NewSpeechDoc => KeyCombo::new(false, false, false, ""),
             DropMarker => KeyCombo::new(true, true, false, "d"),
             SaveMarkedCards => KeyCombo::new(true, false, true, "m"),
@@ -1184,6 +1214,11 @@ actions!(
         DeleteTagsAction,
         SendToSpeechAction,
         SendToSpeechEndAction,
+        SendToDropzoneAction,
+        ClearDropzoneAction,
+        AddQuickCardAction,
+        ExpandQuickCardAction,
+        ManageQuickCardsAction,
         MarkSpeechDocAction,
         NewSpeechDocAction,
         DropMarkerAction,
@@ -1332,6 +1367,11 @@ pub fn rebuild_keymap(cx: &mut App, keybinds: &Keybinds) {
     bindings.extend(bind_all(keybinds, DeleteTags, DeleteTagsAction));
     bindings.extend(bind_all(keybinds, SendToSpeech, SendToSpeechAction));
     bindings.extend(bind_all(keybinds, SendToSpeechEnd, SendToSpeechEndAction));
+    bindings.extend(bind_all(keybinds, SendToDropzone, SendToDropzoneAction));
+    bindings.extend(bind_all(keybinds, ClearDropzone, ClearDropzoneAction));
+    bindings.extend(bind_all(keybinds, AddQuickCard, AddQuickCardAction));
+    bindings.extend(bind_all(keybinds, ExpandQuickCard, ExpandQuickCardAction));
+    bindings.extend(bind_all(keybinds, ManageQuickCards, ManageQuickCardsAction));
     bindings.extend(bind_all(keybinds, MarkSpeechDoc, MarkSpeechDocAction));
     bindings.extend(bind_all(keybinds, NewSpeechDoc, NewSpeechDocAction));
     bindings.extend(bind_all(keybinds, DropMarker, DropMarkerAction));
@@ -1460,6 +1500,11 @@ pub fn action_for(action: KeybindAction) -> Box<dyn Action> {
         DeleteTags => Box::new(DeleteTagsAction),
         SendToSpeech => Box::new(SendToSpeechAction),
         SendToSpeechEnd => Box::new(SendToSpeechEndAction),
+        SendToDropzone => Box::new(SendToDropzoneAction),
+        ClearDropzone => Box::new(ClearDropzoneAction),
+        AddQuickCard => Box::new(AddQuickCardAction),
+        ExpandQuickCard => Box::new(ExpandQuickCardAction),
+        ManageQuickCards => Box::new(ManageQuickCardsAction),
         MarkSpeechDoc => Box::new(MarkSpeechDocAction),
         NewSpeechDoc => Box::new(NewSpeechDocAction),
         DropMarker => Box::new(DropMarkerAction),

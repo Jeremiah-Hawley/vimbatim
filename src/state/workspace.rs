@@ -145,9 +145,17 @@ impl AppState {
             return;
         };
         match key {
-            "escape" => return,
+            "escape" => {
+                self.ui.quick_card_prompt = false;
+                return;
+            }
             "enter" => {
-                if !buf.trim().is_empty() {
+                let quick = std::mem::take(&mut self.ui.quick_card_prompt);
+                if quick {
+                    if !buf.trim().is_empty() {
+                        self.add_quick_card(&buf);
+                    }
+                } else if !buf.trim().is_empty() {
                     if let Err(e) = self.new_speech_doc(&buf, &jiff::Zoned::now().datetime()) {
                         self.apply_effect(crate::app::command::AppEffect::ShowError(format!(
                             "New speech doc failed: {e}"

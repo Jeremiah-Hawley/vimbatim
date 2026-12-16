@@ -17,6 +17,10 @@ pub struct Preferences {
     pub keep_versions: u32,
     pub reopen_last_session: bool,
     pub speech_folder: String,
+    /// Quick Card profile folder.
+    pub quick_card_profile: String,
+    /// Virtual tub: one file path per line (saved with `;` for newlines).
+    pub tub_files: String,
     pub send_prefix: String,
     pub read_prefix: String,
     pub marked_prefix: String,
@@ -89,6 +93,8 @@ impl Default for Preferences {
             keep_versions: 20,
             reopen_last_session: true,
             speech_folder: String::new(),
+            quick_card_profile: "Default".into(),
+            tub_files: String::new(),
             send_prefix: "SEND_".into(),
             read_prefix: "READ_".into(),
             marked_prefix: "MARKED_".into(),
@@ -182,6 +188,10 @@ impl Preferences {
             .and_then(|v| v.parse().ok())
             .unwrap_or(p.keep_versions);
         p.speech_folder = values.get("speech_folder").unwrap_or(&"").to_string();
+        p.quick_card_profile = string("quick_card_profile", &p.quick_card_profile);
+        p.tub_files = values
+            .get("tub_files")
+            .map_or(String::new(), |v| v.replace(';', "\n"));
         p.send_prefix = string("send_prefix", &p.send_prefix);
         p.read_prefix = string("read_prefix", &p.read_prefix);
         p.marked_prefix = string("marked_prefix", &p.marked_prefix);
@@ -305,6 +315,8 @@ impl Preferences {
             ("keep_versions", self.keep_versions.to_string()),
             ("reopen_last_session", self.reopen_last_session.to_string()),
             ("speech_folder", self.speech_folder.clone()),
+            ("quick_card_profile", self.quick_card_profile.clone()),
+            ("tub_files", self.tub_files.replace('\n', ";")),
             ("send_prefix", self.send_prefix.clone()),
             ("read_prefix", self.read_prefix.clone()),
             ("marked_prefix", self.marked_prefix.clone()),
@@ -363,6 +375,39 @@ impl Preferences {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tub_files_default_empty_and_round_trip_as_lines() {
+        let path = std::env::temp_dir().join(format!(
+            "vimbatim-pref-{}-tub_files.conf",
+            std::process::id()
+        ));
+        std::fs::write(&path, "").unwrap();
+        let mut p = Preferences::load(&path).unwrap();
+        assert_eq!(p.tub_files, "");
+        p.tub_files = "/a.docx\n/b.docx".into();
+        p.save(&path).unwrap();
+        assert_eq!(
+            Preferences::load(&path).unwrap().tub_files,
+            "/a.docx\n/b.docx"
+        );
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn quick_card_profile_defaults_and_round_trips() {
+        let path = std::env::temp_dir().join(format!(
+            "vimbatim-pref-{}-quick_card_profile.conf",
+            std::process::id()
+        ));
+        std::fs::write(&path, "").unwrap();
+        let mut p = Preferences::load(&path).unwrap();
+        assert_eq!(p.quick_card_profile, "Default");
+        p.quick_card_profile = "Aff".into();
+        p.save(&path).unwrap();
+        assert_eq!(Preferences::load(&path).unwrap().quick_card_profile, "Aff");
+        std::fs::remove_file(&path).ok();
+    }
     #[test]
     fn shipped_defaults_are_loaded() {
         let p = Preferences::load(Path::new("default_settings.conf")).unwrap();

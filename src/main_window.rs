@@ -21,21 +21,22 @@ use crate::find_bar::FindBarView;
 use crate::font_import_modal::FontImportModal;
 use crate::formatting_ribbon::FormattingRibbon;
 use crate::keybinds::{
-    read_mode_key, AnalyticAction, ArrangeSpeechDocAction, AutoCiteAction, BlockAction, BoldAction,
-    CiteAction, ClearFormattingAction, CloseTabAction, CommandPaletteAction, CondenseAction,
-    CopyAction, CopyPreviousCiteAction, CreateReferenceAction, CutAction, DeleteHeadingAction,
-    DeleteTagsAction, DropMarkerAction, EmphasisAction, EmphasizeAcronymAction, FindAction,
-    FindReplaceAction, HatAction, HighlightAcronymAction, HighlightAction,
-    HighlightUnderlinedAction, ItalicAction, LockHighlightingAction, MarkSpeechDocAction,
-    MoveSectionToBottomAction, NewFileAction, NewSpeechDocAction, NewTabAction, NextBlockAction,
-    NextHatAction, NextHeadingAction, NextPocketAction, NextTabAction, NextTagAction,
-    NumberTagsAction, OpenFileAction, OpenFolderAction, OpenStatsAction, PasteAction,
-    PasteCondenseAction, PasteSmartAction, PasteWithoutFormattingAction, PocketAction,
-    PopOutTimerAction, PrevBlockAction, PrevHatAction, PrevHeadingAction, PrevPocketAction,
-    PrevTabAction, PrevTagAction, ReadModeKey, RecoverPreviousVersionAction, RedoAction,
-    RefreshFileTreeAction, RegrowAction, ReopenClosedTabAction, RepairParagraphIntegrityAction,
-    SaveAction, SaveAsAction, SaveMarkedCardsAction, SaveReadDocAction, SaveSendDocAction,
-    SelectAllAction, SelectSimilarFormattingAction, SendToSpeechAction, SendToSpeechEndAction,
+    read_mode_key, AddQuickCardAction, AnalyticAction, ArrangeSpeechDocAction, AutoCiteAction,
+    BlockAction, BoldAction, CiteAction, ClearDropzoneAction, ClearFormattingAction,
+    CloseTabAction, CommandPaletteAction, CondenseAction, CopyAction, CopyPreviousCiteAction,
+    CreateReferenceAction, CutAction, DeleteHeadingAction, DeleteTagsAction, DropMarkerAction,
+    EmphasisAction, EmphasizeAcronymAction, ExpandQuickCardAction, FindAction, FindReplaceAction,
+    HatAction, HighlightAcronymAction, HighlightAction, HighlightUnderlinedAction, ItalicAction,
+    LockHighlightingAction, ManageQuickCardsAction, MarkSpeechDocAction, MoveSectionToBottomAction,
+    NewFileAction, NewSpeechDocAction, NewTabAction, NextBlockAction, NextHatAction,
+    NextHeadingAction, NextPocketAction, NextTabAction, NextTagAction, NumberTagsAction,
+    OpenFileAction, OpenFolderAction, OpenStatsAction, PasteAction, PasteCondenseAction,
+    PasteSmartAction, PasteWithoutFormattingAction, PocketAction, PopOutTimerAction,
+    PrevBlockAction, PrevHatAction, PrevHeadingAction, PrevPocketAction, PrevTabAction,
+    PrevTagAction, ReadModeKey, RecoverPreviousVersionAction, RedoAction, RefreshFileTreeAction,
+    RegrowAction, ReopenClosedTabAction, RepairParagraphIntegrityAction, SaveAction, SaveAsAction,
+    SaveMarkedCardsAction, SaveReadDocAction, SaveSendDocAction, SelectAllAction,
+    SelectSimilarFormattingAction, SendToDropzoneAction, SendToSpeechAction, SendToSpeechEndAction,
     ShowRecentMessagesAction, ShrinkAction, ShrinkAllAction, ShrinkPilcrowsAction,
     SmartShrinkAction, StartTimerAction, SwitchActivePaneAction, TagAction, TogglePaintbrushAction,
     ToggleReadModeAction, ToggleSettingsAction, ToggleSidebarAction, ToggleSidebarModeAction,
@@ -1143,6 +1144,44 @@ impl MainWindow {
         cx.on_action(move |_: &SendToSpeechEndAction, cx| {
             s.update(cx, |st, cx| {
                 st.send_to_speech(true);
+                cx.notify();
+            });
+        });
+
+        let s = state.clone();
+        cx.on_action(move |_: &SendToDropzoneAction, cx| {
+            s.update(cx, |st, cx| {
+                st.send_to_dropzone();
+                cx.notify();
+            });
+        });
+
+        let s = state.clone();
+        cx.on_action(move |_: &AddQuickCardAction, cx| {
+            s.update(cx, |st, cx| {
+                st.ask_quick_card_name();
+                cx.notify();
+            });
+        });
+
+        let s = state.clone();
+        cx.on_action(move |_: &ExpandQuickCardAction, cx| {
+            s.update(cx, |st, cx| {
+                st.expand_quick_card();
+                cx.notify();
+            });
+        });
+
+        let s = state.clone();
+        cx.on_action(move |_: &ManageQuickCardsAction, cx| {
+            let dir = s.update(cx, |st, _| st.quick_cards_dir());
+            cx.open_url(&format!("file://{}", dir.display()));
+        });
+
+        let s = state.clone();
+        cx.on_action(move |_: &ClearDropzoneAction, cx| {
+            s.update(cx, |st, cx| {
+                st.clear_dropzone();
                 cx.notify();
             });
         });

@@ -790,6 +790,16 @@ pub struct SpellTarget {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct CommandPaletteState {
     pub query: String,
+    /// Browsing one file's outline (Tab on an `f` row); Esc leaves it.
+    pub dive: Option<DiveState>,
+}
+
+/// A file dive: `headings` is `None` while the file is read in the background.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DiveState {
+    pub path: PathBuf,
+    pub headings: Option<Vec<(usize, u8, String)>>,
+    pub saved_query: String,
 }
 
 /// Which of the find bar's two text fields keystrokes go to.
@@ -868,6 +878,8 @@ pub struct UiState {
     pub editor_context_menu: Option<EditorContextMenu>,
     pub find_bar: Option<FindBar>,
     pub command_palette: Option<CommandPaletteState>,
+    /// Session-only shelf of parked cards: `(label, paragraphs)`.
+    pub dropzone: Vec<(String, Vec<Paragraph>)>,
     pub settings_visible: bool,
     pub font_import_modal_open: bool,
     pub pending_close: Option<PendingClose>,
@@ -879,6 +891,8 @@ pub struct UiState {
     pub timer_popped_out: bool,
     /// The "New Speech Doc" name being typed in the tab bar, `None` when closed.
     pub speech_prompt: Option<String>,
+    /// The one-line prompt is naming a Quick Card, not a speech doc.
+    pub quick_card_prompt: bool,
     pub read_mode: bool,
     pub sidebar_before_read_mode: bool,
     /// Read mode's left-hand page (0-based); the right pane shows the next one.
@@ -913,6 +927,7 @@ impl Default for UiState {
             editor_context_menu: None,
             find_bar: None,
             command_palette: None,
+            dropzone: Vec::new(),
             settings_visible: false,
             font_import_modal_open: false,
             pending_close: None,
@@ -922,6 +937,7 @@ impl Default for UiState {
             prep_timer: crate::timer::PrepTimerState::new(5),
             timer_popped_out: false,
             speech_prompt: None,
+            quick_card_prompt: false,
             read_mode: false,
             sidebar_before_read_mode: true,
             read_page: None,
@@ -1027,6 +1043,10 @@ pub struct AppState {
     settings_path: PathBuf,
     /// Where pre-save versions live; a field so tests stay out of the real app data folder.
     pub(crate) versions_root: PathBuf,
+    /// Where Quick Cards live; a field so tests stay out of the real app data folder.
+    pub(crate) quick_cards_root: PathBuf,
+    /// Parsed outlines of files that are not open, keyed by disk stamp.
+    pub(crate) outline_cache: crate::outline_cache::OutlineCache,
     /// Lowercase words; Rc avoids cloning the dictionary on every render.
     user_dictionary: Rc<HashSet<String>>,
 }
