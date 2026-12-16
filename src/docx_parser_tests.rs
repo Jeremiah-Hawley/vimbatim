@@ -3961,3 +3961,33 @@ fn replacing_styles_in_a_package_without_them_adds_the_part_once() {
     assert_eq!(parse_docx(&path).unwrap().0, paras);
     std::fs::remove_file(&path).ok();
 }
+
+#[test]
+fn a_superscript_note_reference_keeps_its_vert_align_through_save() {
+    let doc = "<w:document><w:body><w:p><w:r><w:t>Claim</w:t></w:r>\
+        <w:r><w:rPr><w:vertAlign w:val=\"superscript\"/></w:rPr><w:footnoteReference w:id=\"2\"/></w:r>\
+        </w:p></w:body></w:document>";
+    let bytes = zip_with(&[
+        ("word/document.xml", doc.as_bytes()),
+        (
+            "word/footnotes.xml",
+            b"<w:footnotes><w:footnote w:id=\"2\"><w:p/></w:footnote></w:footnotes>",
+        ),
+    ]);
+    let dir = std::env::temp_dir().join(format!("vimbatim-fn-sup-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (src, out) = (dir.join("src.docx"), dir.join("out.docx"));
+    std::fs::write(&src, bytes).unwrap();
+    let (mut paragraphs, origin) = parse_docx(&src).unwrap();
+    paragraphs[0].runs[0].text = "Claims".into();
+    origin.save(&paragraphs, &out).unwrap();
+    let xml = String::from_utf8(zip_entry(&out, "word/document.xml")).unwrap();
+    assert!(
+        xml.contains("<w:vertAlign w:val=\"superscript\"/>"),
+        "{xml}"
+    );
+    let (back, _) = parse_docx(&out).unwrap();
+    let r = back[0].runs.iter().find(|r| r.footnote.is_some()).unwrap();
+    assert_eq!(r.vert_align, VertAlign::Super);
+    std::fs::remove_dir_all(&dir).ok();
+}

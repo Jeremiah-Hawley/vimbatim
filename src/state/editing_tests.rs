@@ -460,6 +460,7 @@ pub(crate) fn make_state(
                 opened_detached: false,
                 damaged_path: None,
                 banner_dismissed: false,
+                recovered: false,
                 created_empty: false,
             }],
             active_tab: 0,
@@ -14011,6 +14012,18 @@ fn paste_condense_merges_only_what_was_pasted() {
 }
 
 #[test]
+fn paste_condensed_leaves_cursor_after_the_pasted_text() {
+    let mut s = make_state("xy", 1, None);
+    s.paste_condensed("a\nb");
+    let m = crate::state::CONDENSE_MARKER;
+    let tab = &s.workspace.tabs[0];
+    assert_eq!(tab.cursor, 1 + format!("a{m}b").len());
+    assert!(tab.document.content().is_char_boundary(tab.cursor));
+    s.insert_char('z');
+    assert_eq!(s.workspace.tabs[0].document.content(), format!("xa{m}bzy"));
+}
+
+#[test]
 fn shrink_all_is_one_undo_step_over_every_card() {
     let mut body = para_plain("x");
     body.runs[0].size = 22;
@@ -14483,7 +14496,7 @@ fn autosave_due_lists_idle_modified_file_tabs_only() {
     assert!(s.autosave_due(now).is_empty()); // no path, unmodified
     s.workspace.tabs[0].file_path = Some("/r/a.docx".into());
     s.workspace.tabs[0].document.is_modified = true;
-    s.workspace.tabs[0].document.last_edit_at = Some(now - std::time::Duration::from_secs(40));
+    s.workspace.tabs[0].document.last_change_at = Some(now - std::time::Duration::from_secs(40));
     assert_eq!(s.autosave_due(now), [id]);
     s.workspace.tabs[0].is_saving = true; // a save in flight
     assert!(s.autosave_due(now).is_empty());
@@ -15440,4 +15453,372 @@ fn ribbon_button_visibility_hides_shows_and_persists() {
         s.set_ribbon_button_visible("Send to End", true);
     });
     assert!(p.hidden_ribbon_buttons.is_empty());
+}
+
+fn analytic_line(text: &str) -> Paragraph {
+    let mut p = para_plain(text);
+    p.runs[0].style = Some(CardStyle::Analytic);
+    p
+}
+
+fn texts_of(s: &AppState) -> Vec<String> {
+    s.workspace.tabs[0]
+        .document
+        .paragraphs()
+        .iter()
+        .map(|p| p.runs.iter().map(|r| r.text.as_str()).collect())
+        .collect()
+}
+
+#[test]
+fn send_to_speech_stacks_cards_in_send_order() {
+    let mut s = make_state_with_paragraphs(vec![tag_para("A"), tag_para("B"), tag_para("C")], 0);
+    for cursor in [0, 2, 4] {
+        s.workspace.tabs[0].cursor = cursor;
+        s.send_to_speech(false);
+    }
+    let i = s.tab_index(s.speech_tab_id().unwrap()).unwrap();
+    assert_eq!(s.workspace.tabs[i].document.content(), "A\nB\nC");
+}
+
+#[test]
+fn backspace_removes_an_empty_analytic_line() {
+    let mut s = make_state_with_paragraphs(vec![analytic_line("a"), analytic_line("")], 2);
+    s.backspace();
+    assert_eq!(texts_of(&s), ["a"]);
+}
+
+#[test]
+fn delete_removes_an_empty_line_before_a_structural_line() {
+    let mut s = make_state_with_paragraphs(vec![para_plain("b"), para_plain(""), tag_para("T")], 2);
+    s.delete_forward();
+    assert_eq!(texts_of(&s), ["b", "T"]);
+    assert_eq!(s.workspace.tabs[0].document.paragraphs()[1].heading, 4);
+}
+
+#[test]
+fn delete_removes_an_empty_line_after_a_structural_line() {
+    let mut s = make_state_with_paragraphs(vec![tag_para("t"), para_plain("")], 1);
+    s.delete_forward();
+    assert_eq!(texts_of(&s), ["t"]);
+    assert_eq!(s.workspace.tabs[0].document.paragraphs()[0].heading, 4);
+}
+
+#[test]
+fn autocorrect_undo_disarms_once_the_cursor_moves() {
+    let mut s = make_state("abcd", 2, None);
+    s.insert_char('"');
+    let typed = s.workspace.tabs[0].document.content();
+    assert_ne!(typed, "ab\"cd");
+    let end = typed.len();
+    s.workspace.tabs[0].cursor = end;
+    s.backspace();
+    let after = s.workspace.tabs[0].document.content();
+    assert_eq!(after, typed.strip_suffix('d').unwrap());
+}
+
+#[test]
+fn autocorrect_undo_puts_the_cursor_after_the_original_text() {
+    let mut s = make_state("abcd", 2, None);
+    s.insert_char('"');
+    s.backspace();
+    assert_eq!(s.workspace.tabs[0].document.content(), "ab\"cd");
+    assert_eq!(s.workspace.tabs[0].cursor, 3);
+}
+
+#[test]
+fn standardize_repaints_custom_hex_but_spares_the_lock_color() {
+    let mut s = make_state_with_paragraphs(
+        vec![Paragraph {
+            runs: vec![
+                hl("a", "ffcc00"),
+                run_plain(" "),
+                hl("b", "d9d9d9"),
+                run_plain(" "),
+                hl("c", "D9D9D9"),
+            ],
+            ..Default::default()
+        }],
+        0,
+    );
+    s.preferences.highlight_color = "yellow".to_string();
+    s.standardize_highlighting();
+    let colors: Vec<String> = s.workspace.tabs[0].document.paragraphs()[0]
+        .runs
+        .iter()
+        .filter(|r| r.highlight)
+        .map(|r| r.highlight_color.clone())
+        .collect();
+    assert_eq!(colors, ["yellow", "d9d9d9", "D9D9D9"]);
+}
+
+// ── Review fixes: recovery, autosave ───────────────────────────────────
+
+#[test]
+fn resume_recovery_reuses_the_tab_already_open_for_that_path() {
+    let (mut state, _dir) = make_state_with_recovery("resume-reuse");
+    let path = state.recovery.pending_entries[0]
+        .original_path
+        .clone()
+        .unwrap();
+    // restore_session already reopened the file before the prompt.
+    state
+        .workspace
+        .tabs
+        .push(Tab::from_path(TabId(7), path.clone()));
+    state.workspace.next_tab_id = 8;
+    state.resume_recovery();
+    let same: Vec<&Tab> = state
+        .workspace
+        .tabs
+        .iter()
+        .filter(|t| t.file_path.as_ref() == Some(&path))
+        .collect();
+    assert_eq!(same.len(), 1);
+    assert!(same[0].document.content().contains("recovered text"));
+    assert!(same[0].document.is_modified);
+    assert_eq!(
+        state.workspace.tabs[state.workspace.active_tab].id,
+        TabId(7)
+    );
+}
+
+#[test]
+fn a_resumed_tab_is_not_autosaved_until_saved_explicitly() {
+    let dir = fresh_dir("resume_autosave");
+    let (mut state, _rdir) = make_state_with_recovery("resume-autosave");
+    let path = dir.join("case.docx");
+    state.recovery.pending_entries[0].original_path = Some(path.clone());
+    state.versions_root = dir.join("versions");
+    state.preferences.autosave_seconds = 30;
+    state.resume_recovery();
+    let idx = state.workspace.active_tab;
+    let later = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    assert!(state.autosave_due(later).is_empty());
+    state.save_tab(idx).unwrap();
+    state.insert_char('x');
+    let later = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    assert_eq!(state.autosave_due(later), [state.workspace.tabs[idx].id]);
+    let (paras, _) = crate::docx_parser::parse_docx(&path).unwrap();
+    assert!(paragraphs_to_plain_text(&paras).contains("recovered text"));
+}
+
+#[test]
+fn a_failed_save_is_not_autosave_due_again_until_the_next_edit() {
+    let mut s = make_state("a", 0, None);
+    s.preferences.autosave_seconds = 30;
+    s.workspace.tabs[0].file_path = Some("/nonexistent-dir/x/a.docx".into());
+    s.insert_char('b');
+    let later = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    assert_eq!(s.autosave_due(later).len(), 1);
+    assert!(s.save_tab(0).is_err());
+    assert!(s.autosave_due(later).is_empty());
+    s.insert_char('c');
+    let later = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    assert_eq!(s.autosave_due(later).len(), 1);
+}
+
+#[test]
+fn snapshot_before_save_skips_a_file_identical_to_the_newest_version() {
+    let dir = fresh_dir("snap_dedupe");
+    let (root, file) = (dir.join("v"), dir.join("Aff.docx"));
+    std::fs::write(&file, b"same").unwrap();
+    crate::file_safety::snapshot_version(&root, &file, "20000101-000000").unwrap();
+    crate::file_safety::snapshot_before_save(&root, &file, 10);
+    assert_eq!(crate::file_safety::list_versions(&root, &file).len(), 1);
+    std::fs::write(&file, b"changed").unwrap();
+    crate::file_safety::snapshot_before_save(&root, &file, 10);
+    assert_eq!(crate::file_safety::list_versions(&root, &file).len(), 2);
+}
+
+#[test]
+fn undo_is_autosaved() {
+    let mut s = make_state("a", 0, None);
+    s.preferences.autosave_seconds = 30;
+    s.workspace.tabs[0].file_path = Some("/r/a.docx".into());
+    s.insert_char('b');
+    s.undo();
+    let later = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    assert_eq!(s.autosave_due(later).len(), 1);
+}
+
+// ── Review fixes: note references stay in their own document ───────────
+
+fn note_run(id: &str) -> Run {
+    Run {
+        text: crate::document::OBJECT_CHAR.to_string(),
+        vert_align: crate::document::VertAlign::Super,
+        footnote: Some(crate::document::FootnoteRef {
+            kind: crate::document::NoteKind::Footnote,
+            id: id.into(),
+        }),
+        ..Run::default()
+    }
+}
+
+fn docx_part(path: &std::path::Path, name: &str) -> String {
+    let mut z = zip::ZipArchive::new(std::fs::File::open(path).unwrap()).unwrap();
+    let mut s = String::new();
+    std::io::Read::read_to_string(&mut z.by_name(name).unwrap(), &mut s).unwrap();
+    s
+}
+
+fn card_with_note() -> Vec<Paragraph> {
+    let mut body = para_plain("claim");
+    body.runs.push(note_run("2"));
+    vec![tag_para("T1"), body]
+}
+
+#[test]
+fn send_to_speech_drops_footnote_references() {
+    let mut s = make_state_with_paragraphs(card_with_note(), 1);
+    let sp = s.push_empty_tab();
+    s.workspace.speech_tab = Some(sp);
+    s.send_to_speech(false);
+    let i = s.tab_index(sp).unwrap();
+    let t = &s.workspace.tabs[i];
+    assert!(t
+        .document
+        .paragraphs()
+        .iter()
+        .flat_map(|p| &p.runs)
+        .all(|r| r.footnote.is_none()));
+    assert_eq!(t.document.content(), "T1\nclaim");
+    let path = fresh_dir("speech_note").join("speech.docx");
+    s.workspace.tabs[i].file_path = Some(path.clone());
+    s.save_tab(i).unwrap();
+    assert!(!docx_part(&path, "word/document.xml").contains("footnoteReference"));
+    let (back, _) = crate::docx_parser::parse_docx(&path).unwrap();
+    assert_eq!(paragraphs_to_plain_text(&back), "T1\nclaim");
+    // The source keeps its note.
+    assert!(s.workspace.tabs[0].document.paragraphs()[1]
+        .runs
+        .iter()
+        .any(|r| r.footnote.is_some()));
+}
+
+#[test]
+fn quick_card_save_drops_footnote_references() {
+    let mut s = make_state_with_paragraphs(card_with_note(), 1);
+    s.quick_cards_root = fresh_dir("qc_note");
+    s.add_quick_card("noted");
+    let p = crate::quick_cards::dir(&s.quick_cards_root, "Default").join("noted.docx");
+    assert!(!docx_part(&p, "word/document.xml").contains("footnoteReference"));
+    let back = crate::quick_cards::load(&s.quick_cards_root, "Default", "noted").unwrap();
+    assert_eq!(paragraphs_to_plain_text(&back), "T1\nclaim");
+}
+
+#[test]
+fn copy_paste_keeps_a_note_ref_only_within_its_own_document() {
+    let mut s = make_state_with_paragraphs(card_with_note(), 0);
+    let len = s.workspace.tabs[0].document.content().len();
+    s.workspace.tabs[0].selection = Some((3, len)); // "claim" + the note
+    let text = s.copy_selection().unwrap();
+    let meta = s.copy_selection_metadata();
+    // Same document: the reference survives, superscript and all.
+    s.workspace.tabs[0].selection = None;
+    s.workspace.tabs[0].cursor = len;
+    s.paste_clipboard(&text, Some(&meta), None);
+    let refs = |s: &AppState, i: usize| {
+        s.workspace.tabs[i]
+            .document
+            .paragraphs()
+            .iter()
+            .flat_map(|p| &p.runs)
+            .filter(|r| r.footnote.is_some() && r.vert_align == crate::document::VertAlign::Super)
+            .count()
+    };
+    assert_eq!(refs(&s, 0), 2);
+    // Another document: stripped, OBJECT_CHAR included.
+    let t = s.push_empty_tab();
+    s.workspace.active_tab = s.tab_index(t).unwrap();
+    s.paste_clipboard(&text, Some(&meta), None);
+    let i = s.workspace.active_tab;
+    assert_eq!(refs(&s, i), 0);
+    assert_eq!(s.workspace.tabs[i].document.content(), "claim");
+}
+
+#[test]
+fn vim_yank_put_into_another_document_strips_note_refs() {
+    let mut s = make_state_with_paragraphs(card_with_note(), 3);
+    let len = s.workspace.tabs[0].document.content().len();
+    let meta = s.vim_range_metadata(3, len);
+    let text = s.workspace.tabs[0].document.content()[3..].to_string();
+    s.write_vim_register(text, meta, true);
+    let t = s.push_empty_tab();
+    s.workspace.active_tab = s.tab_index(t).unwrap();
+    s.vim_paste_register(true);
+    let i = s.workspace.active_tab;
+    assert_eq!(s.workspace.tabs[i].document.content(), "claim");
+}
+
+#[test]
+fn pasted_rgb_background_saves_a_valid_fill() {
+    let mut s = make_state("", 0, None);
+    s.paste_clipboard(
+        "a",
+        None,
+        Some("<p><span style=\"background:rgb(255, 204, 0)\">a</span></p>"),
+    );
+    let path = fresh_dir("paste_fill").join("fill.docx");
+    s.workspace.tabs[0].file_path = Some(path.clone());
+    s.save_tab(0).unwrap();
+    assert!(docx_part(&path, "word/document.xml").contains("w:fill=\"ffcc00\""));
+    let (back, _) = crate::docx_parser::parse_docx(&path).unwrap();
+    assert!(back[0].runs[0].highlight);
+}
+
+#[test]
+fn a_marker_on_a_block_leaves_its_cards_markers_alone() {
+    let mut block = para_plain("B");
+    block.heading = 3;
+    let mut s = make_state_with_paragraphs(
+        vec![
+            block,
+            tag_para("T1"),
+            para_plain("aaa"),
+            tag_para("T2"),
+            para_plain("bbb"),
+        ],
+        6, // in "aaa"
+    );
+    s.toggle_reading_marker("07:01");
+    let c = s.workspace.tabs[0].document.content();
+    s.workspace.tabs[0].cursor = c.find("bbb").unwrap() + 1;
+    s.toggle_reading_marker("07:02");
+    s.workspace.tabs[0].cursor = 1; // the Block line
+    s.toggle_reading_marker("07:03");
+    assert_eq!(marker_count(&s), 3);
+    // Outside any heading too: nothing removed.
+    let mut s = make_state_with_paragraphs(vec![para_plain("x"), para_plain("y")], 1);
+    s.toggle_reading_marker("07:01");
+    s.workspace.tabs[0].cursor = s.workspace.tabs[0].document.content().len();
+    s.toggle_reading_marker("07:02");
+    assert_eq!(marker_count(&s), 2);
+}
+
+#[test]
+fn read_mode_marker_lands_on_the_visible_page_not_the_old_cursor() {
+    let paras = vec![
+        tag_para("T1"),
+        para_plain("one"),
+        tag_para("T2"),
+        para_plain("two"),
+        tag_para("T3"),
+        para_plain("three"),
+    ];
+    let mut s = make_state_with_paragraphs(paras, 4); // in card 1's body
+    s.toggle_read_mode();
+    // Layout: one card per page (what the editor view reports).
+    let c = s.workspace.tabs[0].document.content();
+    s.ui.read_page_starts = vec![0, c.find("T2").unwrap(), c.find("T3").unwrap()];
+    s.ui.read_page_count = 4;
+    s.read_mode_page(true);
+    s.read_mode_page(true); // page 2: card 3 on the left
+    s.toggle_reading_marker("07:00");
+    let p = s.workspace.tabs[0].document.paragraphs();
+    let marked: Vec<usize> = (0..p.len())
+        .filter(|&i| p[i].runs.iter().any(crate::round_files::is_marker))
+        .collect();
+    assert_eq!(marked, [4]);
 }

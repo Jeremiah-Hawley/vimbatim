@@ -225,7 +225,18 @@ impl AppState {
         } else {
             self.cursor_insert_index(sp)
         };
+        let n = paras.len();
         if self.insert_paragraphs_into(sp, at, paras) {
+            // Park the cursor after the cards so the next send lands below.
+            if !at_end {
+                let t = &mut self.workspace.tabs[i];
+                let p = t.document.paragraphs();
+                let end: usize = p[..(at + n).min(p.len())]
+                    .iter()
+                    .map(|q| q.runs.iter().map(|r| r.text.len()).sum::<usize>() + 1)
+                    .sum();
+                t.cursor = end.min(t.document.content().len());
+            }
             let title = self.workspace.tabs[i].title.clone();
             self.info(format!("Sent to {title}"));
         }
@@ -300,6 +311,9 @@ impl AppState {
     /// removes the card's old one (a card holds one). One undo step.
     pub fn toggle_reading_marker(&mut self, time: &str) {
         use crate::round_files::{is_marker, marker_run_range, remove_markers};
+        if self.ui.read_mode {
+            self.cursor_to_read_page();
+        }
         let Some(tab) = self.workspace.tabs.get(self.workspace.active_tab) else {
             return;
         };
@@ -312,9 +326,12 @@ impl AppState {
             tab.document.is_modified = true;
             return;
         }
+        // Only the enclosing card's (heading 4) old marker goes; on a
+        // Pocket/Hat/Block line or outside any heading, nothing is removed.
         let at =
-            crate::document_ops::heading_at_or_above(p, tab.document.resolve_position(cursor).0);
-        let (first, last) = at.map_or((0, p.len()), |h| {
+            crate::document_ops::heading_at_or_above(p, tab.document.resolve_position(cursor).0)
+                .filter(|&h| p[h].heading == 4);
+        let (first, last) = at.map_or((0, 0), |h| {
             (h, crate::document_ops::section_end(p, h).unwrap_or(p.len()))
         });
         // Bytes of old markers that sit before the cursor, so it can be shifted back.
@@ -844,6 +861,7 @@ impl AppState {
                         .and_then(crate::file_safety::disk_stamp);
                     let saved_version = tab.saving_version.take();
                     tab.is_saving = false;
+                    tab.recovered = false;
                     if saved_version == Some(tab.document.content_version) {
                         tab.document.is_modified = false;
                         tab.last_snapshot_version = tab.document.content_version;
@@ -859,6 +877,8 @@ impl AppState {
                 if let Some(tab) = self.workspace.tabs.iter_mut().find(|t| t.id == tab_id) {
                     tab.is_saving = false;
                     tab.saving_version = None;
+                    // Not due again until the next edit: no retry loop every tick.
+                    tab.document.last_change_at = None;
                 }
                 self.apply_effect(crate::app::command::AppEffect::ReportError(e));
             }
@@ -875,8 +895,8 @@ impl AppState {
                 crate::file_safety::needs_autosave(
                     t.file_path.is_some(),
                     t.document.is_modified,
-                    t.is_saving,
-                    t.document.last_edit_at,
+                    t.is_saving || t.recovered,
+                    t.document.last_change_at,
                     now,
                     every,
                 )
@@ -1384,10 +1404,18 @@ impl AppState {
             return;
         };
 
-        let mut tab = match &entry.original_path {
-            Some(path) => Tab::from_path(TabId(self.workspace.next_tab_id), path.clone()),
+        // restore_session may already have reopened this file: resume into that tab.
+        let existing = entry.original_path.as_ref().and_then(|p| {
+            self.workspace
+                .tabs
+                .iter()
+                .position(|t| t.file_path.as_ref() == Some(p))
+        });
+        let mut tab = match (existing, &entry.original_path) {
+            (Some(i), _) => self.workspace.tabs.remove(i),
+            (None, Some(path)) => Tab::from_path(TabId(self.workspace.next_tab_id), path.clone()),
             // Never-saved tab: reopen untitled, exactly as it was pre-crash.
-            None => Tab::new_empty(TabId(self.workspace.next_tab_id)),
+            (None, None) => Tab::new_empty(TabId(self.workspace.next_tab_id)),
         };
         tab.document.replace_paragraphs(paragraphs);
         tab.has_unsupported_blocks = origin.has_unsupported_blocks;
@@ -1405,12 +1433,22 @@ impl AppState {
         // edit stamp then just starts the normal idle debounce from now, so
         // the rewrite lands one interval after the resume rather than on the
         // very next tick.
-        tab.document.content_version = 1;
+        tab.document.content_version += 1;
         tab.document.last_edit_at = Some(Instant::now());
+        tab.recovered = true;
 
-        self.workspace.next_tab_id += 1;
-        self.workspace.tabs.push(tab);
-        self.show_in_focused_pane(self.workspace.tabs.len() - 1);
+        let idx = match existing {
+            Some(i) => {
+                self.workspace.tabs.insert(i, tab);
+                i
+            }
+            None => {
+                self.workspace.next_tab_id += 1;
+                self.workspace.tabs.push(tab);
+                self.workspace.tabs.len() - 1
+            }
+        };
+        self.show_in_focused_pane(idx);
 
         crate::recovery::delete_entry(&entry);
     }

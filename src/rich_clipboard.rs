@@ -1,3 +1,4 @@
+use crate::document::{FootnoteRef, NoteKind, VertAlign};
 use crate::docx_parser::{Alignment, CardStyle, Run};
 
 /// One copied paragraph's *paragraph-level* formatting: `(heading, alignment)`.
@@ -37,7 +38,21 @@ pub fn encode_with_lengths(runs: &[Run], paragraphs: &[ParagraphAttrs]) -> Strin
         .join("\x1e");
     let runs = runs
         .iter()
-        .map(|r| format!("{}\x1f{}", encode_fields(r), r.text.len()))
+        .map(|r| {
+            // vert_align and the note ref trail the length, so a 15-field
+            // record from an older build still decodes.
+            let (kind, id) = match &r.footnote {
+                Some(n) if n.kind == NoteKind::Footnote => ("f", n.id.as_str()),
+                Some(n) => ("e", n.id.as_str()),
+                None => ("", ""),
+            };
+            let va = r.vert_align.docx_val().unwrap_or("");
+            format!(
+                "{}\x1f{}\x1f{va}\x1f{kind}\x1f{id}",
+                encode_fields(r),
+                r.text.len()
+            )
+        })
         .collect::<Vec<_>>()
         .join("\x1e");
     format!("{paras}{SECTION_SEP}{runs}")
@@ -88,6 +103,16 @@ fn encode_fields(r: &Run) -> String {
     )
 }
 
+/// Tags `metadata` with the document it was copied from (third section).
+pub fn with_source(metadata: String, source: &str) -> String {
+    format!("{metadata}{SECTION_SEP}{source}")
+}
+
+/// The document `metadata` was copied from, if it was tagged.
+pub fn source(metadata: &str) -> Option<&str> {
+    metadata.splitn(3, SECTION_SEP).nth(2)
+}
+
 /// Reconstructs the runs and paragraph attributes from `metadata` (this
 /// module's own encoding) and `plain_text` (the clipboard's own `.text()`, the
 /// source of truth for characters — metadata carries only formatting, per-run
@@ -98,9 +123,10 @@ fn encode_fields(r: &Run) -> String {
 /// with no paragraph section (written by a build predating it) decodes fine,
 /// with an empty attribute list.
 pub fn decode(metadata: &str, plain_text: &str) -> Option<(Vec<Run>, Vec<ParagraphAttrs>)> {
-    let (para_section, run_section) = match metadata.split_once(SECTION_SEP) {
-        Some((paras, runs)) => (paras, runs),
-        None => ("", metadata),
+    let mut sections = metadata.splitn(3, SECTION_SEP);
+    let (para_section, run_section) = match (sections.next(), sections.next()) {
+        (Some(paras), Some(runs)) => (paras, runs),
+        _ => ("", metadata),
     };
 
     let mut paragraphs = Vec::new();
@@ -118,9 +144,19 @@ pub fn decode(metadata: &str, plain_text: &str) -> Option<(Vec<Run>, Vec<Paragra
     let mut offset = 0usize;
     for record in run_section.split('\x1e') {
         let fields: Vec<&str> = record.split('\x1f').collect();
-        if fields.len() != 15 {
+        if fields.len() != 15 && fields.len() != 18 {
             return None;
         }
+        let field = |i: usize| fields.get(i).copied().unwrap_or("");
+        let footnote = match field(16) {
+            "f" => Some(NoteKind::Footnote),
+            "e" => Some(NoteKind::Endnote),
+            _ => None,
+        }
+        .map(|kind| FootnoteRef {
+            kind,
+            id: field(17).to_string(),
+        });
         let len: usize = fields[14].parse().ok()?;
         if offset + len > plain_text.len()
             || !plain_text.is_char_boundary(offset)
@@ -148,7 +184,8 @@ pub fn decode(metadata: &str, plain_text: &str) -> Option<(Vec<Run>, Vec<Paragra
             // Pictures don't travel through the clipboard: a copied one pastes
             // as a bare `OBJECT_CHAR`, which saving drops.
             drawing: None,
-            ..Default::default()
+            vert_align: VertAlign::from_docx_val(field(15)),
+            footnote,
         });
         offset += len;
     }
@@ -270,5 +307,33 @@ mod tests {
         };
         let encoded = encode_with_lengths(&[run], &[(0, Alignment::Left)]);
         assert_eq!(decode(&encoded, "hi"), None);
+    }
+
+    #[test]
+    fn round_trips_vert_align_and_note_ref() {
+        let run = Run {
+            text: "\u{FFFC}".into(),
+            vert_align: crate::document::VertAlign::Super,
+            footnote: Some(crate::document::FootnoteRef {
+                kind: crate::document::NoteKind::Endnote,
+                id: "4".into(),
+            }),
+            ..Run::default()
+        };
+        let encoded = encode_with_lengths(std::slice::from_ref(&run), &[]);
+        let (decoded, _) = decode(&encoded, "\u{FFFC}").unwrap();
+        assert_eq!(decoded, vec![run]);
+    }
+
+    /// A 15-field record (before vert_align and note refs) still decodes.
+    #[test]
+    fn decodes_a_pre_vert_align_run_record() {
+        let fields = [
+            "true", "false", "false", "false", "false", "false", "", "0", "", "", "false", "",
+            "false", "false", "2",
+        ];
+        let (runs, _) = decode(&fields.join("\x1f"), "hi").unwrap();
+        assert!(runs[0].bold);
+        assert_eq!(runs[0].vert_align, crate::document::VertAlign::Baseline);
     }
 }

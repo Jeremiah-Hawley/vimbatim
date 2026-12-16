@@ -159,7 +159,7 @@ impl AppState {
             tab.document.undo_stack.remove(0);
         }
         tab.document.redo_stack.clear();
-        tab.document.content_version += 1;
+        tab.document.mark_changed();
         tab.document.is_modified = true;
         tab.document.last_edit_at = None;
     }
@@ -231,7 +231,7 @@ impl AppState {
                 snap.splice(i..i, new.iter().cloned());
             }
         }
-        doc.content_version += 1;
+        doc.mark_changed();
         doc.is_modified = true;
         Self::ai_splice(tab, at, new);
         Ok(at + 1)

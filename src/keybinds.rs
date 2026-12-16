@@ -1365,6 +1365,12 @@ actions!(
     ]
 );
 
+/// Bare typing keys (no ctrl/alt) fire only in the document editor, so text
+/// fields elsewhere can still type them.
+pub fn binding_context(combo: &KeyCombo) -> Option<&'static str> {
+    (!combo.ctrl && !combo.alt).then_some("TextEditor")
+}
+
 /// Rebuilds the entire GPUI keymap from `keybinds`. Safe to call at startup
 /// or any time after a binding changes — `App::clear_key_bindings` +
 /// `App::bind_keys` both work at runtime, not just before the window opens.
@@ -1392,7 +1398,13 @@ pub fn rebuild_keymap(cx: &mut App, keybinds: &Keybinds) {
         keybinds
             .get_all(action)
             .iter()
-            .map(|combo| KeyBinding::new(&combo.to_gpui_keystroke(), make.clone(), None))
+            .map(|combo| {
+                KeyBinding::new(
+                    &combo.to_gpui_keystroke(),
+                    make.clone(),
+                    binding_context(combo),
+                )
+            })
             .collect()
     }
 
@@ -1688,6 +1700,18 @@ pub fn action_for(action: KeybindAction) -> Box<dyn Action> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bare_keys_bind_only_in_the_text_editor() {
+        assert_eq!(
+            binding_context(&KeyCombo::new(false, false, false, "`")),
+            Some("TextEditor")
+        );
+        assert_eq!(
+            binding_context(&KeyCombo::new(true, false, false, "s")),
+            None
+        );
+    }
 
     /// Regression: these six all shipped real handlers in `main_window.rs`
     /// (Find/Find & Replace, Delete Tags, Start Timer, Open Stats, Save As)

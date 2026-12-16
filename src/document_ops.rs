@@ -4,6 +4,17 @@ use crate::docx_parser::UNSUPPORTED_INLINE_TAGS;
 use std::cmp::Ordering;
 use std::collections::HashSet;
 
+/// Removes note-reference runs (their `OBJECT_CHAR` included): a note id only
+/// means something inside its source package, so paragraphs leaving their tab drop them.
+pub fn strip_note_refs(paragraphs: &mut [Paragraph]) {
+    for p in paragraphs {
+        p.runs.retain(|r| r.footnote.is_none());
+        if p.runs.is_empty() {
+            p.runs.push(Run::default());
+        }
+    }
+}
+
 /// Resolves a byte offset into `content` (the flat string vim-mode and the
 /// rest of the editor operate on) into a `(paragraph_index, run_index,
 /// char_offset_within_run)` triple against the live `paragraphs` model —
@@ -1096,11 +1107,14 @@ pub enum BoundaryAction {
     Proceed,
     Nothing,
     RemoveAbove,
+    /// Delete on an empty body line before a structural one: drop the empty line.
+    RemoveCurrent,
 }
 
 /// Backspace at the start of paragraph `para`.
 pub fn backspace_boundary(paragraphs: &[Paragraph], para: usize) -> BoundaryAction {
-    if para == 0 || !is_structural(&paragraphs[para]) {
+    let empty = paragraphs[para].runs.iter().all(|r| r.text.is_empty());
+    if para == 0 || empty || !is_structural(&paragraphs[para]) {
         BoundaryAction::Proceed
     } else if paragraphs[para - 1].runs.iter().all(|r| r.text.is_empty()) {
         BoundaryAction::RemoveAbove
@@ -1110,9 +1124,18 @@ pub fn backspace_boundary(paragraphs: &[Paragraph], para: usize) -> BoundaryActi
 }
 
 /// Delete at the end of paragraph `para`: merges only with a next line of the
-/// same structural kind (same heading level, or both analytic/both body).
+/// same structural kind (same heading level, or both analytic/both body); an
+/// empty body line on either side is removed instead.
 pub fn delete_boundary(paragraphs: &[Paragraph], para: usize) -> BoundaryAction {
+    let empty_body = |q: &Paragraph| {
+        q.heading == 0 && !is_structural(q) && q.runs.iter().all(|r| r.text.is_empty())
+    };
     match paragraphs.get(para + 1) {
+        // Merging keeps the current line's style: right for an empty line below.
+        Some(next) if empty_body(next) => BoundaryAction::Proceed,
+        Some(next) if empty_body(&paragraphs[para]) && is_structural(next) => {
+            BoundaryAction::RemoveCurrent
+        }
         Some(next)
             if (is_structural(&paragraphs[para]) || is_structural(next))
                 && (next.heading != paragraphs[para].heading
@@ -1180,28 +1203,25 @@ pub fn number_tags(p: &mut [Paragraph]) {
 }
 
 /// Strips a leading `1.`, `(2)`, `3:` or `4-` (and the spaces after it) from
-/// each tag. Only a prefix ending in `.):-` counts, so `12.5% rise` keeps its
-/// statistic. This deliberately differs from Verbatim's DeNumberTags, which
-/// would strip it.
+/// each tag: 1-3 digits, one of `.):-`, then whitespace. The space requirement
+/// keeps `2008-2009 recession` and `12.5% rise` intact. This deliberately
+/// differs from Verbatim's DeNumberTags, which would strip them.
 // ponytail: reads the first run only; a number split across runs is missed. Match across runs if that shows up.
 pub fn denumber_tags(p: &mut [Paragraph]) {
-    const NUM: &str = "0123456789.():-";
     for para in p.iter_mut().filter(|q| q.heading == 4) {
         let Some(run) = para.runs.first_mut() else {
             continue;
         };
-        // The prefix is ASCII, so its char count is its byte length.
-        let n = run
-            .text
-            .chars()
-            .take(5)
-            .take_while(|c| NUM.contains(*c))
-            .count();
-        if !run.text[..n].ends_with(['.', ')', ':', '-']) {
+        let body = run.text.strip_prefix('(').unwrap_or(&run.text);
+        let digits = body.bytes().take_while(u8::is_ascii_digit).count();
+        let Some(tail) = body[digits..].strip_prefix(['.', ')', ':', '-']) else {
+            continue;
+        };
+        if !(1..=3).contains(&digits) || !tail.starts_with(char::is_whitespace) {
             continue;
         }
-        let spaces = run.text[n..].len() - run.text[n..].trim_start_matches(' ').len();
-        run.text.drain(..n + spaces);
+        let keep = tail.trim_start().len();
+        run.text.drain(..run.text.len() - keep);
         para.unsupported_xml = None;
     }
 }
@@ -2847,7 +2867,11 @@ mod tests {
             ("1. a", "a"),
             ("(2) b", "b"),
             ("3: c", "c"),
-            ("4-d", "d"),
+            ("4- d", "d"),
+            ("2008-2009 recession", "2008-2009 recession"),
+            ("2020: warming", "2020: warming"),
+            ("3-4 degrees", "3-4 degrees"),
+            ("12) Tag", "Tag"),
             ("2024 data", "2024 data"),
             ("12.5% rise", "12.5% rise"),
             ("3.5 million jobs", "3.5 million jobs"),

@@ -97,10 +97,10 @@ impl AiTool for InsertParagraphs {
     }
 }
 /// What the app's own copy and paste carries (`rich_clipboard`): run
-/// formatting, heading level and alignment. Pictures, list markers and
-/// unmodelled XML belong to the source file and stay behind.
+/// formatting, heading level and alignment. Pictures, note references, list
+/// markers and unmodelled XML belong to the source file and stay behind.
 fn copied(source: &[Paragraph]) -> Vec<Paragraph> {
-    source
+    let mut out: Vec<Paragraph> = source
         .iter()
         .map(|p| Paragraph {
             runs: p
@@ -113,7 +113,9 @@ fn copied(source: &[Paragraph]) -> Vec<Paragraph> {
             alignment: p.alignment,
             ..Paragraph::default()
         })
-        .collect()
+        .collect();
+    crate::document_ops::strip_note_refs(&mut out);
+    out
 }
 /// The source paragraphs a copy names, read from the live tab if it is open.
 fn copy_source(s: &AppState, a: &Value) -> Result<Vec<Paragraph>, String> {

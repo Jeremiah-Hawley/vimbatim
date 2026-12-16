@@ -346,6 +346,9 @@ impl AppState {
         if let Some(tab) = self.workspace.tabs.get(self.workspace.active_tab) {
             let end = tab.cursor;
             self.condense_range_raw(end - text.len(), end, CONDENSE_MARKER);
+            // Each 1-byte "\n" became the longer marker.
+            let grown = text.matches('\n').count() * (CONDENSE_MARKER.len() - 1);
+            self.workspace.tabs[self.workspace.active_tab].cursor = end + grown;
         }
     }
 
@@ -698,19 +701,20 @@ impl AppState {
     }
 
     /// The active tab's selection, else the cursor's section, as paragraphs.
+    /// Every caller sends these out of the tab (speech doc, dropzone, Quick
+    /// Card, rich-text copy), so note references are stripped here.
     pub(crate) fn copy_source(&self) -> Option<Vec<Paragraph>> {
         let tab = self.workspace.tabs.get(self.workspace.active_tab)?;
         let paras = tab.document.paragraphs();
-        if let Some((a, b)) = tab.selection.filter(|(a, b)| a != b) {
-            return Some(crate::document_ops::paragraphs_in_range(
-                paras,
-                a.min(b),
-                a.max(b),
-            ));
-        }
-        let h = self.cursor_heading()?;
-        let end = crate::document_ops::section_end(paras, h)?;
-        Some(paras[h..end].to_vec())
+        let mut out = if let Some((a, b)) = tab.selection.filter(|(a, b)| a != b) {
+            crate::document_ops::paragraphs_in_range(paras, a.min(b), a.max(b))
+        } else {
+            let h = self.cursor_heading()?;
+            let end = crate::document_ops::section_end(paras, h)?;
+            paras[h..end].to_vec()
+        };
+        crate::document_ops::strip_note_refs(&mut out);
+        Some(out)
     }
 
     pub fn new() -> Self {
@@ -1203,7 +1207,7 @@ impl AppState {
         let Some(tab) = self.workspace.tabs.get_mut(self.workspace.active_tab) else {
             return;
         };
-        tab.document.content_version += 1;
+        tab.document.mark_changed();
         let now = Instant::now();
         let within_coalesce_window = tab
             .document
@@ -1352,6 +1356,11 @@ impl AppState {
     /// Replaces `content[start..end]` as its own undo step and arms the
     /// Backspace-undoes-it shortcut.
     fn replace_before_cursor(&mut self, start: usize, end: usize, with: &str) {
+        let typed_end = self
+            .workspace
+            .tabs
+            .get(self.workspace.active_tab)
+            .map_or(end, |t| t.cursor);
         if let Some(tab) = self.workspace.tabs.get_mut(self.workspace.active_tab) {
             tab.document.last_edit_at = None;
         }
@@ -1375,7 +1384,7 @@ impl AppState {
             tab.selection = None;
             tab.document.is_modified = true;
             tab.cursor = start + with.len();
-            tab.autocorrect_version = Some(tab.document.content_version);
+            tab.autocorrect_version = Some((tab.document.content_version, tab.cursor, typed_end));
         }
     }
 
@@ -1469,8 +1478,13 @@ impl AppState {
         }
         // Right after an autocorrect conversion, Backspace undoes it.
         if let Some(tab) = self.workspace.tabs.get_mut(self.workspace.active_tab) {
-            if tab.autocorrect_version.take() == Some(tab.document.content_version) {
+            if let Some((_, _, typed_end)) = tab
+                .autocorrect_version
+                .take()
+                .filter(|&(v, c, _)| v == tab.document.content_version && c == tab.cursor)
+            {
                 self.undo();
+                self.workspace.tabs[self.workspace.active_tab].cursor = typed_end;
                 return;
             }
         }
@@ -1508,18 +1522,10 @@ impl AppState {
                 match backspace_boundary(tab.document.paragraphs(), para) {
                     BoundaryAction::Nothing => return,
                     BoundaryAction::RemoveAbove => {
-                        self.sync_fold_state();
-                        self.push_undo_snapshot();
-                        let tab = &mut self.workspace.tabs[self.workspace.active_tab];
-                        tab.document.edit_structure(|p| p.remove(para - 1));
-                        tab.cursor -= 1;
-                        tab.document.is_modified = true;
-                        tab.folded_headings = remap_folds(&tab.folded_headings, para - 1, false);
-                        tab.folded_para_count = tab.document.paragraphs().len();
-                        tab.fold_version = tab.fold_version.wrapping_add(1);
+                        self.remove_paragraph(para - 1, 1);
                         return;
                     }
-                    BoundaryAction::Proceed => {}
+                    _ => {}
                 }
             }
         }
@@ -1539,6 +1545,20 @@ impl AppState {
         if let Some(rec) = self.global_vim.vim_insertion_recording.as_mut() {
             rec.pop();
         }
+    }
+
+    /// Removes the empty paragraph `idx` as one undo step, moving the cursor
+    /// back `cursor_back` bytes (the "\n" that went with it, if it was above).
+    fn remove_paragraph(&mut self, idx: usize, cursor_back: usize) {
+        self.sync_fold_state();
+        self.push_undo_snapshot();
+        let tab = &mut self.workspace.tabs[self.workspace.active_tab];
+        tab.document.edit_structure(|p| p.remove(idx));
+        tab.cursor -= cursor_back;
+        tab.document.is_modified = true;
+        tab.folded_headings = remap_folds(&tab.folded_headings, idx, false);
+        tab.folded_para_count = tab.document.paragraphs().len();
+        tab.fold_version = tab.fold_version.wrapping_add(1);
     }
 
     /// The Delete key: deletes the character immediately *after* the cursor —
@@ -1570,8 +1590,10 @@ impl AppState {
         if let Some(tab) = self.workspace.tabs.get(self.workspace.active_tab) {
             if tab.document.content().as_bytes()[tab.cursor] == b'\n' {
                 let para = tab.document.resolve_position(tab.cursor).0;
-                if delete_boundary(tab.document.paragraphs(), para) == BoundaryAction::Nothing {
-                    return;
+                match delete_boundary(tab.document.paragraphs(), para) {
+                    BoundaryAction::Nothing => return,
+                    BoundaryAction::RemoveCurrent => return self.remove_paragraph(para, 0),
+                    _ => {}
                 }
             }
         }
@@ -2021,8 +2043,8 @@ impl AppState {
         let color = self.preferences.highlight_color.clone();
         let repaints = |run: &Run| {
             run.highlight
-                // Custom (shaded) colors are not highlighting, so Lock Highlighting survives.
-                && crate::docx_parser::WORD_HIGHLIGHT_NAMES.contains(&run.highlight_color.as_str())
+                // Lock Highlighting's grey is not highlighting; the parser lowercases fills.
+                && !run.highlight_color.eq_ignore_ascii_case(crate::cutting::LOCK_COLOR)
                 && run.highlight_color != color
                 && except.is_none_or(|e| run.highlight_color != e)
         };
@@ -3273,7 +3295,7 @@ impl AppState {
         let Some(previous) = tab.document.undo_stack.pop() else {
             return;
         };
-        tab.document.content_version += 1;
+        tab.document.mark_changed();
 
         let current_paragraphs = tab.document.replace_paragraphs(previous);
         tab.document.redo_stack.push(current_paragraphs);
@@ -3308,7 +3330,7 @@ impl AppState {
         let Some(next) = tab.document.redo_stack.pop() else {
             return;
         };
-        tab.document.content_version += 1;
+        tab.document.mark_changed();
 
         let current_paragraphs = tab.document.replace_paragraphs(next);
         tab.document.undo_stack.push(current_paragraphs);
@@ -3340,6 +3362,53 @@ impl AppState {
     /// per-run formatting, for `rich_clipboard::encode_with_lengths` to ride
     /// alongside the plain text on copy/cut. `None` under the same
     /// conditions `copy_selection` returns `None`.
+    /// Ctrl+C/Ctrl+X clipboard metadata for the selection, tagged with its document.
+    pub fn copy_selection_metadata(&self) -> String {
+        crate::rich_clipboard::with_source(
+            crate::rich_clipboard::encode_with_lengths(
+                &self.copy_selection_runs().unwrap_or_default(),
+                &self.copy_selection_paragraph_attrs().unwrap_or_default(),
+            ),
+            &self.clipboard_source(),
+        )
+    }
+
+    /// Names the active tab's document in clipboard metadata.
+    pub(crate) fn clipboard_source(&self) -> String {
+        let tab = self.workspace.tabs.get(self.workspace.active_tab);
+        format!(
+            "{}:{}:{}",
+            std::process::id(),
+            tab.map_or(usize::MAX, |t| t.id.0),
+            tab.and_then(|t| t.file_path.as_deref())
+                .unwrap_or(std::path::Path::new(""))
+                .display()
+        )
+    }
+
+    /// Decodes this app's clipboard metadata for a paste into the active tab.
+    /// Note references survive only a paste back into the document they came
+    /// from; elsewhere their runs (and `OBJECT_CHAR`s) are dropped from `text`.
+    pub(crate) fn decode_clipboard(
+        &self,
+        metadata: &str,
+        text: &str,
+    ) -> Option<(String, Vec<Run>, Vec<crate::rich_clipboard::ParagraphAttrs>)> {
+        let (runs, attrs) = crate::rich_clipboard::decode(metadata, text)?;
+        if crate::rich_clipboard::source(metadata) == Some(self.clipboard_source().as_str())
+            || runs.iter().all(|r| r.footnote.is_none())
+        {
+            return Some((text.to_string(), runs, attrs));
+        }
+        let mut p = [Paragraph {
+            runs,
+            ..Paragraph::default()
+        }];
+        crate::document_ops::strip_note_refs(&mut p);
+        let [Paragraph { runs, .. }] = p;
+        Some((runs.iter().map(|r| r.text.as_str()).collect(), runs, attrs))
+    }
+
     pub fn copy_selection_runs(&self) -> Option<Vec<Run>> {
         let tab = self.workspace.tabs.get(self.workspace.active_tab)?;
         let (a, f) = tab.selection?;
@@ -3510,8 +3579,8 @@ impl AppState {
     /// ignored, so nothing is formatted twice), then HTML from Word, Google
     /// Docs or a browser, then plain text.
     pub fn paste_clipboard(&mut self, text: &str, metadata: Option<&str>, html: Option<&str>) {
-        if let Some((runs, paras)) = metadata.and_then(|m| crate::rich_clipboard::decode(m, text)) {
-            return self.insert_str_with_runs_and_paragraphs(text, &runs, &paras);
+        if let Some((text, runs, paras)) = metadata.and_then(|m| self.decode_clipboard(m, text)) {
+            return self.insert_str_with_runs_and_paragraphs(&text, &runs, &paras);
         }
         match html.filter(|h| !h.trim().is_empty()) {
             Some(h) => {

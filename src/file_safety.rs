@@ -193,6 +193,11 @@ pub fn salvage_text(raw_zip: &[u8]) -> Option<Vec<String>> {
 /// Snapshots `path` before it is overwritten and prunes to `keep`. Best-effort:
 /// a failed snapshot is logged and never blocks the save.
 pub fn snapshot_before_save(root: &Path, path: &Path, keep: usize) {
+    // Unchanged since the newest version (e.g. a retried save): keep history as is.
+    let newest = list_versions(root, path).into_iter().next();
+    if newest.is_some_and(|(v, _)| std::fs::read(v).ok() == std::fs::read(path).ok()) {
+        return;
+    }
     let stamp = jiff::Zoned::now().strftime("%Y%m%d-%H%M%S").to_string();
     let r = snapshot_version(root, path, &stamp)
         .and_then(|()| prune_versions(root, &versions_dir(root, path), keep));

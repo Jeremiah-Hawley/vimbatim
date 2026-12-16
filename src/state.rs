@@ -289,6 +289,9 @@ pub struct Tab {
     pub banner_dismissed: bool,
     /// Made by "New File" and not yet opened-and-edited: closing it empty deletes it.
     pub created_empty: bool,
+    /// Resumed from a crash-recovery snapshot and not yet saved by the user:
+    /// autosave skips it so the recovered text never silently overwrites the file.
+    pub recovered: bool,
     /// A formatting toggle (spec 7) armed with no active selection, per
     /// spec 7's own intro: "or (if no selection) toggles the property for
     /// subsequent typing". Consumed by `insert_char`, which applies it to
@@ -299,9 +302,10 @@ pub struct Tab {
     /// simplification — real Word can have several pending toggles at
     /// once (bold *and* italic), this can only have one.
     pub pending_format: Option<FormatOp>,
-    /// `content_version` right after an autocorrect conversion; Backspace at the
-    /// same version undoes the conversion instead of deleting a character.
-    pub autocorrect_version: Option<u64>,
+    /// `(content_version, cursor, typed_end)` right after an autocorrect conversion;
+    /// Backspace at the same version and cursor undoes it (cursor to `typed_end`)
+    /// instead of deleting a character.
+    pub autocorrect_version: Option<(u64, usize, usize)>,
     /// Byte offset into `content` where the cursor currently sits.
     /// Always points to a valid UTF-8 char boundary.
     pub cursor: usize,
@@ -565,6 +569,7 @@ impl Tab {
             opened_detached: false,
             damaged_path: None,
             banner_dismissed: false,
+            recovered: false,
             created_empty: false,
         }
     }
@@ -647,6 +652,7 @@ impl Tab {
             opened_detached: false,
             damaged_path: None,
             banner_dismissed: false,
+            recovered: false,
             created_empty: false,
         }
     }
@@ -904,6 +910,8 @@ pub struct UiState {
     pub read_page: Option<usize>,
     /// Pages in the document at the current pane size and zoom.
     pub read_page_count: usize,
+    /// Byte offset at the top of each read-mode page, from the last layout.
+    pub read_page_starts: Vec<usize>,
     pub invisibility_mode: bool,
     pub print_layout: bool,
     pub notifications: Vec<Notification>,
@@ -949,6 +957,7 @@ impl Default for UiState {
             sidebar_before_read_mode: true,
             read_page: None,
             read_page_count: 1,
+            read_page_starts: Vec::new(),
             invisibility_mode: false,
             print_layout: false,
             notifications: Vec::new(),

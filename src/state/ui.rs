@@ -489,9 +489,33 @@ impl AppState {
         next != current
     }
 
+    /// Page turns leave the cursor behind: move it to the top of the left
+    /// page unless it is already on the visible spread.
+    pub(crate) fn cursor_to_read_page(&mut self) {
+        let page = self.ui.read_page.unwrap_or(0);
+        let starts = &self.ui.read_page_starts;
+        let Some(&top) = starts.get(page) else {
+            return;
+        };
+        let end = starts.get(page + 2).copied().unwrap_or(usize::MAX);
+        let Some(tab) = self.workspace.tabs.get_mut(self.workspace.active_tab) else {
+            return;
+        };
+        if !(top..end).contains(&tab.cursor) {
+            tab.cursor = top.min(tab.document.content().len());
+            tab.selection = None;
+        }
+    }
+
     /// Places an uninitialized spread at the current scroll page and clamps it after relayout.
-    pub(crate) fn sync_read_page(&mut self, page_at_scroll: usize, count: usize) -> usize {
+    pub(crate) fn sync_read_page(
+        &mut self,
+        page_at_scroll: usize,
+        count: usize,
+        starts: Vec<usize>,
+    ) -> usize {
         self.ui.read_page_count = count.max(1);
+        self.ui.read_page_starts = starts;
         let page = self
             .ui
             .read_page

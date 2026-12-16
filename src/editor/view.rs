@@ -1023,7 +1023,7 @@ impl TextEditor {
         }
         let max_px = self.state.read(cx).preferences().max_text_width_px;
         let width = text_bounds(bounds, max_px).1.size.width.as_f32();
-        let (_, rows, _) = self.cached_or_fresh_row_tables(cx, width);
+        let (wrap_rows, rows, _) = self.cached_or_fresh_row_tables(cx, width);
         let slot = real_row_height_px(
             &self.uniform_list_scroll_handle,
             rows.len(),
@@ -1038,7 +1038,32 @@ impl TextEditor {
         let left = if self.pane == Pane::Primary {
             let count = page_count(rows.len() as f32 * slot, viewport_h, slot);
             let here = page_index_for_offset(offset.y.as_f32(), viewport_h, slot);
-            self.state.update(cx, |s, _| s.sync_read_page(here, count))
+            // Each page's top as a byte offset, so a read-mode marker lands on the page shown.
+            let per_page = (page_step(viewport_h, slot) / slot).round() as usize;
+            let starts: Vec<usize> = {
+                let st = self.state.read(cx);
+                let index = st
+                    .pane_tab_index(self.pane)
+                    .and_then(|i| st.workspace().tabs.get(i))
+                    .map(|t| t.document.plain_text_index());
+                (0..count)
+                    .filter_map(|p| {
+                        let index = index.as_ref()?;
+                        let w = nearest_wrap_row_for_display_row(&rows, p * per_page);
+                        let &(li, start, _) = wrap_rows.get(w)?;
+                        let ls = *index.paragraph_starts.get(li)?;
+                        let line = &index.text[ls..];
+                        Some(
+                            ls + line
+                                .char_indices()
+                                .nth(start)
+                                .map_or(line.len(), |(b, _)| b),
+                        )
+                    })
+                    .collect()
+            };
+            self.state
+                .update(cx, |s, _| s.sync_read_page(here, count, starts))
         } else {
             self.state.read(cx).ui().read_page.unwrap_or(0)
         };

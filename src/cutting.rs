@@ -386,7 +386,7 @@ pub fn regrow(body: &mut [Paragraph], normal: u16) -> bool {
     changed
 }
 
-/// Shrink All (D4): every card's non-underlined body text drops to `small`.
+/// Shrink All (D4): every card's unmarked (not underlined or emphasized) body text drops to `small`.
 pub fn shrink_all(p: &mut [Paragraph], small: u16) -> bool {
     let q: &[Paragraph] = &*p;
     let sections: Vec<(usize, usize)> = (0..q.len())
@@ -403,7 +403,7 @@ pub fn shrink_all(p: &mut [Paragraph], small: u16) -> bool {
             for r in para
                 .runs
                 .iter_mut()
-                .filter(|r| !r.text.is_empty() && !r.underline)
+                .filter(|r| !r.text.is_empty() && !(r.underline || r.emphasis))
             {
                 if r.size != small {
                     r.size = small;
@@ -419,7 +419,7 @@ pub fn shrink_all(p: &mut [Paragraph], small: u16) -> bool {
     changed
 }
 
-/// Unshrink All (D4): body runs that are neither underlined nor bold, and sized
+/// Unshrink All (D4): body runs that are neither underlined nor emphasized, and sized
 /// below `normal`, go back to `normal`.
 pub fn unshrink_all(p: &mut [Paragraph], normal: u16) -> bool {
     let mut changed = false;
@@ -428,7 +428,11 @@ pub fn unshrink_all(p: &mut [Paragraph], normal: u16) -> bool {
         .filter(|q| q.heading == 0 && !q.runs.iter().any(|r| r.style.is_some()))
     {
         let mut touched = false;
-        for r in para.runs.iter_mut().filter(|r| !r.underline && !r.bold) {
+        for r in para
+            .runs
+            .iter_mut()
+            .filter(|r| !(r.underline || r.emphasis))
+        {
             if r.size > 0 && r.size < normal {
                 r.size = normal;
                 touched = true;
@@ -1099,6 +1103,26 @@ mod tests {
         assert_eq!(p[0].runs[0].size, 0); // headings untouched
         assert!(unshrink_all(&mut p, 22));
         assert_eq!((p[1].runs[0].size, p[3].runs[0].size), (22, 22));
+    }
+
+    #[test]
+    fn shrink_all_keeps_emphasis_and_unshrink_all_restores_bold() {
+        let emph = Run {
+            emphasis: true,
+            bold: true,
+            ..sized("e", 22, false)
+        };
+        let bold = Run {
+            bold: true,
+            ..sized("b", 12, false)
+        };
+        let mut b = para("");
+        b.runs = vec![emph, bold];
+        let mut p = vec![hp("T", 4), b];
+        shrink_all(&mut p, 12);
+        assert_eq!(p[1].runs[0].size, 22);
+        assert!(unshrink_all(&mut p, 22));
+        assert_eq!(p[1].runs[1].size, 22);
     }
 
     #[test]

@@ -901,19 +901,13 @@ impl MainWindow {
             let Some(text) = state.copy_selection() else {
                 return;
             };
-            let runs = state.copy_selection_runs().unwrap_or_default();
-            let paras = state.copy_selection_paragraph_attrs().unwrap_or_default();
-            let metadata = crate::rich_clipboard::encode_with_lengths(&runs, &paras);
+            let metadata = state.copy_selection_metadata();
             cx.write_to_clipboard(ClipboardItem::new_string_with_metadata(text, metadata));
         });
 
         let s = state.clone();
         cx.on_action(move |_: &CutAction, cx| {
-            let runs = s.read(cx).copy_selection_runs().unwrap_or_default();
-            let paras = s
-                .read(cx)
-                .copy_selection_paragraph_attrs()
-                .unwrap_or_default();
+            let metadata = s.read(cx).copy_selection_metadata();
             let text = s.update(cx, |st, cx| {
                 let result = st.cut_selection();
                 if result.is_some() {
@@ -922,7 +916,6 @@ impl MainWindow {
                 result
             });
             if let Some(text) = text {
-                let metadata = crate::rich_clipboard::encode_with_lengths(&runs, &paras);
                 cx.write_to_clipboard(ClipboardItem::new_string_with_metadata(text, metadata));
             }
         });

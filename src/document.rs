@@ -20,6 +20,9 @@ pub struct DocumentBuffer {
     pub undo_stack: Vec<Vec<Paragraph>>,
     pub redo_stack: Vec<Vec<Paragraph>>,
     pub last_edit_at: Option<std::time::Instant>,
+    /// Time of the last content change of any kind (typing, undo, AI);
+    /// autosave idles on this, not on the undo-coalescing `last_edit_at`.
+    pub last_change_at: Option<std::time::Instant>,
 }
 
 impl DocumentBuffer {
@@ -32,7 +35,14 @@ impl DocumentBuffer {
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             last_edit_at: None,
+            last_change_at: None,
         }
+    }
+
+    /// Counts a content change: bumps `content_version`, stamps `last_change_at`.
+    pub fn mark_changed(&mut self) {
+        self.content_version += 1;
+        self.last_change_at = Some(std::time::Instant::now());
     }
 
     pub fn paragraphs(&self) -> &[Paragraph] {

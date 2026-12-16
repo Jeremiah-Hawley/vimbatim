@@ -1046,9 +1046,16 @@ impl AppState {
         let Some(tab) = self.workspace.tabs.get(self.workspace.active_tab) else {
             return String::new();
         };
-        crate::rich_clipboard::encode_with_lengths(
-            &crate::document_ops::runs_in_range(tab.document.paragraphs(), start, end),
-            &crate::document_ops::paragraph_attrs_in_range(tab.document.paragraphs(), start, end),
+        crate::rich_clipboard::with_source(
+            crate::rich_clipboard::encode_with_lengths(
+                &crate::document_ops::runs_in_range(tab.document.paragraphs(), start, end),
+                &crate::document_ops::paragraph_attrs_in_range(
+                    tab.document.paragraphs(),
+                    start,
+                    end,
+                ),
+            ),
+            &self.clipboard_source(),
         )
     }
 
@@ -1114,12 +1121,12 @@ impl AppState {
         // empty runs make `sync_insert_str_with_runs` fall back to
         // `sync_insert_str`, and empty attrs leave paragraphs as the split
         // left them.
-        let (runs, attrs) = self
+        let (text, runs, attrs) = self
             .global_vim
             .register_formats
             .get(&register)
-            .and_then(|meta| crate::rich_clipboard::decode(meta, &text))
-            .unwrap_or_default();
+            .and_then(|meta| self.decode_clipboard(meta, &text))
+            .unwrap_or((text, vec![], vec![]));
         let spanned = text.matches('\n').count() + 1;
         self.push_undo_snapshot();
         let Some(tab) = self.workspace.tabs.get_mut(self.workspace.active_tab) else {

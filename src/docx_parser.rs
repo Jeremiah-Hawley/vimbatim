@@ -953,14 +953,22 @@ pub fn parse_notes_xml(xml: &str, kind: NoteKind) -> HashMap<String, String> {
     out
 }
 
-/// The XML for a run that holds a note reference.
-pub fn note_reference_xml(r: &FootnoteRef) -> String {
+/// The XML for a run that holds a note reference. `props` is the run's own
+/// `<w:rPr>` content (its `vertAlign` included); the note's character style
+/// leads it unless the run names a character style of its own.
+pub fn note_reference_xml(r: &FootnoteRef, props: &str) -> String {
     let (style, tag) = match r.kind {
         NoteKind::Footnote => ("FootnoteReference", "footnoteReference"),
         NoteKind::Endnote => ("EndnoteReference", "endnoteReference"),
     };
+    // ponytail: also kept beside direct props, since a run read through this
+    // style inherits its size but not its superscript (StyleDefaults has no vertAlign).
+    let rstyle = match props.starts_with("<w:rStyle") {
+        true => String::new(),
+        false => format!(r#"<w:rStyle w:val="{style}"/>"#),
+    };
     format!(
-        r#"<w:r><w:rPr><w:rStyle w:val="{style}"/></w:rPr><w:{tag} w:id="{}"/></w:r>"#,
+        r#"<w:r><w:rPr>{rstyle}{props}</w:rPr><w:{tag} w:id="{}"/></w:r>"#,
         escape_xml_attr(&r.id)
     )
 }
@@ -2458,18 +2466,23 @@ fn rebuild_document_xml_with(
                 // formatting would open an empty `<w:rPr>` for nothing.
                 || run.style.and_then(|s| s.docx_rstyle_id()).is_some()
                 || run.emphasis || run.emphasis_boxed;
-            let rpr = if has_props {
-                format!("<w:rPr>{}</w:rPr>", run_props_xml(run))
+            let props = if has_props {
+                run_props_xml(run)
             } else {
                 String::new()
             };
-            // A note reference is written as its own whole run (Word's
-            // `FootnoteReference` style gives it the superscript). Text typed
+            let rpr = if has_props {
+                format!("<w:rPr>{props}</w:rPr>")
+            } else {
+                String::new()
+            };
+            // A note reference is written as its own whole run, keeping its
+            // own formatting plus Word's `FootnoteReference` style. Text typed
             // into its run goes out as plain runs on either side of it.
             if let Some(note) = &run.footnote {
                 for (i, piece) in run.text.split(OBJECT_CHAR).enumerate() {
                     if i > 0 {
-                        out.push_str(&note_reference_xml(note));
+                        out.push_str(&note_reference_xml(note, &props));
                     }
                     if !piece.is_empty() {
                         out.push_str("<w:r>");

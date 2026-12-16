@@ -38,6 +38,35 @@ pub fn highlight_name_for_hex(hex: &str) -> String {
         .map_or_else(|| h.to_ascii_lowercase(), |(n, _)| n.to_string())
 }
 
+/// A CSS colour (`#rrggbb`, `#rgb`, `rgb()`, `rgba()`) as 6-digit lowercase
+/// hex. `None` for anything else (CSS names included) and for a fully
+/// transparent `rgba`.
+fn css_hex(v: &str) -> Option<String> {
+    let v = v.trim().to_ascii_lowercase();
+    if let Some(h) = v.strip_prefix('#') {
+        let h: String = match h.len() {
+            3 => h.chars().flat_map(|c| [c, c]).collect(),
+            6 => h.into(),
+            _ => return None,
+        };
+        return h.chars().all(|c| c.is_ascii_hexdigit()).then_some(h);
+    }
+    let inner = v
+        .strip_prefix("rgba(")
+        .or_else(|| v.strip_prefix("rgb("))?
+        .strip_suffix(')')?;
+    let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
+    if !(3..=4).contains(&parts.len()) || parts.get(3).is_some_and(|a| a.parse() == Ok(0.0)) {
+        return None;
+    }
+    // ponytail: comma syntax with 0-255 integers only; percentages and `rgb(r g b)` drop.
+    let c: Vec<u8> = parts[..3]
+        .iter()
+        .map(|p| p.parse().ok())
+        .collect::<Option<_>>()?;
+    Some(format!("{:02x}{:02x}{:02x}", c[0], c[1], c[2]))
+}
+
 enum Tok {
     Open(String, String), // lowercased tag name, raw attribute text
     Close(String),
@@ -198,14 +227,19 @@ fn apply_format(mut f: Run, name: &str, style: &str, normal_size: u16) -> Run {
     // or windowtext means no highlight.
     let bg = css("background-color").or_else(|| css("background"));
     let bg = bg.filter(|b| !matches!(b.as_str(), "white" | "transparent" | "windowtext"));
-    if let Some(v) = css("mso-highlight").or(bg) {
+    // Word names stay names; other colours become hex (then the Word name it
+    // matches); an unreadable value counts as no background at all.
+    let v = css("mso-highlight").or(bg).and_then(|v| {
+        if v == "none" || hex_for_highlight_name(&v).is_some() {
+            Some(v)
+        } else {
+            css_hex(&v).map(|h| highlight_name_for_hex(&h))
+        }
+    });
+    if let Some(v) = v {
         f.highlight = v != "none";
         if f.highlight {
-            f.highlight_color = if hex_for_highlight_name(&v).is_some() {
-                v
-            } else {
-                highlight_name_for_hex(&v)
-            };
+            f.highlight_color = v;
         }
     }
     f.emphasis_boxed |= css("border").is_some_and(|b| b.contains("solid"));
@@ -311,6 +345,11 @@ fn run_css(r: &Run) -> Vec<String> {
     }
     if r.emphasis_boxed {
         css.push("border:solid windowtext 1.0pt".into());
+    }
+    match r.vert_align {
+        crate::document::VertAlign::Super => css.push("vertical-align:super".into()),
+        crate::document::VertAlign::Sub => css.push("vertical-align:sub".into()),
+        crate::document::VertAlign::Baseline => {}
     }
     css
 }
@@ -474,5 +513,34 @@ mod tests {
         let html = paragraphs_to_html(&[tag]);
         assert!(html.contains("a &lt; b &amp; c"), "{html}");
         assert!(!html.contains("<h4"), "{html}");
+    }
+
+    #[test]
+    fn pasted_css_colours_become_word_names_or_hex_or_nothing() {
+        let hl = |bg: &str| {
+            let html = format!("<p><span style=\"background:{bg}\">x</span></p>");
+            let r = html_to_paragraphs(&html, 22)[0].runs[0].clone();
+            r.highlight.then_some(r.highlight_color)
+        };
+        assert_eq!(hl("rgb(255, 255, 0)").as_deref(), Some("yellow"));
+        assert_eq!(hl("#ff0").as_deref(), Some("yellow"));
+        assert_eq!(hl("#FFCC00").as_deref(), Some("ffcc00"));
+        assert_eq!(hl("rgba(255,204,0,0.5)").as_deref(), Some("ffcc00"));
+        assert_eq!(hl("yellow").as_deref(), Some("yellow"));
+        assert_eq!(hl("orange"), None);
+        assert_eq!(hl("rgba(0,0,0,0)"), None);
+    }
+
+    #[test]
+    fn copy_as_rich_text_keeps_superscript() {
+        let p = Paragraph {
+            runs: vec![Run {
+                text: "2".into(),
+                vert_align: crate::document::VertAlign::Super,
+                ..Run::default()
+            }],
+            ..Paragraph::default()
+        };
+        assert!(paragraphs_to_html(&[p]).contains("vertical-align:super"));
     }
 }
