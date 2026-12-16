@@ -1,5 +1,5 @@
 use super::*;
-use crate::docx_parser::{create_new_docx, paragraphs_to_plain_text};
+use crate::docx_parser::{create_new_docx, paragraphs_to_plain_text, NewDocStyle};
 use crate::state::vim_motion::*;
 use crate::state::workspace::unique_path_in;
 
@@ -505,6 +505,8 @@ pub(crate) fn make_state(
             .join(format!("vimbatim_test_quickcards_{}", std::process::id())),
         outline_cache: Default::default(),
         user_dictionary: Rc::new(HashSet::new()),
+        auto_open_seen: HashSet::new(),
+        auto_open_primed: false,
     }
 }
 
@@ -15170,4 +15172,133 @@ fn drop_with_copy_duplicates_and_a_noop_drop_returns_false() {
     assert_eq!(s.workspace.tabs[0].document.paragraphs().len(), 3);
     let mut t = make_state_with_paragraphs(vec![tag_para("a"), tag_para("b")], 0);
     assert!(!t.drop_heading_on_line(0, 0, false)); // dropped where it already is
+}
+
+#[test]
+fn import_settings_file_reloads_preferences() {
+    let d = fresh_dir("n2_reload");
+    let mut s = make_state("", 0, None);
+    s.settings_path = d.join("settings.conf");
+    std::fs::write(&s.settings_path, "spellcheck=true\n").unwrap();
+    let src = d.join("shared.conf");
+    std::fs::write(&src, "spellcheck=false\n").unwrap();
+    s.import_settings_file(&src).unwrap();
+    assert!(!s.preferences.spellcheck_enabled);
+}
+
+#[test]
+fn first_launch_flag_is_set_only_when_the_settings_file_was_created() {
+    let d = fresh_dir("n4_seed");
+    let bundled = d.join("default_settings.conf");
+    std::fs::write(&bundled, "vim=false\n").unwrap();
+    let dest = d.join("home").join("settings.conf");
+    assert!(crate::state::seed_settings_file(&dest, &bundled)); // created
+    assert_eq!(std::fs::read_to_string(&dest).unwrap(), "vim=false\n");
+    assert!(!crate::state::seed_settings_file(&dest, &bundled)); // already there
+    assert!(!crate::state::seed_settings_file(
+        &d.join("x").join("s.conf"),
+        &d.join("missing.conf")
+    )); // copy failed
+}
+
+#[test]
+fn dismiss_welcome_hides_it() {
+    let mut s = make_state("", 0, None);
+    s.ui.welcome_visible = true;
+    s.dismiss_welcome();
+    assert!(!s.ui.welcome_visible);
+}
+
+#[test]
+fn remove_hyperlinks_is_one_undo_step_and_a_noop_when_there_are_none() {
+    let mut linked = para_plain("link");
+    linked.unsupported_xml =
+        Some("<w:hyperlink r:id=\"x\"><w:r><w:t>link</w:t></w:r></w:hyperlink>".into());
+    let mut s = make_state_with_paragraphs(vec![linked], 0);
+    s.remove_hyperlinks();
+    assert!(s.workspace.tabs[0].document.paragraphs()[0]
+        .unsupported_xml
+        .is_none());
+    s.undo();
+    assert!(s.workspace.tabs[0].document.paragraphs()[0]
+        .unsupported_xml
+        .is_some());
+
+    let mut s = make_state("none here", 0, None);
+    s.remove_hyperlinks();
+    assert!(s.workspace.tabs[0].document.undo_stack.is_empty());
+}
+
+#[test]
+fn auto_open_scan_primes_then_returns_each_new_file_once() {
+    let d = fresh_dir("m7_scan");
+    std::fs::write(d.join("old.docx"), b"x").unwrap();
+    let mut s = make_state("", 0, None);
+    s.preferences.auto_open_folder = d.to_string_lossy().into_owned();
+    assert!(s.auto_open_scan().is_empty()); // first scan: existing files are marked seen
+    std::fs::write(d.join("new.docx"), b"x").unwrap();
+    assert_eq!(s.auto_open_scan(), [d.join("new.docx")]);
+    assert!(s.auto_open_scan().is_empty()); // returned once only
+}
+
+#[test]
+fn a_file_vimbatim_saved_there_is_never_auto_opened() {
+    let d = fresh_dir("m7_saved");
+    let mut s = make_state("", 0, None);
+    s.preferences.auto_open_folder = d.to_string_lossy().into_owned();
+    assert!(s.auto_open_scan().is_empty());
+    let saved = d.join("mine.docx");
+    s.workspace.tabs[0].file_path = Some(saved.clone());
+    s.workspace.tabs[0].document.is_modified = true;
+    s.save_tab(0).unwrap(); // complete_save records the path
+    assert!(s.auto_open_scan().is_empty());
+}
+
+#[test]
+fn auto_open_with_no_folder_set_does_nothing() {
+    let mut s = make_state("", 0, None);
+    assert!(s.auto_open_scan().is_empty());
+}
+
+#[test]
+fn reset_styles_marks_the_tab_modified_and_unsaved_tabs_say_nothing_to_reset() {
+    let dir = fresh_dir("f6_reset");
+    let path = dir.join("a.docx");
+    let mut s = make_state("", 0, None);
+    create_new_docx(&[para_plain("x")], &path, s.new_doc_style()).unwrap();
+    s.open_file(path);
+    assert!(!s.workspace.tabs[0].document.is_modified);
+    s.reset_styles();
+    assert!(s.workspace.tabs[0].document.is_modified);
+
+    let mut fresh = make_state("", 0, None);
+    fresh.reset_styles();
+    assert!(!fresh.workspace.tabs[0].document.is_modified);
+    assert!(!fresh.ui.notifications.is_empty());
+}
+
+#[test]
+fn clean_folder_writes_copies_only_and_lists_failures() {
+    let dir = fresh_dir("f7_clean");
+    let style = NewDocStyle::default();
+    create_new_docx(&[para_plain("one")], &dir.join("one.docx"), style).unwrap();
+    std::fs::write(dir.join("broken.docx"), b"not a zip").unwrap();
+    let before = std::fs::read(dir.join("one.docx")).unwrap();
+    let (count, errors) = crate::docx_parser::clean_folder(&dir, style);
+    assert_eq!(count, 1);
+    assert_eq!(errors.len(), 1);
+    assert!(errors[0].contains("broken.docx"));
+    assert!(dir.join("cleaned").join("one.docx").exists());
+    assert_eq!(std::fs::read(dir.join("one.docx")).unwrap(), before); // original byte-identical
+}
+
+#[test]
+fn toggle_show_formatting_flips_the_flag_and_leaves_the_document_alone() {
+    let mut s = make_state("hello", 0, None);
+    s.toggle_show_formatting();
+    assert!(s.ui.show_formatting);
+    assert_eq!(s.workspace.tabs[0].document.content(), "hello");
+    assert!(s.workspace.tabs[0].document.undo_stack.is_empty());
+    s.toggle_show_formatting();
+    assert!(!s.ui.show_formatting);
 }

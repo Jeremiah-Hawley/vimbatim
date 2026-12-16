@@ -1,6 +1,11 @@
 use super::*;
 
 impl AppState {
+    /// Display-only: outlines runs and names their formatting on hover.
+    pub fn toggle_show_formatting(&mut self) {
+        self.ui.show_formatting = !self.ui.show_formatting;
+    }
+
     pub(crate) fn set_sidebar_width(&mut self, width: f32) {
         self.sidebar_width = clamp_sidebar_width(width);
     }

@@ -3723,3 +3723,241 @@ fn undertag_list_item_writes_one_pstyle() {
     let xml = rebuild_document_xml("<w:document>", "", &[p]);
     assert_eq!(xml.matches("<w:pStyle").count(), 1, "{xml}");
 }
+
+fn read_entry(path: &std::path::Path, name: &str) -> String {
+    let mut z = zip::ZipArchive::new(std::fs::File::open(path).unwrap()).unwrap();
+    let mut s = String::new();
+    std::io::Read::read_to_string(&mut z.by_name(name).unwrap(), &mut s).unwrap();
+    s
+}
+
+#[test]
+fn replacing_styles_keeps_runs_headings_and_cite_markers() {
+    let path = std::env::temp_dir().join(format!("vimbatim-rs-{}.docx", std::process::id()));
+    let paras = vec![
+        Paragraph {
+            heading: 4,
+            runs: vec![Run {
+                text: "Tag".into(),
+                bold: true,
+                style: Some(CardStyle::Tag),
+                ..Run::default()
+            }],
+            ..Paragraph::default()
+        },
+        Paragraph {
+            runs: vec![Run {
+                text: "Smith 19".into(),
+                bold: true,
+                style: Some(CardStyle::Cite),
+                ..Run::default()
+            }],
+            ..Paragraph::default()
+        },
+    ];
+    create_new_docx(&paras, &path, NewDocStyle::default()).unwrap();
+    let (back, origin) = parse_docx(&path).unwrap();
+    let clean = default_styles_xml(NewDocStyle::default());
+    let reset = origin.with_styles_replaced(&clean).unwrap();
+    let out = std::env::temp_dir().join(format!("vimbatim-rs2-{}.docx", std::process::id()));
+    reset.save(&back, &out).unwrap();
+    assert_eq!(read_entry(&out, "word/styles.xml"), clean);
+    let (again, _) = parse_docx(&out).unwrap();
+    assert_eq!(again[0].heading, 4);
+    assert_eq!(again[1].runs[0].style, Some(CardStyle::Cite));
+    assert_eq!(again[0].runs[0].text, "Tag");
+    std::fs::remove_file(&path).ok();
+    std::fs::remove_file(&out).ok();
+}
+
+#[test]
+fn header_xml_is_right_aligned_escaped_and_ten_point() {
+    let x = header_xml("A & B", "Hogwarts");
+    assert!(x.contains("A &amp; B – Hogwarts"), "{x}");
+    assert!(x.contains("<w:jc w:val=\"right\"/>") && x.contains("<w:sz w:val=\"20\"/>"));
+    assert!(header_xml("Solo", "").contains(">Solo<"));
+}
+
+#[test]
+fn package_helpers_add_a_header_once() {
+    let sect = sect_pr_with_header("<w:sectPr><w:pgSz w:w=\"1\"/></w:sectPr>", "rIdHdr1");
+    assert_eq!(sect.matches("w:headerReference").count(), 1);
+    assert!(sect.find("headerReference").unwrap() < sect.find("pgSz").unwrap());
+    assert_eq!(sect_pr_with_header(&sect, "rIdHdr1"), sect);
+    let rels = rels_with_part(
+        "<Relationships></Relationships>",
+        "rIdHdr1",
+        "http://x/header",
+        "header1.xml",
+    );
+    assert_eq!(
+        rels_with_part(&rels, "rIdHdr1", "http://x/header", "header1.xml"),
+        rels
+    );
+    let ct = content_types_with_override("<Types></Types>", "/word/header1.xml", "application/x");
+    assert_eq!(
+        content_types_with_override(&ct, "/word/header1.xml", "application/x"),
+        ct
+    );
+}
+
+#[test]
+fn saving_with_the_header_on_adds_one_header_part_and_reference() {
+    *PRINT_HEADER.lock().unwrap() = Some(("Jane Doe".into(), "Hogwarts".into()));
+    let path = std::env::temp_dir().join(format!("vimbatim-hdr-{}.docx", std::process::id()));
+    create_new_docx(&[Paragraph::default()], &path, NewDocStyle::default()).unwrap();
+    let (paras, origin) = parse_docx(&path).unwrap();
+    origin.save(&paras, &path).unwrap();
+    origin.save(&paras, &path).unwrap(); // twice: still one of each
+    let hdr = read_entry(&path, "word/header1.xml");
+    assert!(hdr.contains("Jane Doe"));
+    let doc = read_entry(&path, "word/document.xml");
+    assert_eq!(doc.matches("w:headerReference").count(), 1);
+    assert_eq!(
+        read_entry(&path, "word/_rels/document.xml.rels")
+            .matches("header1.xml")
+            .count(),
+        1
+    );
+    *PRINT_HEADER.lock().unwrap() = None;
+    std::fs::remove_file(&path).ok();
+}
+
+#[test]
+fn with_the_header_off_nothing_is_added_and_an_existing_header_is_kept() {
+    *PRINT_HEADER.lock().unwrap() = None;
+    let path = std::env::temp_dir().join(format!("vimbatim-nohdr-{}.docx", std::process::id()));
+    create_new_docx(&[Paragraph::default()], &path, NewDocStyle::default()).unwrap();
+    let (paras, origin) = parse_docx(&path).unwrap();
+    origin.save(&paras, &path).unwrap();
+    let z = zip::ZipArchive::new(std::fs::File::open(&path).unwrap()).unwrap();
+    assert!(!z.file_names().any(|n| n == "word/header1.xml"));
+    std::fs::remove_file(&path).ok();
+}
+
+#[test]
+fn saving_an_existing_file_with_the_header_on_adds_it_once_and_reopens() {
+    *PRINT_HEADER.lock().unwrap() = None;
+    let src = std::env::temp_dir().join(format!("vimbatim-hdr-src-{}.docx", std::process::id()));
+    let out = std::env::temp_dir().join(format!("vimbatim-hdr-out-{}.docx", std::process::id()));
+    let para = Paragraph {
+        runs: vec![Run {
+            text: "Body".into(),
+            ..Run::default()
+        }],
+        ..Paragraph::default()
+    };
+    create_new_docx(&[para], &src, NewDocStyle::default()).unwrap();
+    let (paras, origin) = parse_docx(&src).unwrap();
+    *PRINT_HEADER.lock().unwrap() = Some(("Jane Doe".into(), "".into()));
+    origin.save(&paras, &out).unwrap();
+    origin.save(&paras, &out).unwrap();
+    // Reopen and save again: the file now has its header, nothing is added.
+    let (again, reopened) = parse_docx(&out).unwrap();
+    assert_eq!(again, paras);
+    reopened.save(&again, &out).unwrap();
+    let doc = read_entry(&out, "word/document.xml");
+    assert_eq!(
+        doc.matches("<w:headerReference w:type=\"default\" r:id=\"rIdHdr1\"/>")
+            .count(),
+        1,
+        "{doc}"
+    );
+    // The fallback preamble binds no `r`, so the sectPr does.
+    assert_eq!(doc.matches("xmlns:r=").count(), 1, "{doc}");
+    assert_eq!(
+        read_entry(&out, "word/_rels/document.xml.rels")
+            .matches("Id=\"rIdHdr1\"")
+            .count(),
+        1
+    );
+    assert_eq!(
+        read_entry(&out, "[Content_Types].xml")
+            .matches("/word/header1.xml")
+            .count(),
+        1
+    );
+    assert!(read_entry(&out, "word/header1.xml").contains(">Jane Doe<"));
+    let z = zip::ZipArchive::new(std::fs::File::open(&out).unwrap()).unwrap();
+    assert_eq!(
+        z.file_names()
+            .filter(|n| n.starts_with("word/header"))
+            .count(),
+        1
+    );
+    *PRINT_HEADER.lock().unwrap() = None;
+    std::fs::remove_file(&src).ok();
+    std::fs::remove_file(&out).ok();
+}
+
+#[test]
+fn a_file_with_its_own_header_keeps_it_when_the_header_is_on() {
+    let doc = "<?xml version=\"1.0\"?><w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><w:body><w:p><w:r><w:t>x</w:t></w:r></w:p><w:sectPr><w:headerReference w:type=\"default\" r:id=\"rId9\"/><w:pgSz w:w=\"12240\"/></w:sectPr></w:body></w:document>";
+    let rels = "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId9\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/header\" Target=\"header1.xml\"/></Relationships>";
+    let ct =
+        "<Types xmlns=\"x\"><Override PartName=\"/word/header1.xml\" ContentType=\"h\"/></Types>";
+    let theirs = "<w:hdr>Their header</w:hdr>";
+    let path = std::env::temp_dir().join(format!("vimbatim-own-hdr-{}.docx", std::process::id()));
+    std::fs::write(
+        &path,
+        zip_with(&[
+            ("[Content_Types].xml", ct.as_bytes()),
+            ("word/document.xml", doc.as_bytes()),
+            ("word/_rels/document.xml.rels", rels.as_bytes()),
+            ("word/header1.xml", theirs.as_bytes()),
+        ]),
+    )
+    .unwrap();
+    *PRINT_HEADER.lock().unwrap() = Some(("Jane Doe".into(), "Hogwarts".into()));
+    let (paras, origin) = parse_docx(&path).unwrap();
+    origin.save(&paras, &path).unwrap();
+    assert_eq!(read_entry(&path, "word/header1.xml"), theirs);
+    assert_eq!(read_entry(&path, "word/_rels/document.xml.rels"), rels);
+    assert_eq!(read_entry(&path, "[Content_Types].xml"), ct);
+    let saved = read_entry(&path, "word/document.xml");
+    assert_eq!(saved.matches("w:headerReference").count(), 1);
+    assert!(saved.contains("r:id=\"rId9\""));
+    *PRINT_HEADER.lock().unwrap() = None;
+    std::fs::remove_file(&path).ok();
+}
+
+#[test]
+fn replacing_styles_in_a_package_without_them_adds_the_part_once() {
+    let doc = "<?xml version=\"1.0\"?><w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:body><w:p><w:r><w:t>x</w:t></w:r></w:p></w:body></w:document>";
+    let path = std::env::temp_dir().join(format!("vimbatim-nostyles-{}.docx", std::process::id()));
+    std::fs::write(
+        &path,
+        zip_with(&[
+            ("[Content_Types].xml", b"<Types xmlns=\"x\"></Types>"),
+            ("word/document.xml", doc.as_bytes()),
+            (
+                "word/_rels/document.xml.rels",
+                b"<Relationships xmlns=\"x\"></Relationships>",
+            ),
+        ]),
+    )
+    .unwrap();
+    let (paras, origin) = parse_docx(&path).unwrap();
+    let clean = default_styles_xml(NewDocStyle::default());
+    let twice = origin
+        .with_styles_replaced(&clean)
+        .unwrap()
+        .with_styles_replaced(&clean)
+        .unwrap();
+    twice.save(&paras, &path).unwrap();
+    assert_eq!(read_entry(&path, "word/styles.xml"), clean);
+    assert_eq!(
+        read_entry(&path, "word/_rels/document.xml.rels")
+            .matches("styles.xml")
+            .count(),
+        1
+    );
+    assert_eq!(
+        read_entry(&path, "[Content_Types].xml")
+            .matches("/word/styles.xml")
+            .count(),
+        1
+    );
+    assert_eq!(parse_docx(&path).unwrap().0, paras);
+    std::fs::remove_file(&path).ok();
+}

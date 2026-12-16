@@ -107,7 +107,13 @@ impl Render for TextEditor {
         let body_font: SharedString =
             SharedString::from(body_render_font(state.effective_body_font()).into_owned());
         let line_spacing = state.preferences().line_spacing;
-        let viewport_width = self.scroll_handle.bounds().size.width.as_f32();
+        // Each pane centers its own column (its own bounds).
+        let (text_margin, text_area) = text_bounds(
+            self.scroll_handle.bounds(),
+            state.preferences().max_text_width_px,
+        );
+        let viewport_width = text_area.size.width.as_f32();
+        let reduce_motion = state.preferences().reduce_motion;
         let dragging = state.workspace().split_dragging;
         // Scroll movement re-arms the scrollbar's fade. Compared with a small
         // tolerance so sub-pixel jitter in the offset can't hold the bar
@@ -570,7 +576,11 @@ impl Render for TextEditor {
                                 cx.notify();
                             });
                             this.focus_handle.clone().focus(window, cx);
-                            let bounds = this.scroll_handle.bounds();
+                            let bounds = text_bounds(
+                                this.scroll_handle.bounds(),
+                                this.state.read(cx).preferences().max_text_width_px,
+                            )
+                            .1;
                             let scroll_y = this.scroll_handle.offset().y.as_f32();
                             let zoom = this.state.read(cx).zoom();
                             let font_size_px =
@@ -680,7 +690,11 @@ impl Render for TextEditor {
                             // Resolve the click to a (line, col) whether or not there's a
                             // selection — without a selection it also moves the caret,
                             // but either way it's what locates a misspelled word below.
-                            let bounds = this.scroll_handle.bounds();
+                            let bounds = text_bounds(
+                                this.scroll_handle.bounds(),
+                                this.state.read(cx).preferences().max_text_width_px,
+                            )
+                            .1;
                             let scroll_y = this.scroll_handle.offset().y.as_f32();
                             let zoom = this.state.read(cx).zoom();
                             let font_size_px =
@@ -804,7 +818,11 @@ impl Render for TextEditor {
                         if cx.has_active_drag() || this.scrollbar_pressed.get() {
                             return;
                         }
-                        let bounds = this.scroll_handle.bounds();
+                        let bounds = text_bounds(
+                            this.scroll_handle.bounds(),
+                            this.state.read(cx).preferences().max_text_width_px,
+                        )
+                        .1;
                         let scroll_y = this.scroll_handle.offset().y.as_f32();
                         let zoom = this.state.read(cx).zoom();
                         let font_size_px =
@@ -952,6 +970,7 @@ impl Render for TextEditor {
                                 &self.state.read(cx).preferences().spellcheck_underline_color,
                             );
                             let invisibility_mode = self.state.read(cx).ui().invisibility_mode;
+                            let show_formatting = self.state.read(cx).ui().show_formatting;
                             let cite_size_half_points =
                                 self.state.read(cx).preferences().cite_size_half_points;
                             let folded_headings = {
@@ -1239,6 +1258,7 @@ impl Render for TextEditor {
                                             max_picture_width_px,
                                             normal_size_px,
                                             &note_label,
+                                            show_formatting.then_some(visual_idx),
                                         );
                                         // Heading styles (spec 6.5): a paragraph-wide default
                                         // that per-run formatting (bold/size/etc., applied
@@ -1399,6 +1419,8 @@ impl Render for TextEditor {
                             grab_offset: self.scrollbar_grab.clone(),
                             pressed: self.scrollbar_pressed.clone(),
                             activity: scrollbar_activity,
+                            margin: text_margin,
+                            reduce_motion,
                             track: p.editor_bg_raised,
                             thumb: p.border,
                             thumb_hover: p.text_muted,
@@ -1443,6 +1465,7 @@ impl Render for TextEditor {
                             }
                         })
                         .p(px(16.0))
+                        .px(px(16.0 + text_margin))
                         // Thin focus ring so the user can tell where key input lands
                         .border_1()
                         .border_color(if is_focused {

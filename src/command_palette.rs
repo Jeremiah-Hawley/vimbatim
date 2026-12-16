@@ -124,6 +124,12 @@ pub fn registry(timer_panel_enabled: bool) -> Vec<PaletteCommand> {
     // Same labels and same `fn(&mut AppState)` the ribbon's own menus use.
     let menu_rows: &[(&'static str, fn(&mut AppState))] = &[
         ("Delete analytics", AppState::delete_analytics),
+        ("Remove hyperlinks", AppState::remove_hyperlinks),
+        ("Reset to default styles", AppState::reset_styles),
+        (
+            "Clean styles in folder...",
+            AppState::clean_styles_in_folder,
+        ),
         ("Cite request card", AppState::cite_request_card),
         ("Cite request doc", AppState::cite_request_doc),
         ("Number tags", AppState::number_tags),
@@ -641,6 +647,7 @@ impl CommandPaletteView {
         match action {
             PaletteAction::Keybind(a) => window.dispatch_action(action_for(a), cx),
             PaletteAction::State(run) => {
+                let state = self.state.clone();
                 self.state.update(cx, |s, cx| {
                     run(s);
                     // ponytail: menu commands that copy stage text in the vim mailbox
@@ -649,6 +656,9 @@ impl CommandPaletteView {
                             text, meta,
                         ));
                     }
+                    // Commands that need a dialog (folder prompts) queue an effect.
+                    let effects = s.take_pending_effects();
+                    crate::main_window::MainWindow::handle_app_effects(state, effects, cx);
                     cx.notify();
                 });
             }

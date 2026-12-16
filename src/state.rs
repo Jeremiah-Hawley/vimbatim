@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -881,6 +882,10 @@ pub struct UiState {
     /// Session-only shelf of parked cards: `(label, paragraphs)`.
     pub dropzone: Vec<(String, Vec<Paragraph>)>,
     pub settings_visible: bool,
+    /// First-run welcome modal (set from FIRST_LAUNCH in AppState::new).
+    pub welcome_visible: bool,
+    /// Outline every run and name its formatting on hover (F10).
+    pub show_formatting: bool,
     pub font_import_modal_open: bool,
     pub pending_close: Option<PendingClose>,
     pub sidebar_visible: bool,
@@ -929,6 +934,8 @@ impl Default for UiState {
             command_palette: None,
             dropzone: Vec::new(),
             settings_visible: false,
+            welcome_visible: false,
+            show_formatting: false,
             font_import_modal_open: false,
             pending_close: None,
             sidebar_visible: true,
@@ -1049,6 +1056,9 @@ pub struct AppState {
     pub(crate) outline_cache: crate::outline_cache::OutlineCache,
     /// Lowercase words; Rc avoids cloning the dictionary on every render.
     user_dictionary: Rc<HashSet<String>>,
+    /// Files already in the auto-open folder (or saved there by us).
+    pub(crate) auto_open_seen: HashSet<PathBuf>,
+    pub(crate) auto_open_primed: bool,
 }
 
 impl AppState {
@@ -1238,15 +1248,29 @@ pub fn bundled_default_settings_path() -> PathBuf {
 /// back to its own hardcoded default, so a failure here costs the user their
 /// *preferred* defaults, never the ability to launch.
 pub fn ensure_settings_file() {
-    let path = settings_conf_path();
+    if seed_settings_file(&settings_conf_path(), &bundled_default_settings_path()) {
+        FIRST_LAUNCH.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Set by `ensure_settings_file` when it seeds settings.conf, i.e. first launch.
+pub(crate) static FIRST_LAUNCH: AtomicBool = AtomicBool::new(false);
+
+/// Copies `bundled` to `path` when `path` does not exist. True only when that
+/// copy happened.
+pub fn seed_settings_file(path: &Path, bundled: &Path) -> bool {
     if path.exists() {
-        return;
+        return false;
     }
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    if let Err(e) = std::fs::copy(bundled_default_settings_path(), &path) {
-        log_line(&format!("[settings] couldn't seed {}: {e}", path.display()));
+    match std::fs::copy(bundled, path) {
+        Ok(_) => true,
+        Err(e) => {
+            log_line(&format!("[settings] couldn't seed {}: {e}", path.display()));
+            false
+        }
     }
 }
 

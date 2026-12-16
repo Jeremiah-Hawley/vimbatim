@@ -11,6 +11,12 @@ pub struct Preferences {
     pub highlight_color: String,
     pub analytic_color: String,
     pub spellcheck_enabled: bool,
+    /// No scrollbar fade animation.
+    pub reduce_motion: bool,
+    /// Text column width cap in px; 0 = off.
+    pub max_text_width_px: u32,
+    /// Folder polled for new .docx files to open; empty = off.
+    pub auto_open_folder: String,
     /// Display-only card numbers in the gutter and nav; never saved.
     pub card_numbers: bool,
     /// Wrap Extract Undertag's text in curly quotes.
@@ -20,6 +26,10 @@ pub struct Preferences {
     /// Previous versions kept per file in the app data folder.
     pub keep_versions: u32,
     pub reopen_last_session: bool,
+    /// Write a page header with `debater_name` and `school` into saved files.
+    pub print_header: bool,
+    pub debater_name: String,
+    pub school: String,
     pub speech_folder: String,
     /// Quick Card profile folder.
     pub quick_card_profile: String,
@@ -93,11 +103,17 @@ impl Default for Preferences {
             highlight_color: "yellow".into(),
             analytic_color: "0000ff".into(),
             spellcheck_enabled: true,
+            reduce_motion: false,
+            max_text_width_px: 0,
+            auto_open_folder: String::new(),
             card_numbers: false,
             extract_undertag_quotes: false,
             autosave_seconds: 0,
             keep_versions: 20,
             reopen_last_session: true,
+            print_header: false,
+            debater_name: String::new(),
+            school: String::new(),
             speech_folder: String::new(),
             quick_card_profile: "Default".into(),
             tub_files: String::new(),
@@ -184,6 +200,12 @@ impl Preferences {
         p.highlight_color = string("highlight_color", &p.highlight_color);
         p.analytic_color = string("analytic_color", &p.analytic_color);
         p.spellcheck_enabled = bool("spellcheck", p.spellcheck_enabled);
+        p.reduce_motion = bool("reduce_motion", p.reduce_motion);
+        p.max_text_width_px = values
+            .get("max_text_width_px")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(p.max_text_width_px);
+        p.auto_open_folder = string("auto_open_folder", &p.auto_open_folder);
         p.card_numbers = bool("card_numbers", p.card_numbers);
         p.extract_undertag_quotes = bool("extract_undertag_quotes", p.extract_undertag_quotes);
         p.autosave_seconds = values
@@ -191,6 +213,9 @@ impl Preferences {
             .and_then(|v| v.parse().ok())
             .unwrap_or(p.autosave_seconds);
         p.reopen_last_session = bool("reopen_last_session", p.reopen_last_session);
+        p.print_header = bool("print_header", p.print_header);
+        p.debater_name = string("debater_name", &p.debater_name);
+        p.school = string("school", &p.school);
         p.keep_versions = values
             .get("keep_versions")
             .and_then(|v| v.parse().ok())
@@ -319,6 +344,9 @@ impl Preferences {
             ("highlight_color", self.highlight_color.clone()),
             ("analytic_color", self.analytic_color.clone()),
             ("spellcheck", self.spellcheck_enabled.to_string()),
+            ("reduce_motion", self.reduce_motion.to_string()),
+            ("max_text_width_px", self.max_text_width_px.to_string()),
+            ("auto_open_folder", self.auto_open_folder.clone()),
             ("card_numbers", self.card_numbers.to_string()),
             (
                 "extract_undertag_quotes",
@@ -327,6 +355,9 @@ impl Preferences {
             ("autosave_seconds", self.autosave_seconds.to_string()),
             ("keep_versions", self.keep_versions.to_string()),
             ("reopen_last_session", self.reopen_last_session.to_string()),
+            ("print_header", self.print_header.to_string()),
+            ("debater_name", self.debater_name.clone()),
+            ("school", self.school.clone()),
             ("speech_folder", self.speech_folder.clone()),
             ("quick_card_profile", self.quick_card_profile.clone()),
             ("tub_files", self.tub_files.replace('\n', ";")),
@@ -484,6 +515,43 @@ mod tests {
         let q = Preferences::load(&path).unwrap();
         assert!(!q.smart_quotes && !q.curl_year_apostrophe && q.auto_capitalize_tags);
         assert_eq!(q.custom_dash, "em");
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn auto_open_folder_defaults_and_round_trips() {
+        let path = std::env::temp_dir().join(format!(
+            "vimbatim-pref-{}-auto_open_folder.conf",
+            std::process::id()
+        ));
+        std::fs::write(&path, "").unwrap();
+        let mut p = Preferences::load(&path).unwrap();
+        assert_eq!(p.auto_open_folder, "");
+        p.auto_open_folder = "/tmp/drop".into();
+        p.save(&path).unwrap();
+        assert_eq!(
+            Preferences::load(&path).unwrap().auto_open_folder,
+            "/tmp/drop"
+        );
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn reduce_motion_and_max_text_width_default_and_round_trip() {
+        let path = std::env::temp_dir().join(format!(
+            "vimbatim-pref-{}-accessibility.conf",
+            std::process::id()
+        ));
+        std::fs::write(&path, "").unwrap();
+        let mut p = Preferences::load(&path).unwrap();
+        assert!(!p.reduce_motion);
+        assert_eq!(p.max_text_width_px, 0);
+        p.reduce_motion = true;
+        p.max_text_width_px = 720;
+        p.save(&path).unwrap();
+        let back = Preferences::load(&path).unwrap();
+        assert!(back.reduce_motion);
+        assert_eq!(back.max_text_width_px, 720);
         std::fs::remove_file(&path).ok();
     }
 
@@ -653,6 +721,29 @@ mod tests {
         p.reopen_last_session = false;
         p.save(&path).unwrap();
         assert!(!Preferences::load(&path).unwrap().reopen_last_session);
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn print_header_defaults_and_round_trips() {
+        let path = std::env::temp_dir().join(format!(
+            "vimbatim-pref-{}-print_header.conf",
+            std::process::id()
+        ));
+        std::fs::write(&path, "").unwrap();
+        let mut p = Preferences::load(&path).unwrap();
+        assert!(!p.print_header);
+        assert_eq!((p.debater_name.as_str(), p.school.as_str()), ("", ""));
+        p.print_header = true;
+        p.debater_name = "Jane Doe".into();
+        p.school = "Hogwarts".into();
+        p.save(&path).unwrap();
+        let back = Preferences::load(&path).unwrap();
+        assert!(back.print_header);
+        assert_eq!(
+            (back.debater_name.as_str(), back.school.as_str()),
+            ("Jane Doe", "Hogwarts")
+        );
         std::fs::remove_file(&path).ok();
     }
 }

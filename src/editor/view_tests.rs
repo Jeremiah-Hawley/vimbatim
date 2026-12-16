@@ -9,9 +9,9 @@ use super::{
     hidden_wrap_rows, line_col_from_mouse_position, line_font_px, line_for_y, line_height_px,
     line_segments, list_item_ordinal, list_marker_text, list_marker_text_for_level,
     nearest_wrap_row_for_display_row, paints_run_box, picture_format, real_row_height_px,
-    row_cache_is_valid_for, row_edge_target_col, row_slot_px, run_is_hidden,
+    row_cache_is_valid_for, row_edge_target_col, row_slot_px, run_is_hidden, scrollbar_fade_ms,
     scrollbar_fade_opacity, selection_span_for_line, slot_count_for_paragraph, spell_ranges_cached,
-    sub_cursor_for_run, text_line_box_px, to_letter, to_roman, usable_wrap_width,
+    sub_cursor_for_run, text_column, text_line_box_px, to_letter, to_roman, usable_wrap_width,
     visual_row_for_line_col, visual_row_step, x_for_col_in_row, RowCache, RowEdge, SegmentStyle,
     SpellCache, CARD_BOX_EXTRA_PX, CHAR_ADVANCE_RATIO, CURATED_SERIF_FONT, EMPHASIS_BOX_EXTRA_PX,
     FONT_FAMILY, LINE_HEIGHT_PX, LINE_HEIGHT_RATIO, LIST_GUTTER_PX, ROW_SUBDIVISIONS,
@@ -69,6 +69,7 @@ fn rendered_lines_keep_their_height_without_a_cursor() {
                     f32::INFINITY,
                     11.0,
                     &|_| Default::default(),
+                    None,
                 );
                 assert_eq!(
                     line.style().flex_shrink,
@@ -3544,4 +3545,17 @@ fn test_click_math_measures_a_picture_at_its_width() {
         column_for_x_in_row(203.0, Some(&para), &spans, 0, 2, 14.0, 1.0, FONT_FAMILY),
         1
     );
+}
+
+#[test]
+fn text_column_caps_and_centers() {
+    assert_eq!(text_column(1000.0, 600.0), (200.0, 600.0));
+    assert_eq!(text_column(1000.0, 0.0), (0.0, 1000.0)); // off
+    assert_eq!(text_column(500.0, 600.0), (0.0, 500.0)); // narrower than the cap
+}
+
+#[test]
+fn reduce_motion_removes_the_fade_but_not_the_hold() {
+    assert_eq!(scrollbar_fade_ms(false), (900, 400));
+    assert_eq!(scrollbar_fade_ms(true), (900, 0));
 }

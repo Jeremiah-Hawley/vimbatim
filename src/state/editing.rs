@@ -754,7 +754,10 @@ impl AppState {
         // `CardStyleKind::font_size` is the one place these defaults live, so
         // an absent settings key and the enum can't disagree.
 
-        let mut ui = UiState::default();
+        let mut ui = UiState {
+            welcome_visible: FIRST_LAUNCH.load(Ordering::Relaxed),
+            ..Default::default()
+        };
         ui.timer.input = format!("{}:00", preferences.speech_time_minutes);
         ui.prep_timer = crate::timer::PrepTimerState::new(preferences.prep_time_minutes);
         ui.prep_timer.set_remaining([
@@ -762,7 +765,7 @@ impl AppState {
             std::time::Duration::from_secs(preferences.prep_remaining_team_2_seconds),
         ]);
 
-        AppState {
+        let state = AppState {
             workspace: WorkspaceState {
                 tabs: vec![Tab::new_empty(TabId(0))],
                 active_tab: 0,
@@ -807,7 +810,67 @@ impl AppState {
             quick_cards_root: crate::recovery::app_data_dir().join("quickcards"),
             outline_cache: Default::default(),
             user_dictionary: Rc::new(load_user_dictionary(&user_dictionary_path())),
+            auto_open_seen: HashSet::new(),
+            auto_open_primed: false,
+        };
+        state.publish_print_header();
+        state
+    }
+
+    pub fn remove_hyperlinks(&mut self) {
+        self.edit_paragraphs(|p| crate::document_ops::remove_hyperlinks(p) > 0);
+    }
+
+    /// Swaps the active tab's styles for the new-document set; the next save
+    /// writes them. Not an undo step: it changes the file's package, not text.
+    pub fn reset_styles(&mut self) {
+        let styles = crate::docx_parser::default_styles_xml(self.new_doc_style());
+        let Some(tab) = self.workspace.tabs.get_mut(self.workspace.active_tab) else {
+            return;
+        };
+        let Some(origin) = tab.docx_origin.clone() else {
+            self.info("Nothing to reset: this document already uses the default styles");
+            return;
+        };
+        match origin.with_styles_replaced(&styles) {
+            Ok(reset) => {
+                tab.docx_origin = Some(std::sync::Arc::new(reset));
+                tab.document.is_modified = true;
+                self.info("Styles reset to the defaults; save to keep them");
+            }
+            Err(e) => self.push_notification(
+                crate::state::NotificationSeverity::Error,
+                format!("Couldn't reset styles: {e}"),
+            ),
         }
+    }
+
+    /// Asks for a folder, then writes style-reset copies of its files into
+    /// its `cleaned/` subfolder (see `MainWindow::run_app_effects`).
+    pub fn clean_styles_in_folder(&mut self) {
+        self.global_vim
+            .pending_effects
+            .push(crate::app::command::AppEffect::PromptCleanFolder);
+    }
+
+    /// New .docx files in the auto-open folder. The first call only records
+    /// what is already there.
+    pub fn auto_open_scan(&mut self) -> Vec<PathBuf> {
+        if self.preferences.auto_open_folder.is_empty() {
+            return Vec::new();
+        }
+        let dir = PathBuf::from(&self.preferences.auto_open_folder);
+        let fresh = crate::file_safety::new_docx_files(&dir, &self.auto_open_seen);
+        self.auto_open_seen.extend(fresh.iter().cloned());
+        if std::mem::replace(&mut self.auto_open_primed, true) {
+            fresh
+        } else {
+            Vec::new()
+        }
+    }
+
+    pub fn dismiss_welcome(&mut self) {
+        self.ui.welcome_visible = false;
     }
 
     /// Adds a word to the user dictionary and appends it to
@@ -3764,6 +3827,7 @@ impl AppState {
             | crate::app::command::AppEffect::DispatchKeybind(_)
             | crate::app::command::AppEffect::PromptOpenFolder
             | crate::app::command::AppEffect::PromptOpenFile
+            | crate::app::command::AppEffect::PromptCleanFolder
             | crate::app::command::AppEffect::LoadDocument(_)
             | crate::app::command::AppEffect::LoadDocumentInCurrentTab(_, _)
             | crate::app::command::AppEffect::ScanWorkspace(_)

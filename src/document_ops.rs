@@ -1,5 +1,6 @@
 pub(crate) use crate::document::normalize::merge_adjacent_same_format_runs;
 use crate::document::{Alignment, CardStyle, DocumentBuffer, Paragraph, Run, VertAlign};
+use crate::docx_parser::UNSUPPORTED_INLINE_TAGS;
 use std::cmp::Ordering;
 use std::collections::HashSet;
 
@@ -1364,6 +1365,66 @@ pub fn shelf_detail(p: &[Paragraph]) -> String {
         .chars()
         .take(80)
         .collect()
+}
+
+/// Drops the raw XML of each paragraph whose only unsupported element is a
+/// hyperlink; its text is already in `runs`. Returns how many paragraphs changed.
+pub fn remove_hyperlinks(p: &mut [Paragraph]) -> usize {
+    let mut changed = 0;
+    for para in p.iter_mut() {
+        let only_links = para.unsupported_xml.as_deref().is_some_and(|xml| {
+            xml.contains("<w:hyperlink")
+                && UNSUPPORTED_INLINE_TAGS.iter().all(|t| {
+                    *t == b"w:hyperlink"
+                        || !xml.contains(&format!("<{}", String::from_utf8_lossy(t)))
+                })
+        });
+        if only_links {
+            para.unsupported_xml = None;
+            changed += 1;
+        }
+    }
+    changed
+}
+
+/// A plain-text summary of a run's formatting, e.g. `Tag · bold · 13pt`. The
+/// size falls back to `normal_size` when the run has none.
+pub fn describe_run(r: &Run, normal_size: u16) -> String {
+    let size = if r.size == 0 { normal_size } else { r.size };
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(s) = r.style {
+        parts.push(format!("{s:?}"));
+    }
+    if r.emphasis {
+        parts.push("emphasis".into());
+    }
+    if r.bold {
+        parts.push("bold".into());
+    }
+    if r.italic {
+        parts.push("italic".into());
+    }
+    if r.double_underline {
+        parts.push("double underline".into());
+    } else if r.underline {
+        parts.push("underline".into());
+    }
+    if r.strikethrough {
+        parts.push("strikethrough".into());
+    }
+    if r.highlight {
+        parts.push(format!("highlight {}", r.highlight_color));
+    }
+    if r.emphasis_boxed {
+        parts.push("boxed".into());
+    }
+    match r.vert_align {
+        VertAlign::Super => parts.push("super".into()),
+        VertAlign::Sub => parts.push("sub".into()),
+        VertAlign::Baseline => {}
+    }
+    parts.push(format!("{}pt", size as f32 / 2.0));
+    parts.join(" · ")
 }
 
 #[cfg(test)]
@@ -2908,5 +2969,64 @@ mod tests {
         assert_eq!(texts(&p), ["A", "y", "keep", "Z", "x"]);
         let mut same_order = p0;
         assert!(!alphabetize_selected(&mut same_order, &[0]));
+    }
+
+    fn raw(text: &str, xml: &str) -> Paragraph {
+        let mut p = para(vec![run(text)]);
+        p.unsupported_xml = Some(xml.to_string());
+        p
+    }
+
+    #[test]
+    fn remove_hyperlinks_clears_link_only_paragraphs_and_keeps_the_runs() {
+        let mut p = vec![raw("see link", "<w:r><w:t>see </w:t></w:r><w:hyperlink r:id=\"rId9\"><w:r><w:t>link</w:t></w:r></w:hyperlink>")];
+        assert_eq!(remove_hyperlinks(&mut p), 1);
+        assert!(p[0].unsupported_xml.is_none());
+        assert_eq!(p[0].runs[0].text, "see link");
+    }
+
+    #[test]
+    fn remove_hyperlinks_leaves_paragraphs_with_other_raw_content_alone() {
+        let mut p = vec![
+            raw(
+                "pic",
+                "<w:hyperlink r:id=\"x\"/><w:drawing><wp:inline/></w:drawing>",
+            ),
+            raw("field", "<w:fldSimple w:instr=\"HYPERLINK\"/>"),
+            para(vec![run("plain")]),
+        ];
+        assert_eq!(remove_hyperlinks(&mut p), 0);
+        assert!(p[0].unsupported_xml.is_some() && p[1].unsupported_xml.is_some());
+    }
+
+    #[test]
+    fn describe_run_lists_style_marks_and_size() {
+        let cite = Run {
+            style: Some(CardStyle::Cite),
+            bold: true,
+            size: 26,
+            ..Run::default()
+        };
+        assert_eq!(describe_run(&cite, 22), "Cite · bold · 13pt");
+        let hl = Run {
+            underline: true,
+            highlight: true,
+            highlight_color: "yellow".into(),
+            size: 16,
+            ..Run::default()
+        };
+        assert_eq!(describe_run(&hl, 22), "underline · highlight yellow · 8pt");
+        assert_eq!(describe_run(&Run::default(), 22), "11pt");
+        let emph = Run {
+            emphasis: true,
+            bold: true,
+            underline: true,
+            size: 22,
+            ..Run::default()
+        };
+        assert_eq!(
+            describe_run(&emph, 22),
+            "emphasis · bold · underline · 11pt"
+        );
     }
 }

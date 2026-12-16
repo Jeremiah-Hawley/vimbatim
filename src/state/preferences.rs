@@ -29,14 +29,80 @@ impl AppState {
             .save_to(&self.settings_path, self.global_vim.vim_enabled, &[]);
     }
 
+    /// Replaces settings.conf with `src` (old one kept as `.bak`) and re-reads it.
+    pub fn import_settings_file(&mut self, src: &Path) -> Result<(), String> {
+        crate::settings_io::import_settings(src, &self.settings_path).inspect_err(|e| {
+            self.apply_effect(crate::app::command::AppEffect::ShowError(e.clone()));
+        })?;
+        self.reload_settings();
+        Ok(())
+    }
+
+    pub fn export_settings_file(&mut self, dest: &Path) -> Result<(), String> {
+        crate::settings_io::export_settings(&self.settings_path, dest).inspect_err(|e| {
+            self.apply_effect(crate::app::command::AppEffect::ShowError(e.clone()));
+        })
+    }
+
+    /// The same four reads `AppState::new` makes.
+    pub fn reload_settings(&mut self) {
+        let path = self.settings_path.clone();
+        use crate::app::repository::SettingsRepository;
+        self.preferences = crate::app::store::SettingsStore::new(path.clone())
+            .load_preferences()
+            .unwrap_or_default();
+        self.keybinds = crate::keybinds::Keybinds::load(&path);
+        self.global_vim.vim_keybinds = crate::vim_keybinds::VimKeybinds::load(&path);
+        self.global_vim.vim_enabled = crate::keybinds::load_vim_enabled(&path);
+        self.publish_print_header();
+    }
+
     pub fn toggle_spellcheck(&mut self) {
         self.preferences.spellcheck_enabled = !self.preferences.spellcheck_enabled;
         self.save_flag("spellcheck", self.preferences.spellcheck_enabled);
     }
 
+    pub fn toggle_print_header(&mut self) {
+        self.preferences.print_header = !self.preferences.print_header;
+        self.save_flag("print_header", self.preferences.print_header);
+        self.publish_print_header();
+    }
+
+    /// Saves the print header box: the name on its first line, the school on
+    /// its second.
+    pub fn set_print_header_names(&mut self, text: &str) {
+        let mut lines = text.split('\n').map(str::trim);
+        self.preferences.debater_name = lines.next().unwrap_or("").to_string();
+        self.preferences.school = lines.next().unwrap_or("").to_string();
+        self.save_setting("debater_name", &self.preferences.debater_name.clone());
+        self.save_setting("school", &self.preferences.school.clone());
+        self.publish_print_header();
+    }
+
+    /// Hands the header settings to the save code (`docx_parser::PRINT_HEADER`).
+    pub(crate) fn publish_print_header(&self) {
+        let p = &self.preferences;
+        let value = p
+            .print_header
+            .then(|| (p.debater_name.clone(), p.school.clone()));
+        if let Ok(mut slot) = crate::docx_parser::PRINT_HEADER.lock() {
+            *slot = value;
+        }
+    }
+
     pub fn toggle_reopen_last_session(&mut self) {
         self.preferences.reopen_last_session = !self.preferences.reopen_last_session;
         self.save_flag("reopen_last_session", self.preferences.reopen_last_session);
+    }
+
+    pub fn toggle_reduce_motion(&mut self) {
+        self.preferences.reduce_motion = !self.preferences.reduce_motion;
+        self.save_flag("reduce_motion", self.preferences.reduce_motion);
+    }
+
+    pub fn set_max_text_width_px(&mut self, px: u32) {
+        self.preferences.max_text_width_px = px;
+        self.save_setting("max_text_width_px", &px.to_string());
     }
 
     pub fn set_autosave_seconds(&mut self, secs: u32) {
@@ -47,6 +113,7 @@ impl AppState {
     pub fn toggle_f9_applies_emphasis(&mut self) {
         self.preferences.f9_applies_emphasis = !self.preferences.f9_applies_emphasis;
         self.save_flag("f9_applies_emphasis", self.preferences.f9_applies_emphasis);
+        self.publish_print_header();
     }
 
     /// Saves the acronym rules box; newlines are stored as `;` (one conf line).

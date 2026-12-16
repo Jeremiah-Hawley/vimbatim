@@ -20,7 +20,7 @@ pub use crate::document::{
 /// Deliberately narrow — see `Paragraph::unsupported_xml`'s doc comment for
 /// why this must NOT be "anything not explicitly handled" (that would also
 /// catch harmless, common elements like bookmarks and proofing marks).
-const UNSUPPORTED_INLINE_TAGS: &[&[u8]] =
+pub(crate) const UNSUPPORTED_INLINE_TAGS: &[&[u8]] =
     &[b"w:hyperlink", b"w:drawing", b"w:fldSimple", b"w:instrText"];
 
 /// The save-time constants needed to reconstruct a real .docx file around
@@ -83,6 +83,58 @@ impl DocxOrigin {
         self.save_with_compression(paragraphs, path, zip::CompressionMethod::Deflated)
     }
 
+    /// This origin with `word/styles.xml` replaced by `styles_xml` (added,
+    /// with its relationship and content type, when the package has none).
+    /// Every other entry is copied byte for byte, so any save of the result
+    /// writes the new styles with no flag to carry.
+    pub fn with_styles_replaced(
+        &self,
+        styles_xml: &str,
+    ) -> Result<DocxOrigin, Box<dyn std::error::Error>> {
+        let mut archive = ZipArchive::new(std::io::Cursor::new(&self.raw_zip))?;
+        let had_styles = archive.by_name("word/styles.xml").is_ok();
+        let mut writer = ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let opts = SimpleFileOptions::default();
+        for i in 0..archive.len() {
+            let file = archive.by_index_raw(i)?;
+            let name = file.name().to_string();
+            let patch = |xml: &str| match name.as_str() {
+                "[Content_Types].xml" => content_types_with_override(
+                    xml,
+                    "/word/styles.xml",
+                    "application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml",
+                ),
+                _ => rels_with_part(
+                    xml,
+                    "rIdVimbatimStyles",
+                    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles",
+                    "styles.xml",
+                ),
+            };
+            match name.as_str() {
+                "word/styles.xml" => {}
+                "[Content_Types].xml" | "word/_rels/document.xml.rels" if !had_styles => {
+                    drop(file);
+                    let mut xml = String::new();
+                    archive.by_index(i)?.read_to_string(&mut xml)?;
+                    writer.start_file(&name, opts)?;
+                    writer.write_all(patch(&xml).as_bytes())?;
+                }
+                _ => writer.raw_copy_file(file)?,
+            }
+        }
+        writer.start_file("word/styles.xml", opts)?;
+        writer.write_all(styles_xml.as_bytes())?;
+        Ok(DocxOrigin {
+            raw_zip: writer.finish()?.into_inner(),
+            preamble: self.preamble.clone(),
+            sect_pr: self.sect_pr.clone(),
+            has_unsupported_blocks: self.has_unsupported_blocks,
+            doc_defaults: parse_doc_defaults(styles_xml),
+            notes: self.notes.clone(),
+        })
+    }
+
     fn save_with_compression(
         &self,
         paragraphs: &[Paragraph],
@@ -96,7 +148,11 @@ impl DocxOrigin {
          * compression they ask for.
          */
         let media = plan_media_in_zip(&self.raw_zip, paragraphs)?;
-        let new_xml = rebuild_document_xml_with(&self.preamble, &self.sect_pr, paragraphs, &media);
+        let header = plan_header_in_zip(&self.raw_zip, &self.preamble, &self.sect_pr);
+        let sect_pr = header
+            .as_ref()
+            .map_or(self.sect_pr.as_str(), |h| h.sect_pr.as_str());
+        let new_xml = rebuild_document_xml_with(&self.preamble, sect_pr, paragraphs, &media);
         let numbering_xml = build_numbering_xml(paragraphs);
         write_docx(
             &self.raw_zip,
@@ -104,6 +160,7 @@ impl DocxOrigin {
             &new_xml,
             numbering_xml.as_deref(),
             &media,
+            header.as_ref().map(|h| h.xml.as_str()),
             path,
             method,
         )
@@ -367,6 +424,7 @@ fn write_docx(
     new_xml: &str,
     numbering_xml: Option<&str>,
     media: &[NewPart],
+    header: Option<&str>,
     path: &Path,
     document_compression: zip::CompressionMethod,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -427,7 +485,9 @@ fn write_docx(
                 // all: omit it (dropped, not copied) — matches
                 // `create_new_docx`'s "no list -> no numbering.xml" policy.
             }
-            "[Content_Types].xml" if numbering_xml.is_some() || !media.is_empty() => {
+            "[Content_Types].xml"
+                if numbering_xml.is_some() || !media.is_empty() || header.is_some() =>
+            {
                 // `by_index_raw`'s `file` handle (bound above) yields the
                 // still-compressed bytes, meant for `raw_copy_file`, not
                 // text reading — re-open this same entry through the
@@ -441,11 +501,20 @@ fn write_docx(
                         "<Override PartName=\"/word/numbering.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.numbering+xml\"/></Types>",
                     );
                 }
-                let content = content_types_with_media(&content, media);
+                let mut content = content_types_with_media(&content, media);
+                if header.is_some() {
+                    content = content_types_with_override(
+                        &content,
+                        HEADER_PART_NAME,
+                        HEADER_CONTENT_TYPE,
+                    );
+                }
                 writer.start_file(&name, SimpleFileOptions::default())?;
                 writer.write_all(content.as_bytes())?;
             }
-            "word/_rels/document.xml.rels" if numbering_xml.is_some() || !media.is_empty() => {
+            "word/_rels/document.xml.rels"
+                if numbering_xml.is_some() || !media.is_empty() || header.is_some() =>
+            {
                 drop(file);
                 let mut content = String::new();
                 std::io::Read::read_to_string(&mut archive.by_index(i)?, &mut content)?;
@@ -455,7 +524,11 @@ fn write_docx(
                         "<Relationship Id=\"rIdVimbatimNumbering\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/numbering\" Target=\"numbering.xml\"/></Relationships>",
                     );
                 }
-                let content = rels_with_media(&content, media);
+                let mut content = rels_with_media(&content, media);
+                if header.is_some() {
+                    content =
+                        rels_with_part(&content, HEADER_REL_ID, HEADER_REL_TYPE, "header1.xml");
+                }
                 writer.start_file(&name, SimpleFileOptions::default())?;
                 writer.write_all(content.as_bytes())?;
             }
@@ -488,6 +561,11 @@ fn write_docx(
         }
     }
     write_media(&mut writer, media)?;
+    // `plan_header` only plans one for a package without word/header1.xml.
+    if let Some(xml) = header {
+        writer.start_file("word/header1.xml", SimpleFileOptions::default())?;
+        writer.write_all(xml.as_bytes())?;
+    }
 
     writer.finish()?;
     std::fs::rename(&tmp_path, path)?;
@@ -2539,7 +2617,13 @@ pub fn create_new_docx(
 {rels_numbering}</Relationships>"
     );
     let media = plan_media(paragraphs, &rels, "<Types", &[])?;
-    let document_xml = rebuild_document_xml_with(&preamble, "", paragraphs, &media);
+    let header = plan_header(&rels, "</Types>", &[], &preamble, "");
+    let rels = match &header {
+        Some(_) => rels_with_part(&rels, HEADER_REL_ID, HEADER_REL_TYPE, "header1.xml"),
+        None => rels,
+    };
+    let sect_pr = header.as_ref().map_or("", |h| h.sect_pr.as_str());
+    let document_xml = rebuild_document_xml_with(&preamble, sect_pr, paragraphs, &media);
     // Always built, unlike numbering_xml: `write_docx` (the resave path)
     // has no on-demand fallback for a missing word/styles.xml the way it
     // does for numbering (`wrote_numbering`), so a style applied *after*
@@ -2557,6 +2641,12 @@ pub fn create_new_docx(
     } else {
         ""
     };
+    let content_types_header_override = match header {
+        Some(_) => format!(
+            "<Override PartName=\"{HEADER_PART_NAME}\" ContentType=\"{HEADER_CONTENT_TYPE}\"/>"
+        ),
+        None => String::new(),
+    };
     writer.start_file("[Content_Types].xml", opts)?;
     writer.write_all(content_types_with_media(&format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
@@ -2569,6 +2659,7 @@ pub fn create_new_docx(
 <Override PartName=\"/docProps/core.xml\" ContentType=\"application/vnd.openxmlformats-package.core-properties+xml\"/>\
 <Override PartName=\"/docProps/app.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.extended-properties+xml\"/>\
 {content_types_numbering_override}\
+{content_types_header_override}\
 </Types>"
     ), &media).as_bytes())?;
 
@@ -2655,6 +2746,11 @@ xmlns:vt=\"http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes\
         writer.write_all(numbering_xml.as_bytes())?;
     }
 
+    if let Some(h) = &header {
+        writer.start_file("word/header1.xml", opts)?;
+        writer.write_all(h.xml.as_bytes())?;
+    }
+
     writer.finish()?;
     std::fs::rename(&tmp_path, path)?;
     Ok(())
@@ -2722,6 +2818,207 @@ fn escape_xml_text(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
+}
+
+/// Debater name and school for the print header, `None` when it is off.
+// ponytail: a process-global because `NewDocStyle` is `Copy` and is the only
+// extra argument `DocumentStore::save_document` carries. Upgrade path: a
+// `SaveOptions` argument threaded through `save_document`, `prepare_save` and
+// the recovery snapshot writer, if a second save-time option appears.
+#[cfg(not(test))]
+pub static PRINT_HEADER: std::sync::Mutex<Option<(String, String)>> = std::sync::Mutex::new(None);
+
+/// Tests run in parallel and many save files, so in tests each thread sees
+/// its own `PRINT_HEADER`: a header test can't leak a header into another
+/// test's package.
+#[cfg(test)]
+pub static PRINT_HEADER: PerThreadHeader = PerThreadHeader;
+
+#[cfg(test)]
+pub struct PerThreadHeader;
+
+#[cfg(test)]
+impl PerThreadHeader {
+    pub fn lock(
+        &self,
+    ) -> std::sync::LockResult<std::sync::MutexGuard<'static, Option<(String, String)>>> {
+        thread_local! {
+            static SLOT: &'static std::sync::Mutex<Option<(String, String)>> =
+                Box::leak(Box::new(std::sync::Mutex::new(None)));
+        }
+        SLOT.with(|m| m.lock())
+    }
+}
+
+const HEADER_REL_ID: &str = "rIdHdr1";
+const HEADER_PART_NAME: &str = "/word/header1.xml";
+const HEADER_REL_TYPE: &str =
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/header";
+const HEADER_CONTENT_TYPE: &str =
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml";
+
+/// The header part to add and the `sectPr` that points at it.
+struct HeaderPlan {
+    xml: String,
+    sect_pr: String,
+}
+
+/// What a save adds for the print header, if anything. Nothing when the
+/// header is off or blank, or when the file already has a default header, a
+/// `word/header1.xml` or an `rIdHdr1` of its own (theirs is never touched),
+/// or when its rels or content types have no place for the new entries.
+/// Because the plan only ever adds, saving twice from one template adds
+/// once, and a file saved with the header has a default one next time.
+fn plan_header(
+    rels: &str,
+    content_types: &str,
+    names: &[String],
+    preamble: &str,
+    sect_pr: &str,
+) -> Option<HeaderPlan> {
+    let (name, school) = PRINT_HEADER.lock().ok()?.clone()?;
+    let with_ref = sect_pr_with_header(sect_pr, HEADER_REL_ID);
+    if (name.is_empty() && school.is_empty())
+        || with_ref == sect_pr
+        || names.iter().any(|n| n == "word/header1.xml")
+        || !rels.contains("</Relationships>")
+        || rels.contains(&format!("Id=\"{HEADER_REL_ID}\""))
+        || !content_types.contains("</Types>")
+    {
+        return None;
+    }
+    // `r:id` needs the `r` prefix bound; a preamble without it (our fallback
+    // one) gets the binding on the sectPr itself.
+    let sect_pr = if preamble.contains("xmlns:r=") || with_ref.contains("xmlns:r=") {
+        with_ref
+    } else {
+        with_ref.replacen(
+            "<w:sectPr",
+            "<w:sectPr xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"",
+            1,
+        )
+    };
+    Some(HeaderPlan {
+        xml: header_xml(&name, &school),
+        sect_pr,
+    })
+}
+
+/// `plan_header` against the parts of `raw_zip`. Reads nothing when the
+/// header is off.
+fn plan_header_in_zip(raw_zip: &[u8], preamble: &str, sect_pr: &str) -> Option<HeaderPlan> {
+    PRINT_HEADER.lock().ok()?.as_ref()?;
+    let mut archive = ZipArchive::new(std::io::Cursor::new(raw_zip)).ok()?;
+    let mut read = |name: &str| {
+        let mut s = String::new();
+        archive.by_name(name).ok()?.read_to_string(&mut s).ok()?;
+        Some(s)
+    };
+    let rels = read("word/_rels/document.xml.rels")?;
+    let content_types = read("[Content_Types].xml")?;
+    let names: Vec<String> = archive.file_names().map(String::from).collect();
+    plan_header(&rels, &content_types, &names, preamble, sect_pr)
+}
+
+/// Writes a copy of each `.docx` directly in `dir` into `dir/cleaned/`, with
+/// its styles reset to the new-document set. Returns how many were written
+/// and one error line per file that wasn't. Never writes outside `cleaned/`.
+pub fn clean_folder(dir: &Path, style: NewDocStyle) -> (usize, Vec<String>) {
+    let styles = ensure_styles(&build_new_doc_styles_xml(style), &UNDERTAG_STYLE_DEFS);
+    let mut errors = Vec::new();
+    let mut count = 0;
+    for file in crate::file_safety::docx_files_in(dir) {
+        // ponytail: the copy is the reset package's bytes, not `origin.save`:
+        // a save rewrites document.xml from the model and would drop tables.
+        let result = parse_docx(&file)
+            .and_then(|(_, origin)| origin.with_styles_replaced(&styles))
+            .and_then(|reset| {
+                let out = crate::file_safety::cleaned_path(dir, &file);
+                std::fs::create_dir_all(out.parent().unwrap_or(dir))?;
+                std::fs::write(out, reset.raw_zip)?;
+                Ok(())
+            });
+        match result {
+            Ok(()) => count += 1,
+            Err(e) => errors.push(format!(
+                "{}: {e}",
+                file.file_name().unwrap_or_default().to_string_lossy()
+            )),
+        }
+    }
+    (count, errors)
+}
+
+/// The `<w:styles>` part a new document of this style gets.
+pub fn default_styles_xml(style: NewDocStyle) -> String {
+    build_new_doc_styles_xml(style)
+}
+
+/// A complete `<w:hdr>` part: one right-aligned 10pt paragraph reading
+/// `name – school`, with an empty one left out.
+pub fn header_xml(name: &str, school: &str) -> String {
+    let text = [name, school]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" – ");
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
+<w:hdr xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">\
+<w:p><w:pPr><w:jc w:val=\"right\"/></w:pPr><w:r><w:rPr><w:sz w:val=\"20\"/></w:rPr><w:t xml:space=\"preserve\">{}</w:t></w:r></w:p></w:hdr>",
+        escape_xml_text(&text)
+    )
+}
+
+/// `sect_pr` with a default header reference to `rel_id` right after its
+/// opening tag, unless it already has a default one. An empty `sect_pr`
+/// becomes a bare `<w:sectPr>`.
+pub fn sect_pr_with_header(sect_pr: &str, rel_id: &str) -> String {
+    let header_ref = format!(
+        "<w:headerReference w:type=\"default\" r:id=\"{}\"/>",
+        escape_xml_attr(rel_id)
+    );
+    if sect_pr.is_empty() {
+        return format!("<w:sectPr>{header_ref}</w:sectPr>");
+    }
+    let has_default = sect_pr.split("<w:headerReference").skip(1).any(|t| {
+        t.split('>')
+            .next()
+            .unwrap_or("")
+            .contains("w:type=\"default\"")
+    });
+    if has_default {
+        return sect_pr.to_string();
+    }
+    let at = sect_pr.find('>').map_or(0, |i| i + 1);
+    format!("{}{header_ref}{}", &sect_pr[..at], &sect_pr[at..])
+}
+
+/// `rels_xml` with a relationship `rel_id` appended, unless that id is already there.
+pub fn rels_with_part(rels_xml: &str, rel_id: &str, rel_type: &str, target: &str) -> String {
+    if rels_xml.contains(&format!("Id=\"{rel_id}\"")) {
+        return rels_xml.to_string();
+    }
+    let rel = format!(
+        "<Relationship Id=\"{}\" Type=\"{}\" Target=\"{}\"/>",
+        escape_xml_attr(rel_id),
+        escape_xml_attr(rel_type),
+        escape_xml_attr(target)
+    );
+    rels_xml.replace("</Relationships>", &format!("{rel}</Relationships>"))
+}
+
+/// `ct_xml` with an `<Override>` for `part_name` appended, unless that part is already listed.
+pub fn content_types_with_override(ct_xml: &str, part_name: &str, content_type: &str) -> String {
+    if ct_xml.contains(&format!("PartName=\"{part_name}\"")) {
+        return ct_xml.to_string();
+    }
+    let ov = format!(
+        "<Override PartName=\"{}\" ContentType=\"{}\"/>",
+        escape_xml_attr(part_name),
+        escape_xml_attr(content_type)
+    );
+    ct_xml.replace("</Types>", &format!("{ov}</Types>"))
 }
 
 #[cfg(test)]

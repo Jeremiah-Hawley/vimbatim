@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
@@ -200,6 +201,41 @@ pub fn snapshot_before_save(root: &Path, path: &Path, keep: usize) {
     }
 }
 
+/// `.docx` files directly in `dir` (not recursive) that are not in `seen` and
+/// whose names do not start with `~$` (Word lock files), sorted by name. A
+/// missing or unreadable `dir` gives an empty list.
+pub fn new_docx_files(dir: &Path, seen: &HashSet<PathBuf>) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return vec![];
+    };
+    let mut out: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.extension()
+                .is_some_and(|x| x.eq_ignore_ascii_case("docx"))
+        })
+        .filter(|p| !seen.contains(p))
+        .filter(|p| {
+            !p.file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with("~$"))
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+/// `.docx` files directly in `dir`, skipping Word lock files, sorted by name.
+pub fn docx_files_in(dir: &Path) -> Vec<PathBuf> {
+    new_docx_files(dir, &HashSet::new())
+}
+
+/// Where a bulk-cleaned copy of `file` goes: `dir/cleaned/<file name>`.
+pub fn cleaned_path(dir: &Path, file: &Path) -> PathBuf {
+    dir.join("cleaned")
+        .join(file.file_name().unwrap_or_default())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -357,5 +393,16 @@ mod tests {
     #[test]
     fn salvage_text_is_none_for_a_non_zip() {
         assert!(salvage_text(b"not a zip at all").is_none());
+    }
+
+    #[test]
+    fn new_docx_files_skips_seen_lock_files_and_other_extensions() {
+        let d = fresh("m7_new");
+        for n in ["a.docx", "b.DOCX", "~$lock.docx", "notes.txt"] {
+            std::fs::write(d.join(n), b"x").unwrap();
+        }
+        let seen: HashSet<PathBuf> = [d.join("a.docx")].into_iter().collect();
+        assert_eq!(new_docx_files(&d, &seen), [d.join("b.DOCX")]);
+        assert!(new_docx_files(&d.join("missing"), &seen).is_empty());
     }
 }

@@ -50,10 +50,15 @@ pub enum AppEffect {
     ReportError(crate::app::error::AppError),
     ShowError(String),
     ShowInfo(String),
-    WriteClipboard { text: String, metadata: String },
+    WriteClipboard {
+        text: String,
+        metadata: String,
+    },
     DispatchKeybind(crate::keybinds::KeybindAction),
     PromptOpenFolder,
     PromptOpenFile,
+    /// Pick a folder and write style-reset copies into its `cleaned/`.
+    PromptCleanFolder,
     LoadDocument(std::path::PathBuf),
     LoadDocumentInCurrentTab(std::path::PathBuf, Option<TabId>),
     ScanWorkspace(std::path::PathBuf),

@@ -31,6 +31,10 @@ enum WordListTarget {
     Autocorrect,
     Acronyms,
     Tub,
+    /// Print header: name on the first line, school on the second.
+    Header,
+    /// The one-line settings search field; writes nothing to `AppState`.
+    SettingsSearch,
 }
 
 /// Custom-dash choices: `(settings.conf value, label)`.
@@ -40,6 +44,14 @@ const DASH_CHOICES: [(&str, &str); 5] = [
     ("en", "\u{2013}"),
     ("em_spaced", " \u{2014} "),
     ("en_spaced", " \u{2013} "),
+];
+
+/// Max text width choices: `(px, label)`; 0 is off.
+const TEXT_WIDTH_CHOICES: [(u32, &str); 4] = [
+    (0, "Off"),
+    (600, "600 px"),
+    (720, "720 px"),
+    (900, "900 px"),
 ];
 
 /// Autosave choices: `(seconds idle, label)`; 0 is off.
@@ -124,6 +136,94 @@ impl SettingsSection {
     }
 }
 
+/// Every settings row label, with the section it lives in. Keybind rows are
+/// not listed: their labels come from `KeybindAction`, not a static table.
+// ponytail: static list copied from the view builders; keep in sync by hand.
+pub const SETTINGS_INDEX: &[(&str, SettingsSection)] = &[
+    ("Theme", SettingsSection::Appearance),
+    ("Theme Color", SettingsSection::Appearance),
+    ("Mode", SettingsSection::Appearance),
+    ("Custom Theme", SettingsSection::Appearance),
+    ("Import Theme", SettingsSection::Appearance),
+    ("Download Theme Template", SettingsSection::Appearance),
+    ("Import settings...", SettingsSection::Appearance),
+    ("Export settings...", SettingsSection::Appearance),
+    ("Reduce Motion", SettingsSection::Appearance),
+    ("Max text width", SettingsSection::Appearance),
+    ("Pocket", SettingsSection::TextSettings),
+    ("Hat", SettingsSection::TextSettings),
+    ("Block", SettingsSection::TextSettings),
+    ("Tag", SettingsSection::TextSettings),
+    ("Cite", SettingsSection::TextSettings),
+    ("Card style sizes", SettingsSection::TextSettings),
+    ("Shrink size", SettingsSection::TextSettings),
+    ("Analytic color", SettingsSection::TextSettings),
+    (
+        "Standardize highlight exception",
+        SettingsSection::TextSettings,
+    ),
+    ("Emphasis", SettingsSection::TextSettings),
+    ("Bold", SettingsSection::TextSettings),
+    ("Underline", SettingsSection::TextSettings),
+    ("Box", SettingsSection::TextSettings),
+    ("Change size", SettingsSection::TextSettings),
+    ("Paste", SettingsSection::TextSettings),
+    ("Condense by default", SettingsSection::TextSettings),
+    (
+        "Mark collapsed newlines with ¶",
+        SettingsSection::TextSettings,
+    ),
+    ("Imported Fonts", SettingsSection::Fonts),
+    ("Add Font", SettingsSection::Fonts),
+    ("Vim Keybinds", SettingsSection::Keybindings),
+    ("Vim Mode", SettingsSection::ToggleFeatures),
+    ("Spellcheck", SettingsSection::ToggleFeatures),
+    ("Underline color", SettingsSection::ToggleFeatures),
+    (
+        "PageUp/PageDown jump headings",
+        SettingsSection::ToggleFeatures,
+    ),
+    ("F9 applies Emphasis", SettingsSection::ToggleFeatures),
+    ("Smart Quotes", SettingsSection::ToggleFeatures),
+    ("Curl year apostrophes", SettingsSection::ToggleFeatures),
+    ("Replace --- with", SettingsSection::ToggleFeatures),
+    ("Auto-capitalize tags", SettingsSection::ToggleFeatures),
+    ("Search From List", SettingsSection::ToggleFeatures),
+    ("Whole words only", SettingsSection::ToggleFeatures),
+    ("Command Palette", SettingsSection::ToggleFeatures),
+    ("Reopen Last Session", SettingsSection::ToggleFeatures),
+    (
+        "Navigation Menu Heading Fold Buttons",
+        SettingsSection::ToggleFeatures,
+    ),
+    ("Card Numbers", SettingsSection::ToggleFeatures),
+    ("Quote Extracted Undertags", SettingsSection::ToggleFeatures),
+    ("Print Header", SettingsSection::ToggleFeatures),
+    ("Spreading rate (wpm)", SettingsSection::ToggleFeatures),
+    ("Speech button 1", SettingsSection::Timer),
+    ("Speech button 2", SettingsSection::Timer),
+    ("Speech button 3", SettingsSection::Timer),
+    ("Prep time per team", SettingsSection::Timer),
+    ("Timer Panel", SettingsSection::Timer),
+];
+
+/// Settings whose label contains every whitespace-separated word of `q`
+/// (ASCII case-insensitive), in index order. Blank `q` gives nothing.
+pub fn search_settings(q: &str) -> Vec<(&'static str, SettingsSection)> {
+    let words: Vec<String> = q.split_whitespace().map(str::to_ascii_lowercase).collect();
+    if words.is_empty() {
+        return Vec::new();
+    }
+    SETTINGS_INDEX
+        .iter()
+        .filter(|(label, _)| {
+            let label = label.to_ascii_lowercase();
+            words.iter().all(|w| label.contains(w.as_str()))
+        })
+        .copied()
+        .collect()
+}
+
 /// `{version} ({git_sha})`, e.g. `0.1.0-beta.1 (a1b2c3d)` — both baked in at
 /// compile time (`Cargo.toml`'s version, and `build.rs`'s
 /// `VIMBATIM_GIT_SHA`). Shown in the settings modal so a beta tester can
@@ -196,6 +296,8 @@ pub struct SettingsModal {
     word_list_buffer: String,
     /// Which sidebar pane is showing. See `SettingsSection`.
     section: SettingsSection,
+    /// Label of the row a search result jumped to, washed for about a second.
+    flash: Option<&'static str>,
     ai_settings: Option<Entity<crate::ai::settings_view::AiSettingsView>>,
 }
 
@@ -221,6 +323,7 @@ impl SettingsModal {
             editing_word_list: None,
             word_list_buffer: String::new(),
             section: SettingsSection::Appearance,
+            flash: None,
             ai_settings: crate::ai::store(cx)
                 .map(|store| cx.new(|cx| crate::ai::settings_view::AiSettingsView::new(store, cx))),
         }
@@ -242,6 +345,11 @@ impl SettingsModal {
             WordListTarget::Autocorrect => self.state.read(cx).autocorrect_list_text(),
             WordListTarget::Acronyms => self.state.read(cx).preferences().acronym_rules.clone(),
             WordListTarget::Tub => self.state.read(cx).preferences().tub_files.clone(),
+            WordListTarget::Header => {
+                let p = self.state.read(cx).preferences();
+                format!("{}\n{}", p.debater_name, p.school)
+            }
+            WordListTarget::SettingsSearch => String::new(),
         };
         self.editing_word_list = Some(target);
         self.focus_handle.clone().focus(window, cx);
@@ -274,6 +382,7 @@ impl SettingsModal {
                 cx.notify();
                 return;
             }
+            "enter" if self.editing_word_list == Some(WordListTarget::SettingsSearch) => return,
             "enter" => self.word_list_buffer.push('\n'),
             "backspace" => {
                 self.word_list_buffer.pop();
@@ -291,11 +400,16 @@ impl SettingsModal {
         }
         let text = self.word_list_buffer.clone();
         let target = self.editing_word_list;
+        if target == Some(WordListTarget::SettingsSearch) {
+            cx.notify();
+            return;
+        }
         self.state.update(cx, |s, cx| {
             match target {
                 Some(WordListTarget::Autocorrect) => s.set_autocorrect_list(&text),
                 Some(WordListTarget::Acronyms) => s.set_acronym_rules(&text),
                 Some(WordListTarget::Tub) => s.set_tub_files(&text),
+                Some(WordListTarget::Header) => s.set_print_header_names(&text),
                 _ => s.set_search_word_list(&text),
             }
             cx.notify();
@@ -576,6 +690,14 @@ impl SettingsModal {
         cx.notify();
     }
 
+    fn toggle_print_header(&mut self, cx: &mut Context<Self>) {
+        self.state.update(cx, |s, cx| {
+            s.toggle_print_header();
+            cx.notify();
+        });
+        cx.notify();
+    }
+
     fn toggle_reopen_last_session(&mut self, cx: &mut Context<Self>) {
         self.state.update(cx, |s, cx| {
             s.toggle_reopen_last_session();
@@ -627,6 +749,22 @@ impl SettingsModal {
     fn toggle_auto_capitalize_tags(&mut self, cx: &mut Context<Self>) {
         self.state.update(cx, |s, cx| {
             s.toggle_auto_capitalize_tags();
+            cx.notify();
+        });
+        cx.notify();
+    }
+
+    fn toggle_reduce_motion(&mut self, cx: &mut Context<Self>) {
+        self.state.update(cx, |s, cx| {
+            s.toggle_reduce_motion();
+            cx.notify();
+        });
+        cx.notify();
+    }
+
+    fn set_max_text_width_px(&mut self, px: u32, cx: &mut Context<Self>) {
+        self.state.update(cx, |s, cx| {
+            s.set_max_text_width_px(px);
             cx.notify();
         });
         cx.notify();
@@ -700,6 +838,11 @@ impl SettingsModal {
                 .lines()
                 .map(ToString::to_string)
                 .collect(),
+            WordListTarget::Header => {
+                let p = self.state.read(cx).preferences();
+                vec![p.debater_name.clone(), p.school.clone()]
+            }
+            WordListTarget::SettingsSearch => Vec::new(),
         };
         let editing = self.editing_word_list == Some(target);
         // While editing, paint the live buffer (which can hold a trailing
@@ -742,9 +885,16 @@ impl SettingsModal {
                         (WordListTarget::Tub, false) => {
                             "Virtual tub: .docx files the \"v \" palette search reads blocks from, one path per line. Click to edit."
                         }
+                        (WordListTarget::Header, true) => {
+                            "Your name on the first line, your school on the second. Esc when you're done."
+                        }
+                        (WordListTarget::Header, false) => {
+                            "Print header: your name on the first line, your school on the second. Click to edit."
+                        }
                         (WordListTarget::Acronyms, false) => {
                             "Acronym rules, one \"phrase = LETTERS\" per line (e.g. weapons of mass destruction = WMD). Click to edit."
                         }
+                        (WordListTarget::SettingsSearch, _) => "",
                     }),
             )
             .child(
@@ -754,6 +904,8 @@ impl SettingsModal {
                         WordListTarget::Autocorrect => "autocorrect-list-box",
                         WordListTarget::Acronyms => "acronym-rules-box",
                         WordListTarget::Tub => "tub-files-box",
+                        WordListTarget::Header => "print-header-box",
+                        WordListTarget::SettingsSearch => "settings-search-box",
                     })
                     .w_full()
                     .min_h(px(96.0))
@@ -1012,6 +1164,86 @@ impl SettingsModal {
                             .to_string(),
                     )
                 };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// The settings search text, while the search field has it.
+    fn search_query(&self) -> Option<&str> {
+        (self.editing_word_list == Some(WordListTarget::SettingsSearch)
+            && !self.word_list_buffer.trim().is_empty())
+        .then_some(self.word_list_buffer.as_str())
+    }
+
+    /// A search result was clicked: clear the search, open its section and
+    /// wash its row for about a second.
+    fn jump_to_setting(
+        &mut self,
+        label: &'static str,
+        section: SettingsSection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.cancel_word_list_edit();
+        self.section = section;
+        self.flash = Some(label);
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(1000))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.flash == Some(label) {
+                    this.flash = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Settings -> Appearance -> Export Settings: a copy of settings.conf.
+    fn export_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let dir = self.state.read(cx).workspace().working_directory.clone();
+        let path_rx = cx.prompt_for_new_path(&dir, Some("settings.conf"));
+        let state = self.state.clone();
+        cx.spawn_in(window, async move |_this, cx| {
+            let Ok(Ok(Some(path))) = path_rx.await else {
+                return;
+            };
+            state.update(cx, |s, cx| {
+                if s.export_settings_file(&path).is_ok() {
+                    s.info("Settings exported");
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Settings -> Appearance -> Import Settings: replaces settings.conf
+    /// (old one kept as `.bak`) and applies it, keymap included.
+    fn import_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let paths_rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: None,
+        });
+        let state = self.state.clone();
+        cx.spawn_in(window, async move |_this, cx| {
+            let Ok(Ok(Some(mut paths))) = paths_rx.await else {
+                return;
+            };
+            let Some(path) = paths.pop() else { return };
+            state.update(cx, |s, cx| {
+                if s.import_settings_file(&path).is_ok() {
+                    s.info("Settings imported");
+                    let keybinds = s.keybinds().clone();
+                    rebuild_keymap(cx, &keybinds);
+                }
                 cx.notify();
             });
         })
@@ -1688,3 +1920,41 @@ impl SettingsModal {
 }
 
 mod view;
+
+#[cfg(test)]
+mod tests {
+    use super::{search_settings, SETTINGS_INDEX};
+
+    #[test]
+    fn search_finds_a_setting_by_any_word_ignoring_case() {
+        let hits = search_settings("SPELL");
+        assert!(hits
+            .iter()
+            .any(|(label, _)| label.to_lowercase().contains("spellcheck")));
+        assert!(search_settings("wpm")
+            .iter()
+            .any(|(l, _)| l.to_lowercase().contains("wpm")));
+        assert!(search_settings("   ").is_empty());
+        assert!(search_settings("zzzznotasetting").is_empty());
+    }
+
+    #[test]
+    fn every_toggle_row_label_in_the_view_is_indexed() {
+        let view = include_str!("settings_modal/view.rs");
+        let re = regex::Regex::new(r#"toggle_row\(\s*"[^"]*",\s*"([^"]+)""#).unwrap();
+        let labels: Vec<&str> = re
+            .captures_iter(view)
+            .map(|c| c.get(1).unwrap().as_str())
+            .collect();
+        assert!(
+            labels.len() > 5,
+            "the regex found no toggle rows: {labels:?}"
+        );
+        for label in labels {
+            assert!(
+                SETTINGS_INDEX.iter().any(|(l, _)| *l == label),
+                "{label:?} is missing from SETTINGS_INDEX"
+            );
+        }
+    }
+}

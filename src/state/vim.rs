@@ -1464,6 +1464,11 @@ impl AppState {
         }
     }
 
+    /// Effects queued by a command run outside the vim key path (palette, menus).
+    pub fn take_pending_effects(&mut self) -> Vec<crate::app::command::AppEffect> {
+        std::mem::take(&mut self.global_vim.pending_effects)
+    }
+
     pub fn take_pending_clipboard_sync(&mut self) -> Option<(String, String)> {
         /*
          * Drains the `'+'`-register write mailbox. `text_editor.rs` calls

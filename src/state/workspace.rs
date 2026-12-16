@@ -558,6 +558,19 @@ impl AppState {
         self.complete_open_file(path, result);
     }
 
+    /// Opens `path` without leaving the tab the user is working in.
+    pub fn open_file_in_background(&mut self, path: PathBuf) {
+        let prev = self
+            .workspace
+            .tabs
+            .get(self.workspace.active_tab)
+            .map(|t| t.id);
+        self.open_file(path);
+        if let Some(i) = prev.and_then(|id| self.tab_index(id)) {
+            self.show_in_focused_pane(i);
+        }
+    }
+
     /// Applies a document load result on the UI thread.
     pub fn complete_open_file(
         &mut self,
@@ -815,6 +828,9 @@ impl AppState {
                             .and_then(|n| n.to_str())
                             .unwrap_or("Untitled")
                             .to_string();
+                    }
+                    if let Some(p) = &tab.file_path {
+                        self.auto_open_seen.insert(p.clone());
                     }
                     tab.disk_stamp = tab
                         .file_path

@@ -361,6 +361,7 @@ pub enum KeybindAction {
     SmartShrink,
     Regrow,
     ShrinkPilcrows,
+    ToggleShowFormatting,
     PasteCondense,
     CreateReference,
     UnderlineKey,
@@ -476,6 +477,7 @@ impl KeybindAction {
             SmartShrink,
             Regrow,
             ShrinkPilcrows,
+            ToggleShowFormatting,
             PasteCondense,
             CreateReference,
             UnderlineKey,
@@ -595,6 +597,7 @@ impl KeybindAction {
             SmartShrink => "Smart Shrink",
             Regrow => "Regrow",
             ShrinkPilcrows => "Shrink Pilcrows",
+            ToggleShowFormatting => "Show Formatting",
             PasteCondense => "Paste Condensed",
             CreateReference => "Create Reference",
             UnderlineKey => "Underline (F9)",
@@ -657,9 +660,11 @@ impl KeybindAction {
             | NextHeading
             | PrevHeading
             | NumberTags => C::Editing,
-            ToggleSidebarMode | ToggleAiSidebar | ShowRecentMessages | RecoverPreviousVersion => {
-                C::General
-            }
+            ToggleSidebarMode
+            | ToggleAiSidebar
+            | ShowRecentMessages
+            | RecoverPreviousVersion
+            | ToggleShowFormatting => C::General,
             Bold | Italic | Underline | Shrink | ShrinkAll | UnshrinkAll | SmartShrink | Regrow
             | ShrinkPilcrows | PasteCondense | ClearFormatting | Superscript | Subscript
             | InsertPicture | UnderlineAcronym | UnderlineKey | ToggleUnderlineMode => {
@@ -783,6 +788,7 @@ impl KeybindAction {
             SmartShrink => "smart_shrink",
             Regrow => "regrow",
             ShrinkPilcrows => "shrink_pilcrows",
+            ToggleShowFormatting => "show_formatting",
             PasteCondense => "paste_condensed",
             CreateReference => "create_reference",
             UnderlineKey => "underline_key",
@@ -911,6 +917,7 @@ impl KeybindAction {
             SmartShrink => KeyCombo::new(true, false, true, "8"),
             Regrow => KeyCombo::new(true, true, false, "8"),
             ShrinkPilcrows => KeyCombo::new(false, false, false, ""),
+            ToggleShowFormatting => KeyCombo::new(false, false, false, ""),
             PasteCondense => KeyCombo::new(false, false, false, ""),
             CreateReference => KeyCombo::new(false, false, false, ""),
             UnderlineKey => KeyCombo::new(false, false, false, "f9"),
@@ -1331,6 +1338,7 @@ actions!(
         SmartShrinkAction,
         RegrowAction,
         ShrinkPilcrowsAction,
+        ToggleShowFormattingAction,
         PasteCondenseAction,
         CreateReferenceAction,
         UnderlineKeyAction,
@@ -1515,6 +1523,11 @@ pub fn rebuild_keymap(cx: &mut App, keybinds: &Keybinds) {
     bindings.extend(bind_all(keybinds, SmartShrink, SmartShrinkAction));
     bindings.extend(bind_all(keybinds, Regrow, RegrowAction));
     bindings.extend(bind_all(keybinds, ShrinkPilcrows, ShrinkPilcrowsAction));
+    bindings.extend(bind_all(
+        keybinds,
+        ToggleShowFormatting,
+        ToggleShowFormattingAction,
+    ));
     bindings.extend(bind_all(keybinds, PasteCondense, PasteCondenseAction));
     bindings.extend(bind_all(keybinds, CreateReference, CreateReferenceAction));
     bindings.extend(bind_all(keybinds, UnderlineKey, UnderlineKeyAction));
@@ -1643,6 +1656,7 @@ pub fn action_for(action: KeybindAction) -> Box<dyn Action> {
         SmartShrink => Box::new(SmartShrinkAction),
         Regrow => Box::new(RegrowAction),
         ShrinkPilcrows => Box::new(ShrinkPilcrowsAction),
+        ToggleShowFormatting => Box::new(ToggleShowFormattingAction),
         PasteCondense => Box::new(PasteCondenseAction),
         CreateReference => Box::new(CreateReferenceAction),
         UnderlineKey => Box::new(UnderlineKeyAction),

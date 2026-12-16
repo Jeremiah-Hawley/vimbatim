@@ -41,9 +41,10 @@ use crate::keybinds::{
     SendToSpeechEndAction, ShowRecentMessagesAction, ShrinkAction, ShrinkAllAction,
     ShrinkPilcrowsAction, SmartShrinkAction, StartTimerAction, SubscriptAction, SuperscriptAction,
     SwitchActivePaneAction, TagAction, TogglePaintbrushAction, ToggleReadModeAction,
-    ToggleSettingsAction, ToggleSidebarAction, ToggleSidebarModeAction, ToggleUnderlineModeAction,
-    UnderlineAcronymAction, UnderlineAction, UnderlineKeyAction, UndertagAction, UndoAction,
-    UnshrinkAllAction, WikifiAction, ZoomInAction, ZoomOutAction, ZoomResetAction,
+    ToggleSettingsAction, ToggleShowFormattingAction, ToggleSidebarAction, ToggleSidebarModeAction,
+    ToggleUnderlineModeAction, UnderlineAcronymAction, UnderlineAction, UnderlineKeyAction,
+    UndertagAction, UndoAction, UnshrinkAllAction, WikifiAction, ZoomInAction, ZoomOutAction,
+    ZoomResetAction,
 };
 use crate::recovery_prompt::RecoveryPrompt;
 use crate::settings_modal::SettingsModal;
@@ -236,6 +237,7 @@ impl MainWindow {
         // instead of spinning forever on a dead entity.
         let snapshot_state = state.downgrade();
         cx.spawn(async move |_this, cx| {
+            let mut tick = 0u32;
             loop {
                 cx.background_executor().timer(Duration::from_secs(1)).await;
 
@@ -289,6 +291,21 @@ impl MainWindow {
                     // down, so stop ticking.
                     Err(_) => return,
                 };
+
+                // Every 5th tick: open files a partner dropped in the auto-open folder.
+                tick += 1;
+                if tick.is_multiple_of(5) {
+                    let _ = snapshot_state.update(cx, |s, cx| {
+                        for path in s.auto_open_scan() {
+                            let name = path
+                                .file_name()
+                                .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+                            s.open_file_in_background(path);
+                            s.info(format!("Opened {name} from the auto-open folder"));
+                        }
+                        cx.notify();
+                    });
+                }
 
                 // Keep the panic hook's view of the dirty tabs current. Cheap
                 // relative to the snapshot writes below, and it must be fresh
@@ -548,6 +565,42 @@ impl MainWindow {
                                 });
                             }
                         }
+                    })
+                    .detach();
+                }
+                crate::app::command::AppEffect::PromptCleanFolder => {
+                    let rx = cx.prompt_for_paths(PathPromptOptions {
+                        files: false,
+                        directories: true,
+                        multiple: false,
+                        prompt: None,
+                    });
+                    let style = state.read(cx).new_doc_style();
+                    let s = state.clone();
+                    cx.spawn(async move |cx| {
+                        let Ok(Ok(Some(mut paths))) = rx.await else {
+                            return;
+                        };
+                        let Some(dir) = paths.pop() else {
+                            return;
+                        };
+                        let (count, errors) = cx
+                            .background_executor()
+                            .spawn(async move { crate::docx_parser::clean_folder(&dir, style) })
+                            .await;
+                        s.update(cx, |st, cx| {
+                            st.info(format!(
+                                "Cleaned {count} files into cleaned/; {} failed",
+                                errors.len()
+                            ));
+                            for e in errors {
+                                st.push_notification(
+                                    crate::state::NotificationSeverity::Error,
+                                    format!("Couldn't clean {e}"),
+                                );
+                            }
+                            cx.notify();
+                        });
                     })
                     .detach();
                 }
@@ -1412,6 +1465,14 @@ impl MainWindow {
         });
 
         let s = state.clone();
+        cx.on_action(move |_: &ToggleShowFormattingAction, cx| {
+            s.update(cx, |st, cx| {
+                st.toggle_show_formatting();
+                cx.notify();
+            });
+        });
+
+        let s = state.clone();
         cx.on_action(move |_: &DeleteTagsAction, cx| {
             s.update(cx, |st, cx| {
                 st.delete_tags();
@@ -1648,6 +1709,7 @@ impl Render for MainWindow {
         let pending_close = self.state.read(cx).ui().pending_close;
         let font_import_modal_open = self.state.read(cx).ui().font_import_modal_open;
         let has_recovery = !self.state.read(cx).recovery().pending_entries.is_empty();
+        let welcome_visible = self.state.read(cx).ui().welcome_visible;
         let version_list = self.state.read(cx).ui().version_list.clone();
         let word_count_visible = self.state.read(cx).ui().word_count_visible;
         let timer_visible = self.state.read(cx).ui().timer.visible;
@@ -1961,6 +2023,12 @@ impl Render for MainWindow {
             // Mounted at launch when a previous session left unsaved work
             // behind. Painted last so it sits above both other modals — it
             // must be answered before anything else is usable.
+            .when(welcome_visible, |d| {
+                d.child(crate::recovery_prompt::welcome_modal(
+                    self.state.clone(),
+                    self.state.read(cx).current_palette(),
+                ))
+            })
             .when(has_recovery, |d| d.child(self.recovery_prompt.clone()))
             // ── Recover Previous Version list ───────────────────────────────
             // Styled like the recovery prompt; a backdrop click or Esc closes it.

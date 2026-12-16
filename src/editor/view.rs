@@ -136,6 +136,42 @@ const SCROLLBAR_HOLD_MS: u64 = 900;
 const SCROLLBAR_FADE_MS: u64 = 400;
 const SCROLLBAR_IDLE_OPACITY: f32 = 0.0;
 
+/// `(left margin, width)` of the centered text column. Off (`max_px <= 0`) or
+/// wider than the pane gives the full pane.
+pub(crate) fn text_column(available_px: f32, max_px: f32) -> (f32, f32) {
+    if max_px <= 0.0 || max_px >= available_px {
+        (0.0, available_px)
+    } else {
+        ((available_px - max_px) / 2.0, max_px)
+    }
+}
+
+/// `(hold, fade)` in ms. Reduce motion drops the fade: the bar shows while
+/// scrolling and disappears at once.
+pub(crate) fn scrollbar_fade_ms(reduce_motion: bool) -> (u64, u64) {
+    (
+        SCROLLBAR_HOLD_MS,
+        if reduce_motion { 0 } else { SCROLLBAR_FADE_MS },
+    )
+}
+
+/// The editor's outer `bounds` narrowed to the centered text column for a
+/// `max_px` cap (0 = off): `(left margin, narrowed bounds)`. Wrap width, click
+/// math and the list's side padding all go through this, so they agree.
+pub(crate) fn text_bounds(b: Bounds<Pixels>, max_px: u32) -> (f32, Bounds<Pixels>) {
+    let usable = usable_wrap_width(b.size.width.as_f32());
+    // `usable_wrap_width`'s not-laid-out sentinel: no column yet.
+    let m = if usable == f32::MAX {
+        0.0
+    } else {
+        text_column(usable, max_px as f32).0
+    };
+    let mut out = b;
+    out.origin.x += px(m);
+    out.size.width -= px(2.0 * m);
+    (m, out)
+}
+
 /// Opacity of the scrollbar `delta` of the way through its hold-then-fade
 /// animation. Flat at full opacity for the hold, then eased down.
 ///
@@ -321,6 +357,9 @@ struct ScrollbarDecoration {
     /// as part of the fade animation's element id: a new id restarts the
     /// animation, which is how scrolling brings a faded-out bar back.
     activity: usize,
+    /// Left text-column margin; the bar stays on the pane's right edge.
+    margin: f32,
+    reduce_motion: bool,
     track: u32,
     thumb: u32,
     thumb_hover: u32,
@@ -385,8 +424,9 @@ impl UniformListDecoration for ScrollbarDecoration {
         // Hug the editor's true right edge. `bounds` is the list's *padded*
         // box, and the content mask is its *outer* bounds, so painting back
         // out across the padding is visible rather than clipped.
-        let track_left =
-            bounds.size.width.as_f32() + CONTENT_PADDING_PX - SCROLLBAR_WIDTH_PX + pin_x;
+        let track_left = bounds.size.width.as_f32() + CONTENT_PADDING_PX + self.margin
+            - SCROLLBAR_WIDTH_PX
+            + pin_x;
         // ...and in window space, which is what the pointer is compared against.
         let track_top_window = bounds.origin.y.as_f32() + pin_y;
 
@@ -400,6 +440,7 @@ impl UniformListDecoration for ScrollbarDecoration {
         let track_handle = self.scroll_handle.clone();
         let (track_pressed, thumb_pressed) = (self.pressed.clone(), self.pressed.clone());
         let (thumb_color, thumb_hover) = (self.thumb, self.thumb_hover);
+        let (hold_ms, fade_ms) = scrollbar_fade_ms(self.reduce_motion);
 
         let track = div()
             .id("editor-scrollbar-track")
@@ -471,10 +512,16 @@ impl UniformListDecoration for ScrollbarDecoration {
             // scrolling brings the bar back and re-arms the fade.
             .with_animation(
                 ElementId::named_usize("editor-scrollbar-fade", self.activity),
-                Animation::new(std::time::Duration::from_millis(
-                    SCROLLBAR_HOLD_MS + SCROLLBAR_FADE_MS,
-                )),
-                |el, delta| el.opacity(scrollbar_fade_opacity(delta)),
+                Animation::new(std::time::Duration::from_millis(hold_ms + fade_ms)),
+                move |el, delta| {
+                    el.opacity(if fade_ms > 0 {
+                        scrollbar_fade_opacity(delta)
+                    } else if delta < 1.0 {
+                        1.0
+                    } else {
+                        SCROLLBAR_IDLE_OPACITY
+                    })
+                },
             );
 
         // A plain relative root, sized to the viewport, purely so the track's
@@ -810,7 +857,14 @@ impl TextEditor {
         // content_version/viewport_width/zoom) avoids paying a full-
         // document rewrap on every single keystroke, on top of render()'s
         // own now-cached cost.
-        let viewport_width = self.scroll_handle.bounds().size.width.as_f32();
+        let viewport_width = text_bounds(
+            self.scroll_handle.bounds(),
+            self.state.read(cx).preferences().max_text_width_px,
+        )
+        .1
+        .size
+        .width
+        .as_f32();
         let (rows, display_to_wrap, wrap_to_display) =
             self.cached_or_fresh_row_tables(cx, viewport_width);
         let visual_row = visual_row_for_line_col(&rows, cursor_line, cursor_col);
@@ -967,7 +1021,9 @@ impl TextEditor {
         if viewport_h <= 0.0 {
             return;
         }
-        let (_, rows, _) = self.cached_or_fresh_row_tables(cx, bounds.size.width.as_f32());
+        let max_px = self.state.read(cx).preferences().max_text_width_px;
+        let width = text_bounds(bounds, max_px).1.size.width.as_f32();
+        let (_, rows, _) = self.cached_or_fresh_row_tables(cx, width);
         let slot = real_row_height_px(
             &self.uniform_list_scroll_handle,
             rows.len(),
@@ -1053,7 +1109,14 @@ impl TextEditor {
         let _ = state;
 
         let lines = document_lines(&content);
-        let viewport_width = self.scroll_handle.bounds().size.width.as_f32();
+        let viewport_width = text_bounds(
+            self.scroll_handle.bounds(),
+            self.state.read(cx).preferences().max_text_width_px,
+        )
+        .1
+        .size
+        .width
+        .as_f32();
         let (rows, _, _) = self.cached_or_fresh_row_tables(cx, viewport_width);
         let current_row = visual_row_for_line_col(&rows, cursor_line, cursor_col);
         let (line, row_start, row_end) = rows[current_row];
@@ -1103,7 +1166,14 @@ impl TextEditor {
             .map(|t| t.document.paragraphs())
             .unwrap_or_default();
 
-        let viewport_width = self.scroll_handle.bounds().size.width.as_f32();
+        let viewport_width = text_bounds(
+            self.scroll_handle.bounds(),
+            self.state.read(cx).preferences().max_text_width_px,
+        )
+        .1
+        .size
+        .width
+        .as_f32();
         let (rows, _, _) = self.cached_or_fresh_row_tables(cx, viewport_width);
 
         let current_row = visual_row_for_line_col(&rows, cursor_line, cursor_col);
@@ -1427,6 +1497,9 @@ fn render_line(
     normal_size_px: f32,
     // A note reference's on-screen label (its number) and its text.
     note_label: &dyn Fn(&FootnoteRef) -> (String, String),
+    // Show formatting mode: this row's wrap index (a stable id base). Each
+    // run is outlined and names its formatting on hover.
+    show_formatting: Option<usize>,
 ) -> Div {
     /*
      * Renders one (visual-row-clipped) line of text. Splits into
@@ -1498,6 +1571,7 @@ fn render_line(
         && selections.is_empty()
         && misspelled.is_empty()
         && list_marker.is_none()
+        && show_formatting.is_none()
     {
         // Don't take any fast path if alignment or a box-shaped visual is
         // needed — both are only drawn correctly by the full path below (the
@@ -1696,6 +1770,34 @@ fn render_line(
                     .into_any_element(),
                 _ => segment,
             });
+            // Outlined with negative margins so the 1px border takes no
+            // layout space: wrap and click math stay unchanged.
+            if let (Some(row), Some(r), None) = (show_formatting, run, note) {
+                let inner = spans.pop().expect("just pushed");
+                let desc: SharedString =
+                    crate::document_ops::describe_run(r, (normal_size_px * 2.0).round() as u16)
+                        .into();
+                spans.push(
+                    div()
+                        .id(ElementId::named_usize(
+                            "fmt-run",
+                            row * 4096 + run_start + start,
+                        ))
+                        .flex_shrink_0()
+                        .border_1()
+                        .m(px(-1.0))
+                        .border_color(rgb(pal.border))
+                        .tooltip(move |_window, cx| {
+                            cx.new(|_| crate::formatting_ribbon::RibbonTooltip {
+                                label: desc.clone(),
+                                palette: pal,
+                            })
+                            .into()
+                        })
+                        .child(inner)
+                        .into_any_element(),
+                );
+            }
             emitted_any = true;
         }
     }
@@ -2462,6 +2564,7 @@ fn extend_auto_scroll_selection(
     // ponytail: uncached full-document rewrap once per animation frame while
     // edge-dragging; thread RowCache through only if this measures as a cost.
     let st = state.read(cx);
+    let bounds = text_bounds(bounds, st.preferences().max_text_width_px).1;
     let zoom = st.zoom();
     let body_font = body_render_font(st.effective_body_font());
     let font_size_px = st.preferences().normal_text_size_half_points as f32 / 2.0;

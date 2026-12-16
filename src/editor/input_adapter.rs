@@ -337,7 +337,14 @@ impl TextEditor {
                     let normal_size_px =
                         self.state.read(cx).effective_normal_size_half_points() as f32 / 2.0;
                     let line_spacing = self.state.read(cx).preferences().line_spacing;
-                    let viewport_width = self.scroll_handle.bounds().size.width.as_f32();
+                    let viewport_width = text_bounds(
+                        self.scroll_handle.bounds(),
+                        self.state.read(cx).preferences().max_text_width_px,
+                    )
+                    .1
+                    .size
+                    .width
+                    .as_f32();
                     let (rows, display_to_wrap, _) =
                         self.cached_or_fresh_row_tables(cx, viewport_width);
                     if !rows.is_empty() && !display_to_wrap.is_empty() {

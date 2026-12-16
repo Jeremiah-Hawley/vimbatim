@@ -14,6 +14,43 @@ impl SettingsModal {
             .border_r_1()
             .border_color(rgb(p.border_subtle))
             .bg(rgb(p.sidebar))
+            .child({
+                let editing = self.editing_word_list == Some(WordListTarget::SettingsSearch);
+                div()
+                    .id("settings-search-field")
+                    .mb(px(6.0))
+                    .px(px(8.0))
+                    .py(px(5.0))
+                    .rounded(px(4.0))
+                    .bg(rgb(p.editor_bg))
+                    .border_1()
+                    .border_color(rgb(if editing { p.accent } else { p.border_subtle }))
+                    .cursor_text()
+                    .text_sm()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _ev, window, cx| {
+                            if this.editing_word_list != Some(WordListTarget::SettingsSearch) {
+                                this.start_word_list_edit(
+                                    WordListTarget::SettingsSearch,
+                                    window,
+                                    cx,
+                                );
+                            }
+                        }),
+                    )
+                    .when(editing, |d| {
+                        d.text_color(rgb(p.text))
+                            .child(self.word_list_buffer.clone())
+                            .child(div().w(px(1.0)).h(px(14.0)).ml(px(1.0)).bg(rgb(p.text)))
+                    })
+                    .when(!editing, |d| {
+                        d.text_color(rgb(p.text_faint)).child("Search settings")
+                    })
+            })
             .children(SettingsSection::all().into_iter().map(|section| {
                 let is_current = section == self.section;
                 div()
@@ -82,6 +119,7 @@ impl SettingsModal {
     /// A labelled on/off row with a description — the shared shape of every
     /// entry in the Toggle Features pane.
     fn toggle_row(
+        &self,
         id: &'static str,
         label: &'static str,
         description: &'static str,
@@ -95,6 +133,11 @@ impl SettingsModal {
             .items_start()
             .justify_between()
             .gap(px(16.0))
+            // ponytail: only toggle rows flash after a search jump; other rows
+            // just open their section. Add a flash to a row builder if missed.
+            .when(self.flash == Some(label), |d| {
+                d.bg(rgb(p.accent_wash)).rounded(px(4.0))
+            })
             .child(
                 div()
                     .flex()
@@ -170,6 +213,7 @@ impl SettingsModal {
             reopen_last_session,
             card_numbers,
             extract_undertag_quotes,
+            print_header,
         ) = {
             let prefs = self.state.read(cx).preferences();
             (
@@ -183,6 +227,7 @@ impl SettingsModal {
                 prefs.reopen_last_session,
                 prefs.card_numbers,
                 prefs.extract_undertag_quotes,
+                prefs.print_header,
             )
         };
         div()
@@ -190,7 +235,7 @@ impl SettingsModal {
             .flex_col()
             .gap(px(14.0))
             .child(
-                Self::toggle_row(
+                self.toggle_row(
                     "vim-mode-toggle",
                     "Vim Mode",
                     "Enables modal editing (Normal/Insert/Visual modes and motions), similar to the Vim text editor.",
@@ -205,7 +250,7 @@ impl SettingsModal {
                     .flex()
                     .flex_col()
                     .gap(px(10.0))
-                    .child(Self::toggle_row(
+                    .child(self.toggle_row(
                         "spellcheck-toggle",
                         "Spellcheck",
                         "Underlines misspelled words. Right-click one for suggestions, or to add it to your dictionary.",
@@ -259,7 +304,7 @@ impl SettingsModal {
                     }),
             )
             .child(div().h(px(1.0)).bg(rgb(p.border_subtle)))
-            .child(Self::toggle_row(
+            .child(self.toggle_row(
                 "page-keys-jump-headings-toggle",
                 "PageUp/PageDown jump headings",
                 "PageUp and PageDown move the cursor to the previous or next heading instead of doing nothing.",
@@ -268,7 +313,7 @@ impl SettingsModal {
                 cx.listener(|this, _ev, _window, cx| this.toggle_page_keys_jump_headings(cx)),
             ))
             .child(div().h(px(1.0)).bg(rgb(p.border_subtle)))
-            .child(Self::toggle_row(
+            .child(self.toggle_row(
                 "f9-applies-emphasis-toggle",
                 "F9 applies Emphasis",
                 "F9 applies your Emphasis style instead of plain underline.",
@@ -314,6 +359,15 @@ impl SettingsModal {
             )
             .child(self.render_word_list_box(WordListTarget::Acronyms, p, cx))
             .child(self.render_word_list_box(WordListTarget::Tub, p, cx))
+            .child(self.toggle_row(
+                "print-header-toggle",
+                "Print Header",
+                "Saved files get a right-aligned page header with your name and school, for printing. A file that already has a header keeps its own.",
+                print_header,
+                p,
+                cx.listener(|this, _ev, _window, cx| this.toggle_print_header(cx)),
+            ))
+            .child(self.render_word_list_box(WordListTarget::Header, p, cx))
             .child(div().h(px(1.0)).bg(rgb(p.border_subtle)))
             // ── Typing aids ───────────────────────────────────────────────
             .child(
@@ -321,7 +375,7 @@ impl SettingsModal {
                     .flex()
                     .flex_col()
                     .gap(px(10.0))
-                    .child(Self::toggle_row(
+                    .child(self.toggle_row(
                         "smart-quotes-toggle",
                         "Smart Quotes",
                         "Curls quotes as you type: \" and ' open after a space or bracket and close otherwise. Backspace right after one restores the straight quote.",
@@ -330,7 +384,7 @@ impl SettingsModal {
                         cx.listener(|this, _ev, _window, cx| this.toggle_smart_quotes(cx)),
                     ))
                     .when(smart_quotes, |d| {
-                        d.child(Self::toggle_row(
+                        d.child(self.toggle_row(
                             "curl-year-apostrophe-toggle",
                             "Curl year apostrophes",
                             "A digit typed right after an opening single quote turns it into an apostrophe: '24 becomes \u{2019}24.",
@@ -378,7 +432,7 @@ impl SettingsModal {
                                     )
                             })),
                     )
-                    .child(Self::toggle_row(
+                    .child(self.toggle_row(
                         "auto-capitalize-tags-toggle",
                         "Auto-capitalize tags",
                         "Capitalizes the first word of each sentence (and a standalone \"i\") in tags, hats, blocks, pockets and analytics. Card text is never changed.",
@@ -396,7 +450,7 @@ impl SettingsModal {
                     .flex()
                     .flex_col()
                     .gap(px(10.0))
-                    .child(Self::toggle_row(
+                    .child(self.toggle_row(
                         "search-from-list-toggle",
                         "Search From List",
                         "Adds a \"Search From List\" button beside Find that steps through every occurrence of any word in your list, using the same Next/Previous controls.",
@@ -408,7 +462,7 @@ impl SettingsModal {
                     // while the feature is on — same gating the spellcheck
                     // colour row above uses.
                     .when(search_from_list_enabled, |d| {
-                        d.child(self.render_word_list_box(WordListTarget::Search, p, cx)).child(Self::toggle_row(
+                        d.child(self.render_word_list_box(WordListTarget::Search, p, cx)).child(self.toggle_row(
                             "search-list-whole-words-toggle",
                             "Whole words only",
                             "On: \"war\" matches \"war\" but not \"warming\". Off: matches anywhere inside a word, the way the Find button does.",
@@ -419,7 +473,7 @@ impl SettingsModal {
                     }),
             )
             .child(div().h(px(1.0)).bg(rgb(p.border_subtle)))
-            .child(Self::toggle_row(
+            .child(self.toggle_row(
                 "command-palette-toggle",
                 "Command Palette",
                 "Adds a searchable list of every command in Vimbatim, opened with Ctrl+P (rebindable under Keybindings once this is on). Type to filter, Enter runs the top result.",
@@ -428,7 +482,7 @@ impl SettingsModal {
                 cx.listener(|this, _ev, _window, cx| this.toggle_command_palette(cx)),
             ))
             .child(div().h(px(1.0)).bg(rgb(p.border_subtle)))
-            .child(Self::toggle_row(
+            .child(self.toggle_row(
                 "reopen-last-session-toggle",
                 "Reopen Last Session",
                 "On launch, reopens the files that were open when you last used Vimbatim.",
@@ -437,7 +491,7 @@ impl SettingsModal {
                 cx.listener(|this, _ev, _window, cx| this.toggle_reopen_last_session(cx)),
             ))
             .child(div().h(px(1.0)).bg(rgb(p.border_subtle)))
-            .child(Self::toggle_row(
+            .child(self.toggle_row(
                 "nav-fold-buttons-toggle",
                 "Navigation Menu Heading Fold Buttons",
                 "Adds 1/2/3/4 buttons under the folder name in the Navigation sidebar that collapse the outline to that heading level. The same levels are always available by right-clicking the outline.",
@@ -446,7 +500,7 @@ impl SettingsModal {
                 cx.listener(|this, _ev, _window, cx| this.toggle_nav_fold_buttons(cx)),
             ))
             .child(div().h(px(1.0)).bg(rgb(p.border_subtle)))
-            .child(Self::toggle_row(
+            .child(self.toggle_row(
                 "card-numbers-toggle",
                 "Card Numbers",
                 "Numbers the tags 1, 2, 3 within each block, in the editor gutter and the Navigation sidebar. Display only: never saved into the file.",
@@ -455,7 +509,7 @@ impl SettingsModal {
                 cx.listener(|this, _ev, _window, cx| this.toggle_card_numbers(cx)),
             ))
             .child(div().h(px(1.0)).bg(rgb(p.border_subtle)))
-            .child(Self::toggle_row(
+            .child(self.toggle_row(
                 "extract-undertag-quotes-toggle",
                 "Quote Extracted Undertags",
                 "Extract Undertag wraps the copied text in curly quotes.",
@@ -666,7 +720,7 @@ impl SettingsModal {
                 None,
             ))
             .child(div().h(px(1.0)).bg(rgb(p.border_subtle)))
-            .child(Self::toggle_row(
+            .child(self.toggle_row(
                 "timer-panel-toggle", "Timer Panel",
                 "Shows the timer as its own sidebar panel, next to Files and Nav, instead of docked above them.",
                 timer_panel_enabled, p,
@@ -1271,6 +1325,24 @@ impl SettingsModal {
                                 cx.listener(|this, _ev, window, cx| {
                                     this.import_theme(window, cx);
                                 }),
+                            ))
+                            .child(Self::mode_pill(
+                                "import-settings".into(),
+                                "Import settings...",
+                                false,
+                                p,
+                                cx.listener(|this, _ev, window, cx| {
+                                    this.import_settings(window, cx);
+                                }),
+                            ))
+                            .child(Self::mode_pill(
+                                "export-settings".into(),
+                                "Export settings...",
+                                false,
+                                p,
+                                cx.listener(|this, _ev, window, cx| {
+                                    this.export_settings(window, cx);
+                                }),
                             )),
                     )
                     .when_some(self.theme_import_error.as_ref(), |d, msg| {
@@ -1287,6 +1359,103 @@ impl SettingsModal {
                         )
                     }),
             )
+            // ── Accessibility ─────────────────────────────────────────────
+            // ponytail: dyslexia fonts are already possible through Add Font,
+            // and screen readers depend on GPUI accessibility support. Neither
+            // is built here.
+            .child({
+                let (reduce_motion, max_width) = {
+                    let prefs = self.state.read(cx).preferences();
+                    (prefs.reduce_motion, prefs.max_text_width_px)
+                };
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .pt(px(12.0))
+                    .border_t_1()
+                    .border_color(rgb(p.border_subtle))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(p.text))
+                            .child("Accessibility"),
+                    )
+                    .child(self.toggle_row(
+                        "reduce-motion-toggle",
+                        "Reduce Motion",
+                        "No scrollbar fade: the bar shows while scrolling and hides at once.",
+                        reduce_motion,
+                        p,
+                        cx.listener(|this, _ev, _window, cx| this.toggle_reduce_motion(cx)),
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(rgb(p.text_muted))
+                                    .child("Max text width"),
+                            )
+                            .children(TEXT_WIDTH_CHOICES.iter().map(|&(w, label)| {
+                                Self::mode_pill(
+                                    ElementId::named_usize("max-text-width", w as usize),
+                                    label,
+                                    w == max_width,
+                                    p,
+                                    cx.listener(move |this, _ev, _window, cx| {
+                                        this.set_max_text_width_px(w, cx)
+                                    }),
+                                )
+                            })),
+                    )
+            })
+    }
+
+    /// The right pane while the search field holds text: one row per match,
+    /// `label (Section)`; clicking one jumps to it.
+    fn render_search_results(
+        &self,
+        q: &str,
+        p: crate::theme::Palette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let hits = search_settings(q);
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .when(hits.is_empty(), |d| {
+                d.child(
+                    div()
+                        .text_sm()
+                        .text_color(rgb(p.text_muted))
+                        .child("No matching settings."),
+                )
+            })
+            .children(hits.into_iter().enumerate().map(|(i, (label, section))| {
+                div()
+                    .id(ElementId::named_usize("settings-search-hit", i))
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .rounded(px(4.0))
+                    .cursor_pointer()
+                    .text_sm()
+                    .text_color(rgb(p.text))
+                    .hover(move |s| s.bg(rgb(p.chrome_hover)))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _ev, window, cx| {
+                            this.jump_to_setting(label, section, window, cx);
+                        }),
+                    )
+                    .child(format!("{label} ({})", section.label()))
+            }))
     }
 
     /// Settings -> Fonts: lists every font imported via `font_import.rs`
@@ -1477,6 +1646,9 @@ impl Render for SettingsModal {
         let p = self.state.read(cx).current_palette();
         let theme_preview = self.theme_preview;
         let section = self.section;
+        let search = self.search_query().map(str::to_string);
+        // Search results replace the section pane.
+        let show = !theme_preview && search.is_none();
 
         div()
             .absolute()
@@ -1627,10 +1799,14 @@ impl Render for SettingsModal {
                                     .min_w_0()
                                     .min_h_0()
                                     .overflow_y_scroll()
+                                    .when_some(search.as_deref(), |d, q| {
+                                        d.child(self.render_search_results(q, p, cx))
+                                    })
                                     // Theme Preview is Appearance-only, with
                                     // no sidebar to choose anything else.
                                     .when(
-                                        theme_preview || section == SettingsSection::Appearance,
+                                        theme_preview
+                                            || (show && section == SettingsSection::Appearance),
                                         |d| {
                                             d.child(self.render_appearance(
                                                 current_theme,
@@ -1642,76 +1818,63 @@ impl Render for SettingsModal {
                                             ))
                                         },
                                     )
-                                    .when(
-                                        !theme_preview && section == SettingsSection::TextSettings,
-                                        |d| {
-                                            d.child(self.render_text_settings(
-                                                emphasis,
-                                                emphasis_change_size,
-                                                emphasis_size_points,
-                                                shrink_points,
-                                                card_size_points,
-                                                exception.clone(),
-                                                custom_highlights.clone(),
-                                                analytic_color.clone(),
-                                                paste_condense,
-                                                paste_condense_pilcrow,
+                                    .when(show && section == SettingsSection::TextSettings, |d| {
+                                        d.child(self.render_text_settings(
+                                            emphasis,
+                                            emphasis_change_size,
+                                            emphasis_size_points,
+                                            shrink_points,
+                                            card_size_points,
+                                            exception.clone(),
+                                            custom_highlights.clone(),
+                                            analytic_color.clone(),
+                                            paste_condense,
+                                            paste_condense_pilcrow,
+                                            p,
+                                            cx,
+                                        ))
+                                    })
+                                    .when(show && section == SettingsSection::Fonts, |d| {
+                                        d.child(self.render_fonts(p, cx))
+                                    })
+                                    .when(show && section == SettingsSection::Keybindings, |d| {
+                                        d.children(KeybindCategory::all().iter().map(|category| {
+                                            self.render_category(
+                                                *category,
+                                                &keybinds,
                                                 p,
+                                                current_theme_mode,
                                                 cx,
-                                            ))
-                                        },
-                                    )
-                                    .when(
-                                        !theme_preview && section == SettingsSection::Fonts,
-                                        |d| d.child(self.render_fonts(p, cx)),
-                                    )
-                                    .when(
-                                        !theme_preview && section == SettingsSection::Keybindings,
-                                        |d| {
-                                            d.children(KeybindCategory::all().iter().map(
-                                                |category| {
-                                                    self.render_category(
-                                                        *category,
-                                                        &keybinds,
-                                                        p,
-                                                        current_theme_mode,
-                                                        cx,
-                                                    )
-                                                },
-                                            ))
-                                            .when(
-                                                vim_enabled,
-                                                |d| {
-                                                    d.child(self.render_vim_keybinds_section(
-                                                        &vim_keybinds,
-                                                        p,
-                                                        current_theme_mode,
-                                                        cx,
-                                                    ))
-                                                },
                                             )
-                                        },
-                                    )
-                                    .when(
-                                        !theme_preview && section == SettingsSection::Timer,
-                                        |d| {
-                                            d.child(self.render_timer_settings(
-                                                speech_time_minutes,
-                                                prep_time_minutes,
-                                                timer_panel_enabled,
-                                                p,
-                                                cx,
-                                            ))
-                                        },
-                                    )
-                                    .when(!theme_preview && section == SettingsSection::Ai, |d| {
+                                        }))
+                                        .when(
+                                            vim_enabled,
+                                            |d| {
+                                                d.child(self.render_vim_keybinds_section(
+                                                    &vim_keybinds,
+                                                    p,
+                                                    current_theme_mode,
+                                                    cx,
+                                                ))
+                                            },
+                                        )
+                                    })
+                                    .when(show && section == SettingsSection::Timer, |d| {
+                                        d.child(self.render_timer_settings(
+                                            speech_time_minutes,
+                                            prep_time_minutes,
+                                            timer_panel_enabled,
+                                            p,
+                                            cx,
+                                        ))
+                                    })
+                                    .when(show && section == SettingsSection::Ai, |d| {
                                         d.when_some(self.ai_settings.clone(), |d, view| {
                                             d.child(view)
                                         })
                                     })
                                     .when(
-                                        !theme_preview
-                                            && section == SettingsSection::ToggleFeatures,
+                                        show && section == SettingsSection::ToggleFeatures,
                                         |d| {
                                             d.child(self.render_toggle_features(
                                                 vim_enabled,

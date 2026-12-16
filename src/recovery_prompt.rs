@@ -205,6 +205,86 @@ impl Render for RecoveryPrompt {
     }
 }
 
+/// First-run welcome (`ui.welcome_visible`): `FIRST_LAUNCH.txt` in a
+/// scrollable body. A plain function, not a view: it has no state of its own.
+pub fn welcome_modal(state: Entity<AppState>, p: Palette) -> impl IntoElement {
+    let close_state = state.clone();
+    div()
+        .absolute()
+        .top_0()
+        .left_0()
+        .right_0()
+        .bottom_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(black().opacity(0.55))
+        .on_mouse_down(MouseButton::Left, |_ev, _window, cx| cx.stop_propagation())
+        .on_scroll_wheel(|_ev, _window, cx| cx.stop_propagation())
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(16.0))
+                .p(px(20.0))
+                .w(px(560.0))
+                .rounded(px(8.0))
+                .shadow_lg()
+                .bg(rgb(p.editor_bg_raised))
+                .border_1()
+                .border_color(rgb(p.border))
+                .child(
+                    div()
+                        .text_color(rgb(p.text))
+                        .font_weight(FontWeight::BOLD)
+                        .child("Welcome to Vimbatim"),
+                )
+                .child(
+                    div()
+                        .id("welcome-body")
+                        .max_h(px(360.0))
+                        .overflow_y_scroll()
+                        .text_sm()
+                        .text_color(rgb(p.text))
+                        .children(
+                            include_str!("../FIRST_LAUNCH.txt")
+                                .lines()
+                                .map(|l| div().min_h(px(16.0)).child(l)),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .justify_end()
+                        .gap(px(8.0))
+                        .child(recovery_button(
+                            "welcome-open-settings",
+                            "Open settings",
+                            p,
+                            move |_ev, _window, cx| {
+                                state.update(cx, |s, cx| {
+                                    s.dismiss_welcome();
+                                    s.toggle_settings();
+                                    cx.notify();
+                                });
+                            },
+                        ))
+                        .child(recovery_button(
+                            "welcome-close",
+                            "Close",
+                            p,
+                            move |_ev, _window, cx| {
+                                close_state.update(cx, |s, cx| {
+                                    s.dismiss_welcome();
+                                    cx.notify();
+                                });
+                            },
+                        )),
+                ),
+        )
+}
+
 /// One panel button. Same shape as `close_confirm.rs`'s own helper —
 /// `on_click` is what `cx.listener(...)` produces at the call site, not the
 /// raw closure passed into it.

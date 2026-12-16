@@ -1188,6 +1188,16 @@ impl FormattingRibbon {
                 &[
                     ("Delete tags", Some(AppState::delete_tags)),
                     ("Delete analytics", Some(AppState::delete_analytics)),
+                    ("Remove hyperlinks", Some(AppState::remove_hyperlinks)),
+                    (
+                        "Toggle show formatting",
+                        Some(AppState::toggle_show_formatting),
+                    ),
+                    ("Reset to default styles", Some(AppState::reset_styles)),
+                    (
+                        "Clean styles in folder...",
+                        Some(AppState::clean_styles_in_folder),
+                    ),
                     ("Cite request doc", Some(AppState::cite_request_doc)),
                     ("Number tags", Some(AppState::number_tags)),
                     (
@@ -1814,8 +1824,13 @@ impl FormattingRibbon {
                         cx.listener(move |this, _ev, _window, cx| {
                             cx.stop_propagation();
                             if let Some(run) = action {
+                                let entity = this.state.clone();
                                 this.state.update(cx, |state, cx| {
                                     run(state);
+                                    let effects = state.take_pending_effects();
+                                    crate::main_window::MainWindow::handle_app_effects(
+                                        entity, effects, cx,
+                                    );
                                     if let Some((text, meta)) = state.take_pending_clipboard_sync()
                                     {
                                         cx.write_to_clipboard(
