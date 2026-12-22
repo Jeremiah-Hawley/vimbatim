@@ -5,6 +5,7 @@ use super::*;
 use crate::app::command::AppCommand;
 use crate::app::repository::{SettingsRepository, WorkspaceRepository};
 use crate::app::store::SettingsStore;
+use crate::blocks::Target;
 use crate::document::VertAlign;
 use crate::document_ops::{
     backspace_boundary, delete_boundary, is_structural, plain_blank_paragraph, remap_folds,
@@ -30,6 +31,14 @@ pub(super) fn clipboard_text(paras: &[Paragraph]) -> (String, String) {
         plain,
         crate::rich_clipboard::encode_with_lengths(&runs, &attrs),
     )
+}
+
+/// The heading a listed block `(paragraph index, text)` is at now. The file may have changed since
+/// it was listed, so go by the text.
+fn find_block(paragraphs: &[Paragraph], (at, text): &(usize, String)) -> Option<usize> {
+    let headings = crate::outline_cache::headings(paragraphs).into_iter();
+    let same = headings.filter(|(_, _, t)| t == text).map(|(i, _, _)| i);
+    same.min_by_key(|i| i.abs_diff(*at))
 }
 
 impl AppState {
@@ -278,22 +287,121 @@ impl AppState {
         }
     }
 
-    pub(crate) fn add_to_block_group(&mut self, group: &str, path: &Path) {
-        let home = std::env::home_dir();
-        let line = match crate::blocks::entry_line(group, path, home.as_deref()) {
-            Ok(line) => line,
+    /// `name` is a group, or `group/alias`.
+    pub(crate) fn add_to_block_group(&mut self, name: &str, path: &Path) {
+        let entry = match crate::blocks::named_entry(name, path) {
+            Ok(entry) => entry,
             Err(e) => return self.info(e),
         };
-        let old = self.preferences.tub_files.trim_end();
-        let text = format!("{old}\n{line}").trim_start().to_string();
-        let before = self.block_entries().len();
-        let name = path.file_name().unwrap_or_default().to_string_lossy();
-        let group = group.trim();
-        if crate::blocks::parse_entries(&text, home.as_deref()).len() == before {
-            return self.info(format!("{name} is already in {group}"));
+        let before = self.block_entries();
+        self.put_block_entry(entry);
+        let file = path.file_name().unwrap_or_default().to_string_lossy();
+        let name = name.trim();
+        if self.block_entries() == before {
+            self.info(format!("{file} is already in {name}"));
+        } else {
+            self.info(format!("Added {file} to {name}"));
         }
-        self.set_tub_files(&text);
-        self.info(format!("Added {name} to {group}"));
+    }
+
+    /// Adds `entry`, or gives the one already there its alias.
+    fn put_block_entry(&mut self, mut entry: crate::blocks::Entry) {
+        let mut entries = self.block_entries();
+        let mut groups = self.block_groups().into_iter();
+        let typed = entry.group.as_ref().map(|g| g.to_lowercase());
+        // Groups ignore case, so keep the spelling in use.
+        if let Some(g) = groups.find(|g| Some(g.to_lowercase()) == typed) {
+            entry.group = Some(g);
+        }
+        let mut same = entries.iter_mut();
+        match same.find(|e| e.group == entry.group && e.path == entry.path) {
+            Some(e) => e.alias = entry.alias.or(e.alias.take()),
+            None => entries.push(entry),
+        }
+        self.save_block_entries(&entries);
+    }
+
+    fn save_block_entries(&mut self, entries: &[crate::blocks::Entry]) {
+        let home = std::env::home_dir();
+        self.set_tub_files(&crate::blocks::entries_text(entries, home.as_deref()));
+    }
+
+    /// Renames a group or a file; `group/name` also moves the file to that group, and `group/`
+    /// goes back to the file's own name. The file on disk keeps its name.
+    pub(crate) fn rename_block(&mut self, target: &Target, name: &str) -> Result<(), String> {
+        let mut entries = self.block_entries();
+        match target {
+            Target::Group(old) => {
+                let new = crate::blocks::named_entry(name, Path::new(""))?;
+                if new.alias.is_some() || new.group.is_none() {
+                    return Err("A group name can't contain /".into());
+                }
+                for e in entries.iter_mut().filter(|e| e.group.as_ref() == Some(old)) {
+                    e.group = new.group.clone();
+                }
+                self.save_block_entries(&entries);
+            }
+            Target::File { group, path, .. } => {
+                let in_group = format!("{}/{name}", group.as_deref().unwrap_or_default());
+                let renamed = !name.contains('/') && !crate::blocks::is_folder(path);
+                let name = if renamed { &in_group } else { name };
+                let mut new = crate::blocks::named_entry(name, path)?;
+                let mut at = entries.iter();
+                let Some(i) = at.position(|e| e.group == *group && e.path == *path) else {
+                    // It came with a folder, so the name needs an entry of its own.
+                    self.put_block_entry(new);
+                    return Ok(());
+                };
+                if new.group == *group {
+                    entries[i].alias = new.alias;
+                    self.save_block_entries(&entries);
+                } else {
+                    new.alias = new.alias.or(entries.remove(i).alias);
+                    self.save_block_entries(&entries);
+                    self.put_block_entry(new);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Takes a file or folder off the block list. Nothing on disk changes.
+    pub(crate) fn remove_block(&mut self, target: &Target) -> bool {
+        let Target::File { group, name, path } = target else {
+            self.info("Remove a group's files one at a time, or use Settings > Files");
+            return false;
+        };
+        let mut entries = self.block_entries();
+        let before = entries.len();
+        entries.retain(|e| !(e.group == *group && e.path == *path));
+        let mut rest = entries.iter();
+        let folder = rest.find(|e| e.group == *group && path.starts_with(&e.path));
+        let folder = folder.map(|e| e.path.file_name().unwrap_or_default().to_string_lossy());
+        let message = match folder {
+            Some(f) => {
+                format!("{name} is in the folder {f}; remove that folder in Settings > Files")
+            }
+            None => format!("Removed {name} from Insert Block; the file wasn't deleted"),
+        };
+        let removed = entries.len() < before;
+        if removed {
+            self.save_block_entries(&entries);
+        }
+        self.info(message);
+        removed
+    }
+
+    /// Opens a block file to edit it, at `heading` when there is one.
+    pub(crate) fn open_block_file(&mut self, path: &Path, heading: Option<&(usize, String)>) {
+        if !path.is_file() {
+            return self.info(format!("Could not find {}", path.display()));
+        }
+        self.open_file(path.to_path_buf());
+        let tab = self.workspace.tabs.get(self.workspace.active_tab);
+        let line = tab.and_then(|t| find_block(t.document.paragraphs(), heading?));
+        if let Some(line) = line {
+            self.jump_to_line(line);
+        }
     }
 
     /// Inserts one block at the cursor, or the whole file when `heading` is `None`, and leaves the
@@ -308,17 +416,8 @@ impl AppState {
         };
         let mut section = match heading {
             None => paras.to_vec(),
-            Some((at, text)) => {
-                // The file may have changed since it was listed, so go by the heading's text.
-                let found = crate::outline_cache::headings(&paras)
-                    .into_iter()
-                    .filter(|(_, _, t)| t == text)
-                    .min_by_key(|(i, _, _)| i.abs_diff(*at));
-                match found {
-                    Some((i, _, _)) => crate::outline_cache::section(&paras, i),
-                    None => Vec::new(),
-                }
-            }
+            Some(block) => find_block(&paras, block)
+                .map_or(Vec::new(), |i| crate::outline_cache::section(&paras, i)),
         };
         if section.is_empty() {
             self.info("That block is no longer in the file");

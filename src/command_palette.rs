@@ -33,6 +33,8 @@ pub struct PaletteCommand {
     pub label: String,
     pub detail: Option<String>,
     pub action: PaletteAction,
+    /// What renaming or removing the row acts on, in Insert Block.
+    pub target: Option<crate::blocks::Target>,
 }
 
 /// Splits a scope prefix (`q`, `d` or `f` followed by a space) off the query. `v ` isn't one: it
@@ -69,6 +71,7 @@ pub fn registry(timer_panel_enabled: bool) -> Vec<PaletteCommand> {
             label: action.label().to_string(),
             detail: None,
             action: PaletteAction::Keybind(*action),
+            target: None,
         });
     }
 
@@ -128,6 +131,7 @@ pub fn registry(timer_panel_enabled: bool) -> Vec<PaletteCommand> {
             label: label.to_string(),
             detail: None,
             action: PaletteAction::State(*run),
+            target: None,
         });
     }
 
@@ -231,6 +235,7 @@ pub fn registry(timer_panel_enabled: bool) -> Vec<PaletteCommand> {
             label: label.to_string(),
             detail: None,
             action: PaletteAction::State(*run),
+            target: None,
         });
     }
 
@@ -262,6 +267,7 @@ pub fn registry(timer_panel_enabled: bool) -> Vec<PaletteCommand> {
             label: label.to_string(),
             detail: None,
             action: PaletteAction::State(*run),
+            target: None,
         });
     }
 
@@ -270,17 +276,20 @@ pub fn registry(timer_panel_enabled: bool) -> Vec<PaletteCommand> {
         label: "Open opencaselist".to_string(),
         detail: None,
         action: PaletteAction::Url("https://opencaselist.com/".into()),
+        target: None,
     });
     out.push(PaletteCommand {
         label: "Open Tabroom".to_string(),
         detail: None,
         action: PaletteAction::Url("https://www.tabroom.com/index/index.mhtml".into()),
+        target: None,
     });
 
     out.push(PaletteCommand {
         label: "Open AI skills folder".to_string(),
         detail: None,
         action: PaletteAction::Url(crate::ai::skills::skills_folder_url()),
+        target: None,
     });
 
     if timer_panel_enabled {
@@ -288,11 +297,13 @@ pub fn registry(timer_panel_enabled: bool) -> Vec<PaletteCommand> {
             label: "Switch to Timer".to_string(),
             detail: None,
             action: PaletteAction::State(|s| s.switch_sidebar_mode(SidebarMode::Timer)),
+            target: None,
         });
         out.push(PaletteCommand {
             label: "Toggle Timer Side Bar".to_string(),
             detail: None,
             action: PaletteAction::State(AppState::toggle_timer),
+            target: None,
         });
     }
 
@@ -373,6 +384,7 @@ pub fn filtered(
         label,
         detail,
         action,
+        target: None,
     };
     let quick = || {
         sources
@@ -433,6 +445,7 @@ fn rows(st: &AppState, query: &str) -> Vec<PaletteCommand> {
             .map(|r| PaletteCommand {
                 label: r.label,
                 detail: Some(r.detail),
+                target: r.target,
                 action: PaletteAction::Block(r.pick),
             })
             .collect();
@@ -480,6 +493,7 @@ fn dive_rows(d: &crate::state::DiveState, query: &str) -> Vec<PaletteCommand> {
                 path: d.path.clone(),
                 heading: i,
             },
+            target: None,
         })
         .collect()
 }
@@ -684,6 +698,13 @@ impl CommandPaletteView {
         if ks.modifiers.control || ks.modifiers.platform {
             return;
         }
+        let palette = self.state.read(cx).ui().command_palette.as_ref();
+        if palette.is_some_and(|p| p.renaming.is_some()) {
+            return self.handle_rename_key(ks, cx);
+        }
+        if palette.is_some_and(|p| p.blocks.is_some()) && (ks.modifiers.alt || key == "delete") {
+            return self.handle_block_file_key(key, cx);
+        }
 
         match key {
             "escape" => {
@@ -749,6 +770,60 @@ impl CommandPaletteView {
             }
         }
         self.focus_handle.clone().focus(window, cx);
+        cx.notify();
+    }
+
+    /// Alt+R, Alt+O and Delete act on the highlighted row.
+    fn handle_block_file_key(&mut self, key: &str, cx: &mut Context<Self>) {
+        let Some(row) = self.selected_row(cx) else {
+            return;
+        };
+        let state = self.state.clone();
+        let reload = state.update(cx, |s, cx| {
+            cx.notify();
+            match (key, row.target, row.action) {
+                ("r", Some(target), _) => s.begin_block_rename(target),
+                ("delete", Some(target), _) => return s.remove_block(&target),
+                ("o", Some(crate::blocks::Target::File { path, .. }), _) => {
+                    s.close_command_palette();
+                    s.open_block_file(&path, None);
+                }
+                ("o", _, PaletteAction::Block(crate::blocks::Pick::Insert { path, heading })) => {
+                    s.close_command_palette();
+                    s.open_block_file(&path, heading.as_ref());
+                }
+                _ => {}
+            }
+            false
+        });
+        if reload {
+            load_blocks(&state, cx);
+        }
+        cx.notify();
+    }
+
+    fn handle_rename_key(&mut self, ks: &Keystroke, cx: &mut Context<Self>) {
+        let ch =
+            crate::state::vim_find_target_char(&ks.key, ks.modifiers.shift, ks.key_char.as_deref());
+        let state = self.state.clone();
+        let reload = state.update(cx, |s, cx| {
+            cx.notify();
+            if ks.key == "enter" {
+                return s.finish_block_rename();
+            }
+            if let Some(p) = s.command_palette_mut() {
+                match (ks.key.as_str(), &mut p.renaming) {
+                    ("escape", renaming) => *renaming = None,
+                    ("backspace", Some((_, name))) => _ = name.pop(),
+                    (_, Some((_, name))) => name.extend(ch),
+                    _ => {}
+                }
+            }
+            false
+        });
+        if reload {
+            load_blocks(&state, cx);
+        }
         cx.notify();
     }
 
@@ -818,7 +893,17 @@ impl Render for CommandPaletteView {
             footer.push(format!("Reading {unread} file{s}\u{2026}"));
         }
         if palette.blocks.is_some() && total > 0 {
-            footer.push("\u{2191}\u{2193} choose, Tab complete, Enter insert".into());
+            let selected = results.get(palette.selected);
+            let hint = match selected.and_then(|r| r.target.as_ref()) {
+                Some(crate::blocks::Target::File { .. }) if palette.renaming.is_some() => {
+                    "Enter save, Esc cancel. Type group/name to move it to another group. The file itself isn't renamed."
+                }
+                _ if palette.renaming.is_some() => "Enter save, Esc cancel",
+                Some(crate::blocks::Target::Group(_)) => "Tab open group, Alt+R rename",
+                Some(_) => "Tab see blocks, Alt+R rename, Alt+O edit file, Delete remove from list",
+                None => "\u{2191}\u{2193} choose, Enter insert, Alt+O edit in its file",
+            };
+            footer.push(hint.into());
         }
 
         div()
@@ -853,16 +938,38 @@ impl Render for CommandPaletteView {
                     .border_color(rgb(p.accent))
                     .text_sm()
                     .text_color(rgb(p.text))
-                    .when(palette.blocks.is_some(), |d| {
+                    .when_some(palette.renaming.clone(), |d, (target, name)| {
+                        let (label, current) = match target {
+                            crate::blocks::Target::Group(g) => ("Rename group:", g),
+                            crate::blocks::Target::File { name, .. } => ("Rename:", name),
+                        };
                         d.child(
                             div()
                                 .flex_none()
                                 .mr(px(space::XS))
-                                .text_color(rgb(p.text_muted))
-                                .child("Insert Block:"),
+                                .text_color(rgb(p.accent))
+                                .child(label),
                         )
+                        .child(match name.is_empty() {
+                            true => div().text_color(rgb(p.text_faint)).child(current),
+                            false => div().child(name),
+                        })
                     })
-                    .child(if palette.query.is_empty() {
+                    .when(
+                        palette.blocks.is_some() && palette.renaming.is_none(),
+                        |d| {
+                            d.child(
+                                div()
+                                    .flex_none()
+                                    .mr(px(space::XS))
+                                    .text_color(rgb(p.text_muted))
+                                    .child("Insert Block:"),
+                            )
+                        },
+                    )
+                    .child(if palette.renaming.is_some() {
+                        div().into_any_element()
+                    } else if palette.query.is_empty() {
                         div()
                             .text_color(rgb(p.text_faint))
                             .child(match &palette.dive {

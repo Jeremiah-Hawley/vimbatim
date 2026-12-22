@@ -1,5 +1,5 @@
 use super::*;
-use crate::blocks::{BlockFile, Outline};
+use crate::blocks::{BlockFile, Outline, Target};
 
 impl AppState {
     /// Display-only: outlines runs and names their formatting on hover.
@@ -188,10 +188,53 @@ impl AppState {
                 None => {}
             }
         }
-        if let Some(blocks) = self.blocks_mut() {
-            *blocks = Some(files);
+        if let Some(p) = &mut self.ui.command_palette {
+            if let Some(blocks) = &mut p.blocks {
+                let rows = crate::blocks::rows(&files, &p.query).len();
+                p.selected = p.selected.min(rows.saturating_sub(1));
+                *blocks = Some(files);
+            }
         }
         unread
+    }
+
+    /// Starts renaming a row of Insert Block. The name starts empty: replacing a long file name is
+    /// what this is for.
+    pub(crate) fn begin_block_rename(&mut self, target: Target) {
+        if let Some(p) = &mut self.ui.command_palette {
+            p.renaming = Some((target, String::new()));
+        }
+    }
+
+    /// Enter while renaming. True when it worked and the list has to be read again; otherwise the
+    /// name stays up to be fixed.
+    pub(crate) fn finish_block_rename(&mut self) -> bool {
+        let palette = self.ui.command_palette.as_ref();
+        let Some((target, name)) = palette.and_then(|p| p.renaming.clone()) else {
+            return false;
+        };
+        // Nothing typed means keep the name.
+        if !name.trim().is_empty() {
+            if let Err(e) = self.rename_block(&target, &name) {
+                self.info(e);
+                return false;
+            }
+        }
+        if let Some(p) = &mut self.ui.command_palette {
+            p.renaming = None;
+            p.selected = 0;
+            // The old name may be part of the query.
+            let group = match (&target, name.split_once('/')) {
+                (Target::Group(_), _) => "",
+                (Target::File { .. }, Some((g, _))) => g.trim(),
+                (Target::File { group, .. }, None) => group.as_deref().unwrap_or_default(),
+            };
+            p.query = match group {
+                "" => String::new(),
+                g => format!("{g}/"),
+            };
+        }
+        true
     }
 
     /// Keeps the highlight on the row it was on; results may arrive while the user is choosing.

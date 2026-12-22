@@ -36,6 +36,8 @@ enum WordListTarget {
     TimerAlerts,
     TimerProfiles,
     Readers,
+    /// The `group/name` of the block entry at this position.
+    BlockName(usize),
 }
 
 impl WordListTarget {
@@ -256,7 +258,7 @@ pub const SETTINGS_INDEX: &[(&str, SettingsSection)] = &[
     ("Ribbon buttons", SettingsSection::SpeechDocs),
     ("Autosave after idle", SettingsSection::Files),
     ("Reopen Last Session", SettingsSection::Files),
-    ("Block groups", SettingsSection::Files),
+    ("Block files", SettingsSection::Files),
     ("Keep versions", SettingsSection::Files),
     ("Auto-open folder", SettingsSection::Files),
     ("Quick Card profile", SettingsSection::Files),
@@ -322,6 +324,8 @@ pub struct SettingsModal {
     /// The Quick Card profile box holds a name `quick_cards::valid_name`
     /// rejects; the saved profile is unchanged.
     quick_card_profile_error: bool,
+    /// Why the block name being typed can't be saved.
+    block_name_error: Option<String>,
     ai_settings: Option<Entity<crate::ai::settings_view::AiSettingsView>>,
 }
 
@@ -344,6 +348,7 @@ impl SettingsModal {
             section: SettingsSection::Appearance,
             flash: None,
             quick_card_profile_error: false,
+            block_name_error: None,
             ai_settings: crate::ai::store(cx)
                 .map(|store| cx.new(|cx| crate::ai::settings_view::AiSettingsView::new(store, cx))),
         }
@@ -367,6 +372,10 @@ impl SettingsModal {
                 let p = self.state.read(cx).preferences();
                 format!("{}\n{}", p.debater_name, p.school)
             }
+            WordListTarget::BlockName(i) => {
+                let entries = self.state.read(cx).block_entries();
+                entries.get(i).map_or(String::new(), |e| e.name())
+            }
             other => other.one_line_value(self.state.read(cx).preferences()),
         };
         self.editing_word_list = Some(target);
@@ -378,6 +387,7 @@ impl SettingsModal {
         self.editing_word_list = None;
         self.word_list_buffer.clear();
         self.quick_card_profile_error = false;
+        self.block_name_error = None;
     }
 
     /// Enter inserts a newline (one word per line); every edit is saved.
@@ -388,6 +398,11 @@ impl SettingsModal {
         cx: &mut Context<Self>,
     ) {
         let ks = &event.keystroke;
+        if let (Some(WordListTarget::BlockName(i)), "enter") =
+            (self.editing_word_list, ks.key.as_str())
+        {
+            return self.save_block_name(i, cx);
+        }
         match ks.key.as_str() {
             "escape" | "tab" => {
                 self.cancel_word_list_edit();
@@ -418,7 +433,11 @@ impl SettingsModal {
         }
         let text = self.word_list_buffer.clone();
         let target = self.editing_word_list;
-        if target == Some(WordListTarget::SettingsSearch) {
+        // A block name is saved by Enter: half a name could move the file to another group.
+        if matches!(
+            target,
+            Some(WordListTarget::SettingsSearch | WordListTarget::BlockName(_))
+        ) {
             cx.notify();
             return;
         }
@@ -444,6 +463,27 @@ impl SettingsModal {
             cx.notify();
         });
         self.quick_card_profile_error = !profile_ok;
+        cx.notify();
+    }
+
+    fn save_block_name(&mut self, i: usize, cx: &mut Context<Self>) {
+        let name = self.word_list_buffer.clone();
+        let saved = self.state.update(cx, |s, cx| {
+            cx.notify();
+            let Some(e) = s.block_entries().into_iter().nth(i) else {
+                return Ok(());
+            };
+            let target = crate::blocks::Target::File {
+                group: e.group,
+                name: String::new(),
+                path: e.path,
+            };
+            s.rename_block(&target, &name)
+        });
+        match saved {
+            Ok(()) => self.cancel_word_list_edit(),
+            Err(e) => self.block_name_error = Some(e),
+        }
         cx.notify();
     }
 
@@ -852,10 +892,10 @@ impl SettingsModal {
                             "One \"phrase = LETTERS\" per line. Enter starts a new line; Esc when you're done."
                         }
                         (WordListTarget::Tub, true) => {
-                            "One \"group = file or folder\" per line. Enter starts a new line; Esc when you're done."
+                            "One \"group/name = file\" or \"group = folder\" per line. Enter starts a new line; Esc when you're done."
                         }
                         (WordListTarget::Tub, false) => {
-                            "Block groups for Insert Block, one \"group = file or folder\" per line (e.g. theory = ~/Dropbox/Condo.docx). Right-click a file in the sidebar to add it here. Click to edit."
+                            "The same list as text, for editing in bulk: \"group/name = file\" or \"group = file or folder\", one per line. Click to edit."
                         }
                         (WordListTarget::Header, true) => {
                             "Your name on the first line, your school on the second. Esc when you're done."

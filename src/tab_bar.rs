@@ -437,8 +437,13 @@ impl Render for TabBar {
             PromptKind::BlockGroup(path) => {
                 let name = path.file_name().unwrap_or_default().to_string_lossy();
                 match state.block_groups() {
-                    groups if groups.is_empty() => format!("New block group for {name}"),
-                    groups => format!("Block group for {name} (Tab: {})", groups.join(", ")),
+                    groups if groups.is_empty() => format!("New group, or group/name, for {name}"),
+                    groups => {
+                        format!(
+                            "Group, or group/name, for {name} (Tab: {})",
+                            groups.join(", ")
+                        )
+                    }
                 }
             }
         };

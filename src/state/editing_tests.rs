@@ -15822,3 +15822,74 @@ fn a_comment_moves_with_cut_text_but_is_not_copied() {
     );
     assert_eq!(comments(&state), ["noted"]);
 }
+
+fn file_target(group: &str, path: &Path) -> crate::blocks::Target {
+    crate::blocks::Target::File {
+        group: Some(group.into()),
+        name: "n".into(),
+        path: path.into(),
+    }
+}
+
+#[test]
+fn block_files_can_be_renamed_moved_and_removed_without_touching_the_disk() {
+    let (mut s, path) = block_state("blocks_rename");
+    s.set_tub_files("");
+    s.add_to_block_group("g/first", &path);
+    let list =
+        |s: &AppState| -> Vec<String> { s.block_entries().iter().map(|e| e.name()).collect() };
+    assert_eq!(list(&s), ["g/first"]);
+    s.rename_block(&file_target("g", &path), "G/second")
+        .unwrap();
+    assert_eq!(list(&s), ["G/second"]);
+    s.rename_block(&file_target("G", &path), "other/second")
+        .unwrap();
+    assert_eq!(list(&s), ["other/second"]);
+    // A plain name stays in its group.
+    s.rename_block(&file_target("other", &path), "third")
+        .unwrap();
+    assert_eq!(list(&s), ["other/third"]);
+    // Back to the file's own name.
+    s.rename_block(&file_target("other", &path), "other/")
+        .unwrap();
+    assert_eq!(s.block_entries()[0].alias, None);
+    assert!(s
+        .rename_block(&file_target("other", &path), "a/b/c")
+        .is_err());
+    let group = crate::blocks::Target::Group("other".into());
+    s.rename_block(&group, "theory").unwrap();
+    assert!(s.rename_block(&group, "x/y").is_err());
+    assert_eq!(list(&s), ["theory/Condo"]);
+    assert!(s.remove_block(&file_target("theory", &path)));
+    assert!(s.block_entries().is_empty() && path.exists());
+    assert!(!s.remove_block(&file_target("theory", &path)));
+}
+
+#[test]
+fn a_file_from_a_group_folder_can_be_renamed_and_only_the_folder_removes_it() {
+    let (mut s, path) = block_state("blocks_folder");
+    read_blocks(&mut s);
+    let target = block_rows(&s, "g/").remove(0).target.unwrap();
+    s.begin_block_rename(target.clone());
+    let renaming = &mut s.command_palette_mut().unwrap().renaming;
+    renaming.as_mut().unwrap().1 = "cond".into();
+    assert!(s.finish_block_rename());
+    assert_eq!(s.ui.command_palette.as_ref().unwrap().query, "g/");
+    read_blocks(&mut s);
+    assert_eq!(block_rows(&s, "g/")[0].label, "cond/");
+    // Drops the name, but the folder still brings the file in.
+    assert!(s.remove_block(&target));
+    assert!(!s.remove_block(&target));
+    let last = &s.ui.notifications.last().unwrap().message;
+    assert!(last.contains("folder"), "{last}");
+    assert!(s.remove_block(&file_target("g", path.parent().unwrap())));
+}
+
+#[test]
+fn a_block_opens_in_its_own_file_with_the_cursor_on_it() {
+    let (mut s, path) = block_state("blocks_edit");
+    s.open_block_file(&path, Some(&(3, "Condo good".into())));
+    let tab = &s.workspace.tabs[s.workspace.active_tab];
+    assert_eq!(tab.file_path.as_ref(), Some(&path));
+    assert!(tab.document.content()[tab.cursor..].starts_with("Condo good"));
+}

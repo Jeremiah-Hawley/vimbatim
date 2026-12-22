@@ -500,6 +500,8 @@ pub struct CommandPaletteState {
     /// Insert Block mode: `query` is a `group/file/block` path into these files. `None` until
     /// the file list has been read.
     pub blocks: Option<Option<Vec<crate::blocks::BlockFile>>>,
+    /// The group or file being renamed in Insert Block, and the name typed so far.
+    pub renaming: Option<(crate::blocks::Target, String)>,
     /// Browsing one file's outline (Tab on an `f` row); Esc leaves it.
     pub dive: Option<DiveState>,
 }

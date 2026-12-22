@@ -822,7 +822,156 @@ impl SettingsModal {
             )
             .child(self.render_text_row(WordListTarget::AutoOpenFolder, p, cx))
             .child(self.render_text_row(WordListTarget::QuickCardProfile, p, cx))
+            .child(self.render_block_files(p, cx))
             .child(self.render_word_list_box(WordListTarget::Tub, p, cx))
+    }
+
+    /// The files and folders Insert Block reads: click a name to change it, or remove one.
+    fn render_block_files(
+        &self,
+        p: crate::theme::Palette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let entries = self.state.read(cx).block_entries();
+        let help = if entries.is_empty() {
+            "The files Insert Block reads. Right-click a file or folder in the sidebar and choose \"Add to block group\u{2026}\" to add one."
+        } else {
+            "The files Insert Block reads. Click a name to change it: \"group/name\" for a file, \"group\" for a folder. Enter saves. Removing one doesn't delete the file."
+        };
+        let button = |id: ElementId, label: &'static str| {
+            div()
+                .id(id)
+                .flex_none()
+                .px(px(8.0))
+                .py(px(2.0))
+                .rounded(px(4.0))
+                .cursor_pointer()
+                .text_xs()
+                .text_color(rgb(p.text))
+                .bg(rgb(p.chrome_active))
+                .hover(move |s| s.bg(rgb(p.chrome_hover)))
+                .child(label)
+        };
+        let rows: Vec<_> = entries
+            .into_iter()
+            .enumerate()
+            .map(|(i, e)| {
+                let target = WordListTarget::BlockName(i);
+                let editing = self.editing_word_list == Some(target);
+                let name = match editing {
+                    true => self.word_list_buffer.clone(),
+                    false => e.name().trim_start_matches('/').to_string(),
+                };
+                let is_file = !crate::blocks::is_folder(&e.path);
+                // The file name first: a long path gets cut off at the end.
+                let place = format!(
+                    "{}  \u{b7}  {}",
+                    e.path.file_name().unwrap_or_default().to_string_lossy(),
+                    e.path
+                        .parent()
+                        .unwrap_or(std::path::Path::new(""))
+                        .display()
+                );
+                let path = e.path.clone();
+                let removed = crate::blocks::Target::File {
+                    group: e.group,
+                    name: name.clone(),
+                    path: e.path.clone(),
+                };
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .id(ElementId::named_usize("block-name", i))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .flex_none()
+                            .w(px(190.0))
+                            .h(px(26.0))
+                            .px(px(8.0))
+                            .overflow_hidden()
+                            .rounded(px(4.0))
+                            .bg(rgb(p.editor_bg))
+                            .border_1()
+                            .border_color(rgb(if editing { p.accent } else { p.border_subtle }))
+                            .cursor_text()
+                            .text_sm()
+                            .text_color(rgb(p.text))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _ev, window, cx| {
+                                    if this.editing_word_list != Some(target) {
+                                        this.cancel_word_list_edit();
+                                        this.start_word_list_edit(target, window, cx);
+                                    }
+                                }),
+                            )
+                            .child(name)
+                            .when(editing, |d| {
+                                d.child(div().w(px(1.0)).h(px(14.0)).ml(px(1.0)).bg(rgb(p.text)))
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_xs()
+                            .text_color(rgb(p.text_muted))
+                            .child(place),
+                    )
+                    .when(is_file, |d| {
+                        d.child(
+                            button(ElementId::named_usize("block-open", i), "Open").on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _ev, window, cx| {
+                                    this.close(window, cx);
+                                    this.state.update(cx, |s, cx| {
+                                        s.open_block_file(&path, None);
+                                        cx.notify();
+                                    });
+                                }),
+                            ),
+                        )
+                    })
+                    .child(
+                        button(ElementId::named_usize("block-remove", i), "Remove").on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _ev, _window, cx| {
+                                this.cancel_word_list_edit();
+                                this.state.update(cx, |s, cx| {
+                                    s.remove_block(&removed);
+                                    cx.notify();
+                                });
+                                cx.notify();
+                            }),
+                        ),
+                    )
+            })
+            .collect();
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .when(self.flash == Some("Block files"), |d| {
+                d.bg(rgb(p.accent_wash)).rounded(px(4.0))
+            })
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgb(p.text))
+                    .child("Block files"),
+            )
+            .child(div().text_xs().text_color(rgb(p.text_muted)).child(help))
+            .children(rows)
+            .when_some(self.block_name_error.clone(), |d, error| {
+                d.child(div().text_xs().text_color(rgb(p.accent)).child(error))
+            })
     }
 
     /// One −/+ button of a numeric stepper.

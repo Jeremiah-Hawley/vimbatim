@@ -8,55 +8,113 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// One line of the group list: a `.docx` file or a folder of them.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Entry {
     pub group: Option<String>,
+    /// The name to show instead of the file's own. Never set on a folder.
+    pub alias: Option<String>,
     pub path: PathBuf,
 }
 
-/// Lines are `group = path`, or a bare path.
+/// Lines are `group = path`, `group/alias = path`, `/alias = path`, or a bare path.
 pub fn parse_entries(text: &str, home: Option<&Path>) -> Vec<Entry> {
     let mut out: Vec<Entry> = Vec::new();
     for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
-        // An `=` after a slash belongs to the path.
-        let (group, path) = match line.split_once('=') {
-            Some((g, p)) if !g.contains(['/', '\\']) && !p.trim().is_empty() => {
-                (g.trim(), p.trim())
-            }
+        // Otherwise the `=` is part of a path.
+        let is_name = |n: &str| {
+            !n.contains('\\') && !n.trim().starts_with('~') && n.matches('/').count() <= 1
+        };
+        let (name, path) = match line.split_once('=') {
+            Some((n, p)) if is_name(n) && !p.trim().is_empty() => (n, p.trim()),
             _ => ("", line),
         };
+        let (group, alias) = split_name(name);
         let known = out.iter().filter_map(|e| e.group.as_ref());
-        let group = (!group.is_empty()).then(|| {
-            let same = known.clone().find(|k| same_name(k, group));
-            same.cloned().unwrap_or_else(|| group.to_string())
+        let group = group.map(|g| {
+            let mut same = known.filter(|k| same_name(k, &g));
+            same.next().cloned().unwrap_or(g)
         });
         let path = match (path.strip_prefix("~/").or(path.strip_prefix("~\\")), home) {
             (Some(rest), Some(home)) => home.join(rest),
             _ => PathBuf::from(path),
         };
-        let entry = Entry { group, path };
-        if !out.contains(&entry) {
-            out.push(entry);
+        match out.iter_mut().find(|e| e.group == group && e.path == path) {
+            Some(same) => same.alias = same.alias.take().or(alias),
+            None => out.push(Entry { group, alias, path }),
         }
     }
     out
 }
 
-/// The line that puts `path` in `group`, or why it can't go there.
-pub fn entry_line(group: &str, path: &Path, home: Option<&Path>) -> Result<String, String> {
-    let group = group.trim();
-    if group.is_empty() || group.contains(['/', '\\', '=', ';']) {
-        return Err("A group name can't be empty or contain / \\ = ;".into());
+/// Also true of a folder that has gone missing.
+pub fn is_folder(path: &Path) -> bool {
+    let docx = path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("docx"));
+    path.is_dir() || !docx
+}
+
+/// `group`, `group/alias` or `/alias`.
+fn split_name(name: &str) -> (Option<String>, Option<String>) {
+    let (group, alias) = name.split_once('/').unwrap_or((name, ""));
+    let part = |s: &str| Some(s.trim().to_string()).filter(|s| !s.is_empty());
+    (part(group), part(alias))
+}
+
+/// The entry for `path` under a typed `group` or `group/alias`, or why there can't be one.
+pub fn named_entry(name: &str, path: &Path) -> Result<Entry, String> {
+    let (group, alias) = split_name(name);
+    let bad = name.contains(['\\', '=', ';']) || name.matches('/').count() > 1;
+    if bad || name.trim().starts_with('~') {
+        return Err(
+            "Type a group, or group/name. Names can't contain / \\ = ; or start with ~".into(),
+        );
     }
-    let shown = match home.and_then(|h| path.strip_prefix(h).ok()) {
-        Some(rest) => format!("~/{}", rest.display()),
-        None => path.display().to_string(),
-    };
+    if group.is_none() && alias.is_none() {
+        return Err("Type a group, or group/name".into());
+    }
+    if alias.is_some() && is_folder(path) {
+        return Err("A folder's files keep their own names; type only a group".into());
+    }
     // Entries are saved on one line, split by `;`.
-    if shown.contains([';', '\n']) {
+    if path.to_string_lossy().contains([';', '\n']) {
         return Err("That path contains a ; and can't be saved in a group".into());
     }
-    Ok(format!("{group} = {shown}"))
+    let own_name = path.file_stem().map(|s| s.to_string_lossy().into_owned());
+    Ok(Entry {
+        group,
+        alias: alias.filter(|a| Some(a) != own_name.as_ref()),
+        path: path.to_path_buf(),
+    })
+}
+
+/// What `parse_entries` reads back.
+pub fn entries_text(entries: &[Entry], home: Option<&Path>) -> String {
+    let lines = entries.iter().map(|e| {
+        let path = match home.and_then(|h| e.path.strip_prefix(h).ok()) {
+            Some(rest) => format!("~/{}", rest.display()),
+            None => e.path.display().to_string(),
+        };
+        let group = e.group.as_deref().unwrap_or_default();
+        match &e.alias {
+            Some(alias) => format!("{group}/{alias} = {path}"),
+            None if group.is_empty() => path,
+            None => format!("{group} = {path}"),
+        }
+    });
+    lines.collect::<Vec<_>>().join("\n")
+}
+
+impl Entry {
+    /// What the user edits to rename or move it; `named_entry` reads it back.
+    pub fn name(&self) -> String {
+        let group = self.group.as_deref().unwrap_or_default();
+        if is_folder(&self.path) {
+            return group.to_string();
+        }
+        let own_name = self.path.file_stem().unwrap_or_default().to_string_lossy();
+        format!("{group}/{}", self.alias.as_deref().unwrap_or(&own_name))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -81,9 +139,6 @@ pub struct BlockFile {
 /// Lists every file the entries name. Reads folders, so keep it off the UI thread.
 pub fn find_files(entries: &[Entry]) -> Vec<BlockFile> {
     let mut out: Vec<BlockFile> = Vec::new();
-    // A file can't share a name with a group: `name/` would be ambiguous.
-    let groups = entries.iter().filter_map(|e| e.group.as_deref());
-    let mut taken: HashSet<_> = groups.map(|g| (None, g.to_lowercase())).collect();
     for entry in entries {
         let mut paths = Vec::new();
         let mut problem = None;
@@ -99,29 +154,44 @@ pub fn find_files(entries: &[Entry]) -> Vec<BlockFile> {
             paths.push(entry.path.clone());
         }
         for path in paths {
-            if out.iter().any(|f| f.group == entry.group && f.path == path) {
-                continue;
+            if !out.iter().any(|f| f.group == entry.group && f.path == path) {
+                out.push(BlockFile {
+                    group: entry.group.clone(),
+                    name: String::new(),
+                    stamp: disk_stamp(&path),
+                    path,
+                    outline: problem.map_or(Outline::Reading, Outline::Problem),
+                });
             }
-            let part = |p: Option<&std::ffi::OsStr>| {
-                p.map_or(String::new(), |s| s.to_string_lossy().replace('/', "-"))
-            };
-            let stem = part(path.file_stem());
-            let parent = part(path.parent().and_then(Path::file_name));
-            let names = std::iter::once(stem.clone())
-                .chain(std::iter::once(format!("{stem} ({parent})")))
-                .chain((2..).map(|n| format!("{stem} ({parent} {n})")));
-            let name = names
-                .into_iter()
-                .find(|n| taken.insert((entry.group.clone(), n.to_lowercase())))
-                .expect("the names never run out");
-            out.push(BlockFile {
-                group: entry.group.clone(),
-                name,
-                stamp: disk_stamp(&path),
-                path,
-                outline: problem.map_or(Outline::Reading, Outline::Problem),
-            });
         }
+    }
+    // A file can't share a name with a group: `name/` would be ambiguous.
+    let groups = entries.iter().filter_map(|e| e.group.as_deref());
+    let mut taken: HashSet<_> = groups.map(|g| (None, g.to_lowercase())).collect();
+    let mut name = |f: &mut BlockFile, wanted: &str| {
+        let parent = f.path.parent().and_then(Path::file_name);
+        let parent = parent.unwrap_or_default().to_string_lossy();
+        let more = (2..).map(|n| format!("{wanted} ({parent} {n})"));
+        let names = [wanted.to_string(), format!("{wanted} ({parent})")];
+        f.name = names
+            .into_iter()
+            .chain(more)
+            .map(|n| n.replace('/', "-"))
+            .find(|n| taken.insert((f.group.clone(), n.to_lowercase())))
+            .expect("the names never run out");
+    };
+    // The names the user chose come first. One can be for a file that a folder brought in.
+    for entry in entries {
+        let mut files = out.iter_mut();
+        let file = files.find(|f| f.group == entry.group && f.path == entry.path);
+        if let (Some(f), Some(alias)) = (file, &entry.alias) {
+            name(f, alias);
+        }
+    }
+    for f in out.iter_mut().filter(|f| f.name.is_empty()) {
+        let stem = f.path.file_stem().unwrap_or_default().to_string_lossy();
+        let stem = stem.into_owned();
+        name(f, &stem);
     }
     out
 }
@@ -160,11 +230,24 @@ pub enum Pick {
     Nothing,
 }
 
+/// What renaming or removing a row acts on.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Target {
+    Group(String),
+    File {
+        group: Option<String>,
+        name: String,
+        path: PathBuf,
+    },
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Row {
     pub label: String,
     pub detail: String,
     pub pick: Pick,
+    /// Set on group and file rows.
+    pub target: Option<Target>,
 }
 
 fn same_name(a: &str, b: &str) -> bool {
@@ -238,6 +321,7 @@ pub fn rows(files: &[BlockFile], query: &str) -> Vec<Row> {
                         label: format!("{g}/"),
                         detail: format!("{n} file{}", if n == 1 { "" } else { "s" }),
                         pick: Pick::Complete(format!("{g}/")),
+                        target: Some(Target::Group(g.clone())),
                     };
                     hits.push((s, 0, row));
                 }
@@ -268,6 +352,11 @@ pub fn rows(files: &[BlockFile], query: &str) -> Vec<Row> {
                     label,
                     detail,
                     pick,
+                    target: Some(Target::File {
+                        group: f.group.clone(),
+                        name: f.name.clone(),
+                        path: f.path.clone(),
+                    }),
                 },
             ));
         }
@@ -298,6 +387,7 @@ fn block_row(f: &BlockFile, index: usize, text: &str, detail: String, indent: us
             path: f.path.clone(),
             heading: Some((index, text.to_string())),
         },
+        target: None,
     }
 }
 
@@ -306,6 +396,7 @@ fn note(label: &str) -> Row {
         label: label.to_string(),
         detail: String::new(),
         pick: Pick::Nothing,
+        target: None,
     }
 }
 
@@ -339,6 +430,7 @@ fn file_rows(f: &BlockFile, words: &[&str], rest: &str) -> Vec<Row> {
                 path: f.path.clone(),
                 heading: None,
             },
+            target: None,
         });
     }
     out
@@ -416,6 +508,7 @@ mod tests {
         let text = "theory = ~/a.docx\nTHEORY= /b\n\n/old/x=y.docx\n1ar = C:\\D\\c.docx\nC:\\e=f.docx\ntheory = ~/a.docx";
         let entry = |g: Option<&str>, p: &str| Entry {
             group: g.map(Into::into),
+            alias: None,
             path: p.into(),
         };
         assert_eq!(
@@ -431,16 +524,44 @@ mod tests {
     }
 
     #[test]
-    fn an_added_line_reads_back_as_the_same_entry() {
+    fn names_are_checked_and_read_back_as_the_same_entry() {
         let home = Some(Path::new("/home/me"));
-        let line = entry_line(" 1ar ", Path::new("/home/me/Drop box/1AR"), home).unwrap();
-        assert_eq!(line, "1ar = ~/Drop box/1AR");
+        let named = |name: &str, path: &str| named_entry(name, Path::new(path));
+        let entries = [
+            named(" 1ar ", "/home/me/Drop box/1AR").unwrap(),
+            named("theory/condo", "/home/me/Condo FINAL v2.docx").unwrap(),
+            named("/loose", "/x/y.docx").unwrap(),
+        ];
+        let text = entries_text(&entries, home);
         assert_eq!(
-            parse_entries(&line, home)[0].path,
-            Path::new("/home/me/Drop box/1AR")
+            text,
+            "1ar = ~/Drop box/1AR\ntheory/condo = ~/Condo FINAL v2.docx\n/loose = /x/y.docx"
         );
-        assert!(entry_line("a/b", Path::new("/x"), home).is_err());
-        assert!(entry_line("a", Path::new("/x;y"), home).is_err());
+        assert_eq!(parse_entries(&text, home), entries);
+        assert_eq!(entries[1].name(), "theory/condo");
+        // A file's own name isn't an alias.
+        assert_eq!(named("g/Condo", "/Condo.docx").unwrap().alias, None);
+        for bad in ["", " / ", "a/b/c", "a=b", "a;b", "~a"] {
+            assert!(named(bad, "/x").is_err(), "{bad}");
+        }
+        assert!(named("a", "/x;y").is_err());
+        assert!(named("a/b", "/gone/1AR").is_err(), "a folder has no alias");
+    }
+
+    #[test]
+    fn an_alias_replaces_the_file_name_even_inside_a_group_folder() {
+        let dir = std::env::temp_dir().join(format!("vimbatim_alias_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for f in ["A.docx", "B v3 FINAL.docx"] {
+            std::fs::write(dir.join(f), "").unwrap();
+        }
+        let d = dir.display();
+        let list = format!("g = {d}\ng/a = {d}/B v3 FINAL.docx");
+        let found = find_files(&parse_entries(&list, None));
+        let names: Vec<_> = found.iter().map(|f| f.name.as_str()).collect();
+        let folder = dir.file_name().unwrap().to_string_lossy();
+        assert_eq!(names, [format!("A ({folder})").as_str(), "a"]);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
