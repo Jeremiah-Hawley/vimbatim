@@ -41,6 +41,22 @@ fn find_block(paragraphs: &[Paragraph], (at, text): &(usize, String)) -> Option<
     same.min_by_key(|i| i.abs_diff(*at))
 }
 
+/// Where the changed part ends in `new`; `None` if the text is the same.
+fn change_end(old: &str, new: &str) -> Option<usize> {
+    if old == new {
+        return None;
+    }
+    let (a, b) = (old.as_bytes(), new.as_bytes());
+    let start = a.iter().zip(b).take_while(|(x, y)| x == y).count();
+    let (a, b) = (&a[start..], &b[start..]);
+    let same_tail = a
+        .iter()
+        .rev()
+        .zip(b.iter().rev())
+        .take_while(|(x, y)| x == y);
+    Some(new.len() - same_tail.count())
+}
+
 impl AppState {
     /// One undo step; a blank target line is replaced.
     pub(crate) fn insert_paragraphs_into(
@@ -1013,6 +1029,7 @@ impl AppState {
         match origin.with_styles_replaced(&styles) {
             Ok(reset) => {
                 tab.docx_origin = Some(std::sync::Arc::new(reset));
+                tab.document.saved = None; // undo can't bring the old styles back
                 tab.document.is_modified = true;
                 self.info("Styles reset to the defaults; save to keep them");
             }
@@ -1214,6 +1231,7 @@ impl AppState {
         self.push_undo_snapshot();
         let tab = &mut self.workspace.tabs[self.workspace.active_tab];
         tab.document.edit_structure(|p| *p = sorted);
+        tab.cursor = clamp_to_char_boundary(&tab.document.content(), tab.cursor);
         tab.document.is_modified = true;
         tab.selection = None;
         // The count is unchanged, so folds don't clear themselves.
@@ -1323,7 +1341,13 @@ impl AppState {
         let Some(tab) = self.workspace.tabs.get_mut(self.workspace.active_tab) else {
             return;
         };
+        tab.document.remember_saved();
         tab.document.mark_changed();
+        // Byte ranges can't follow an edit.
+        tab.similar_ranges.clear();
+        if std::mem::take(&mut tab.document.typing) {
+            tab.document.last_edit_at = None;
+        }
         let now = Instant::now();
         let within_coalesce_window = tab
             .document
@@ -1345,6 +1369,20 @@ impl AppState {
             tab.document.undo_stack.remove(0);
         }
         tab.document.redo_stack.clear();
+    }
+
+    /// `push_undo_snapshot` for a change of formatting only, which "Select similar" survives.
+    fn push_format_snapshot(&mut self) {
+        let active = self.workspace.active_tab;
+        let similar = self
+            .workspace
+            .tabs
+            .get(active)
+            .map(|t| t.similar_ranges.clone());
+        self.push_undo_snapshot();
+        if let (Some(tab), Some(similar)) = (self.workspace.tabs.get_mut(active), similar) {
+            tab.similar_ranges = similar;
+        }
     }
 
     /// Refuses, with a message, an edit of `[start, end)` that would change part of a table.
@@ -1428,6 +1466,25 @@ impl AppState {
         }
     }
 
+    /// `push_undo_snapshot` for a typed character: quick typing shares a step up to the end of the
+    /// word. In Vim an insert is undone whole, so there only a pause ends the step.
+    fn push_typing_snapshot(&mut self, ch: char) {
+        let vim = self.global_vim.vim_enabled;
+        if let Some(tab) = self.workspace.tabs.get_mut(self.workspace.active_tab) {
+            let index = tab.document.plain_text_index();
+            let after_space = index.text[..tab.cursor].ends_with(char::is_whitespace);
+            let new_word = ch == '\n' || (after_space && !ch.is_whitespace());
+            if !tab.document.typing || (new_word && !vim) {
+                tab.document.last_edit_at = None;
+            }
+            tab.document.typing = false;
+        }
+        self.push_undo_snapshot();
+        if let Some(tab) = self.workspace.tabs.get_mut(self.workspace.active_tab) {
+            tab.document.typing = true;
+        }
+    }
+
     pub fn insert_char(&mut self, ch: char) {
         if ch == '\n' && self.open_line_beside_table() {
             return;
@@ -1435,7 +1492,7 @@ impl AppState {
         if self.refuse_table_typing() {
             return;
         }
-        self.push_undo_snapshot();
+        self.push_typing_snapshot(ch);
         if self
             .workspace
             .tabs
@@ -1907,7 +1964,7 @@ impl AppState {
             });
         match ranges {
             Some(ranges) => {
-                self.push_undo_snapshot();
+                self.push_format_snapshot();
                 if let Some(tab) = self.workspace.tabs.get_mut(self.workspace.active_tab) {
                     // Toggle off only if every range already has it.
                     let effective_op = if ranges
@@ -3006,7 +3063,7 @@ impl AppState {
 
         match ranges {
             Some(ranges) => {
-                self.push_undo_snapshot();
+                self.push_format_snapshot();
                 if let Some(tab) = self.workspace.tabs.get_mut(self.workspace.active_tab) {
                     for &(start, end) in &ranges {
                         apply_all(tab.document.paragraphs_mut_slice(), start, end);
@@ -3044,55 +3101,58 @@ impl AppState {
     }
 
     pub fn undo(&mut self) {
-        // Cursor isn't snapshotted; clamp it to a valid boundary.
-        let Some(tab) = self.workspace.tabs.get_mut(self.workspace.active_tab) else {
-            return;
-        };
-        let Some(previous) = tab.document.undo_stack.pop() else {
-            return;
-        };
-        tab.document.mark_changed();
-
-        let current_paragraphs = tab.document.replace_paragraphs(previous);
-        tab.document.redo_stack.push(current_paragraphs);
-        // Same cap as `push_undo_snapshot`.
-        let cap = undo_stack_cap_for_snapshot_size(snapshot_byte_estimate(
-            &tab.document.content(),
-            tab.document.paragraphs(),
-        ));
-        while tab.document.redo_stack.len() > cap {
-            tab.document.redo_stack.remove(0);
-        }
-        tab.selection = None;
-        tab.cursor = clamp_to_char_boundary(&tab.document.content(), tab.cursor);
-        tab.document.is_modified = true;
-        // Break the coalescing window so the next edit doesn't merge into
-        // whatever was on top of the undo stack before this undo.
-        tab.document.last_edit_at = None;
+        self.step_history(|d| (&mut d.undo_stack, &mut d.redo_stack));
     }
 
     pub fn redo(&mut self) {
+        self.step_history(|d| (&mut d.redo_stack, &mut d.undo_stack));
+    }
+
+    /// Moves one step along the history; `stacks` picks `(from, to)`.
+    fn step_history(
+        &mut self,
+        stacks: impl Fn(&mut DocumentBuffer) -> (&mut Vec<Vec<Paragraph>>, &mut Vec<Vec<Paragraph>>),
+    ) {
         let Some(tab) = self.workspace.tabs.get_mut(self.workspace.active_tab) else {
             return;
         };
-        let Some(next) = tab.document.redo_stack.pop() else {
-            return;
+        let doc = &mut tab.document;
+        // Skip steps recorded by commands that changed nothing.
+        let next = loop {
+            match stacks(doc).0.pop() {
+                Some(p) if p == doc.paragraphs() => continue,
+                Some(p) => break p,
+                None => return,
+            }
         };
-        tab.document.mark_changed();
-
-        let current_paragraphs = tab.document.replace_paragraphs(next);
-        tab.document.undo_stack.push(current_paragraphs);
+        doc.remember_saved();
+        doc.mark_changed();
+        let before = doc.plain_text_index();
+        let current = doc.replace_paragraphs(next);
+        stacks(doc).1.push(current);
         let cap = undo_stack_cap_for_snapshot_size(snapshot_byte_estimate(
-            &tab.document.content(),
-            tab.document.paragraphs(),
+            &doc.content(),
+            doc.paragraphs(),
         ));
-        while tab.document.undo_stack.len() > cap {
-            tab.document.undo_stack.remove(0);
+        while stacks(doc).1.len() > cap {
+            stacks(doc).1.remove(0);
         }
+        // Break the coalescing window so the next edit doesn't merge into an older step.
+        doc.last_edit_at = None;
+        doc.is_modified = doc.saved.as_deref() != Some(doc.paragraphs());
+
+        let after = doc.plain_text_index();
+        if let Some(end) = change_end(&before.text, &after.text) {
+            tab.cursor = end;
+            tab.pending_reveal_cursor = true;
+        }
+        tab.cursor = clamp_to_char_boundary(&after.text, tab.cursor);
         tab.selection = None;
-        tab.cursor = clamp_to_char_boundary(&tab.document.content(), tab.cursor);
-        tab.document.is_modified = true;
-        tab.document.last_edit_at = None;
+        tab.similar_ranges.clear();
+        if !tab.document.is_modified {
+            tab.last_snapshot_version = tab.document.content_version;
+            crate::recovery::delete_snapshot(tab.id);
+        }
     }
 
     pub fn copy_selection(&self) -> Option<String> {
@@ -3255,6 +3315,7 @@ impl AppState {
                 .map(|p| (p.heading, p.alignment));
             buffer_insert_str_with_runs(&mut tab.document, tab.cursor, text, runs);
             tab.cursor += text.len();
+            tab.pending_reveal_cursor = true;
             tab.document.is_modified = true;
 
             crate::document_ops::apply_pasted_paragraph_attrs(

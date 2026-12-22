@@ -290,7 +290,7 @@ fn score(words: &[&str], parts: &[&str]) -> Option<i32> {
     words.iter().map(best).sum()
 }
 
-const KINDS: [&str; 4] = ["Pocket", "Hat", "Block", "Tag"];
+pub const KINDS: [&str; 4] = ["Pocket", "Hat", "Block", "Tag"];
 
 /// Best match first; equal matches keep group, file, then block order, and document order.
 pub fn rows(files: &[BlockFile], query: &str) -> Vec<Row> {
@@ -420,7 +420,7 @@ fn file_rows(f: &BlockFile, words: &[&str], rest: &str) -> Vec<Row> {
     // Never the first row unless its name is typed: Enter would dump the whole file.
     let typed = rest.trim().to_lowercase();
     if out.is_empty() && typed.is_empty() {
-        out.push(note("No headings in this file"));
+        out.push(note("No headings to show"));
     }
     if "entire file".starts_with(&typed) {
         out.push(Row {

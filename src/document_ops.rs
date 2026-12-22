@@ -201,7 +201,10 @@ pub fn copy_section(
 pub fn sync_insert_char(paragraphs: &mut Vec<Paragraph>, byte_offset: usize, ch: char) -> bool {
     let (para_idx, run_idx, char_offset) = resolve_position(paragraphs, byte_offset);
     if ch == '\n' {
-        return split_paragraph_at(paragraphs, para_idx, run_idx, char_offset);
+        if end_list_at(&mut paragraphs[para_idx]) {
+            return false;
+        }
+        split_paragraph_at(paragraphs, para_idx, run_idx, char_offset);
     } else {
         paragraphs[para_idx].runs[run_idx]
             .text
@@ -238,8 +241,7 @@ fn sync_insert_str_impl(
 ) {
     // Resolve once and carry the position forward: re-resolving per character made big pastes
     // quadratic.
-    let mut offset = byte_offset;
-    let mut pos = resolve_position(paragraphs, offset);
+    let mut pos = resolve_position(paragraphs, byte_offset);
     let plain = [Run {
         text: text.to_string(),
         ..Run::default()
@@ -248,12 +250,8 @@ fn sync_insert_str_impl(
         for (i, piece) in run.text.split('\n').enumerate() {
             if i > 0 {
                 let (para_idx, run_idx, char_offset) = pos;
-                offset += 1;
-                pos = if split_paragraph_at(paragraphs, para_idx, run_idx, char_offset) {
-                    (para_idx + 1, 0, 0)
-                } else {
-                    resolve_position(paragraphs, offset)
-                };
+                split_paragraph_at(paragraphs, para_idx, run_idx, char_offset);
+                pos = (para_idx + 1, 0, 0);
             }
             if piece.is_empty() {
                 continue;
@@ -269,7 +267,6 @@ fn sync_insert_str_impl(
                 paragraphs[para_idx].unsupported_xml = None;
                 (para_idx, run_idx, char_offset + piece.len())
             };
-            offset += piece.len();
         }
     }
     if runs.is_some() {
@@ -304,27 +301,33 @@ fn insert_styled_piece(
     (para_idx, insert_at, piece.len())
 }
 
+/// Enter on an empty list item outdents it, or ends the list, instead of adding a line.
+fn end_list_at(para: &mut Paragraph) -> bool {
+    let Some(item) = para.list.as_mut() else {
+        return false;
+    };
+    if para.runs.iter().any(|run| !run.text.is_empty()) {
+        return false;
+    }
+    if item.level > 0 {
+        item.level -= 1;
+        item.marker = None;
+    } else {
+        para.list = None;
+    }
+    true
+}
+
 fn split_paragraph_at(
     paragraphs: &mut Vec<Paragraph>,
     para_idx: usize,
     run_idx: usize,
     char_offset: usize,
-) -> bool {
+) {
     // Enter mid-way through a styled line keeps the style on both halves; at the end it starts
     // plain body.
-    let para = &mut paragraphs[para_idx];
+    let para = &paragraphs[para_idx];
     let split_run = &para.runs[run_idx];
-    if para.runs.iter().all(|run| run.text.is_empty()) {
-        if let Some(item) = para.list.as_mut() {
-            if item.level > 0 {
-                item.level -= 1;
-                item.marker = None;
-            } else {
-                para.list = None;
-            }
-            return false;
-        }
-    }
     let mut head_run = split_run.clone();
     head_run.text = split_run.text[..char_offset].to_string();
 
@@ -382,7 +385,6 @@ fn split_paragraph_at(
             },
         ],
     );
-    true
 }
 
 /// Deletes `[start, end)`. A paragraph is never left with zero runs.

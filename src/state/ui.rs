@@ -171,15 +171,16 @@ impl AppState {
 
     /// Fills in the outlines that need no reading, and returns the files that do.
     pub(crate) fn blocks_found(&mut self, mut files: Vec<BlockFile>) -> Vec<PathBuf> {
+        let levels = self.preferences.insert_block_levels;
         let mut unread: Vec<PathBuf> = Vec::new();
         for f in files.iter_mut().filter(|f| f.outline == Outline::Reading) {
             let mut tabs = self.workspace.tabs.iter();
             let headings = match tabs.find(|t| t.file_path.as_ref() == Some(&f.path)) {
                 // An open tab wins: it has the unsaved edits.
-                Some(t) => Some(crate::outline_cache::headings(t.document.paragraphs())),
+                Some(t) => Some(block_headings(t.document.paragraphs(), levels)),
                 None => {
                     let cached = self.outline_cache.get(&f.path, f.stamp);
-                    cached.map(|p| crate::outline_cache::headings(&p))
+                    cached.map(|p| block_headings(&p, levels))
                 }
             };
             match headings {
@@ -244,10 +245,11 @@ impl AppState {
         stamp: Option<crate::file_safety::DiskStamp>,
         parsed: Result<Vec<Paragraph>, String>,
     ) {
+        let levels = self.preferences.insert_block_levels;
         let read = self
             .outline_cache
             .get_or_parse_with(path, stamp, |_| parsed)
-            .map(|p| Arc::new(crate::outline_cache::headings(&p)));
+            .map(|p| Arc::new(block_headings(&p, levels)));
         let Some(palette) = &mut self.ui.command_palette else {
             return;
         };
@@ -638,4 +640,11 @@ impl AppState {
         self.ui.read_page = Some(page);
         page
     }
+}
+
+/// The headings Insert Block lists: only the levels turned on in Settings.
+fn block_headings(p: &[Paragraph], levels: [bool; 4]) -> Vec<(usize, u8, String)> {
+    let mut headings = crate::outline_cache::headings(p);
+    headings.retain(|(_, level, _)| levels[usize::from(*level) - 1]);
+    headings
 }

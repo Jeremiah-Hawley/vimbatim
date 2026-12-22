@@ -388,7 +388,7 @@ impl AppState {
         tab.document.edit_structure(|v| {
             v.splice(h + 1..end, cut);
         });
-        tab.cursor = tab.cursor.min(tab.document.content().len());
+        tab.cursor = super::vim_motion::clamp_to_char_boundary(&tab.document.content(), tab.cursor);
         tab.selection = None;
         tab.document.is_modified = true;
     }
@@ -453,6 +453,11 @@ impl AppState {
             return false;
         };
         std::mem::take(&mut self.workspace.tabs[idx].pending_scroll_to_cursor)
+    }
+
+    pub fn take_pending_reveal_cursor(&mut self, pane: Pane) -> bool {
+        self.pane_tab_index(pane)
+            .is_some_and(|i| std::mem::take(&mut self.workspace.tabs[i].pending_reveal_cursor))
     }
 
     pub fn dismiss_unsupported_banner(&mut self, pane: Pane) {
@@ -750,6 +755,7 @@ impl AppState {
                 let date = jiff::Zoned::now().strftime("%Y-%m-%d").to_string();
                 path = crate::file_safety::conflict_copy_path(&path, &date, |p| p.exists());
                 tab.file_path = Some(path.clone());
+                tab.document.saved = None;
                 tab.title = path
                     .file_name()
                     .unwrap_or_default()
@@ -812,7 +818,11 @@ impl AppState {
                         tab.document.is_modified = false;
                         tab.last_snapshot_version = tab.document.content_version;
                         crate::recovery::delete_snapshot(tab_id);
+                    } else {
+                        tab.document.is_modified = true;
                     }
+                    // The file now holds what was saved, which may not be the current text.
+                    tab.document.saved = None;
                     log_save_cost(tab.document.paragraphs(), elapsed);
                 }
                 if save_as {

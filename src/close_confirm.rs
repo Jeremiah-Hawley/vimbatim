@@ -46,6 +46,7 @@ impl Render for CloseConfirm {
             .items_center()
             .justify_center()
             .bg(black().opacity(0.55))
+            .occlude()
             // Backdrop click cancels, same as settings_modal.rs's backdrop.
             .on_mouse_down(
                 MouseButton::Left,

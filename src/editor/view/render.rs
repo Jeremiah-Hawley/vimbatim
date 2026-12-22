@@ -16,8 +16,13 @@ impl Render for TextEditor {
         let should_scroll = self.state.update(cx, |state, _cx| {
             state.take_pending_scroll_to_cursor(self.pane)
         });
+        let reveal = self
+            .state
+            .update(cx, |state, _cx| state.take_pending_reveal_cursor(self.pane));
         if should_scroll {
             self.scroll_to_cursor_centered(cx);
+        } else if reveal {
+            self.scroll_to_cursor(cx);
         }
 
         // Save and restore scroll offsets on tab switch.

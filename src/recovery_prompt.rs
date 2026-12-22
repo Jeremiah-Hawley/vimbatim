@@ -45,6 +45,7 @@ impl Render for RecoveryPrompt {
             .items_center()
             .justify_center()
             .bg(black().opacity(0.55))
+            .occlude()
             // Swallows backdrop clicks without dismissing — see the struct
             // doc for why this modal has no cancel path.
             .on_mouse_down(MouseButton::Left, |_ev, _window, cx| cx.stop_propagation())
@@ -186,6 +187,7 @@ pub fn welcome_modal(state: Entity<AppState>, p: Palette) -> impl IntoElement {
         .items_center()
         .justify_center()
         .bg(black().opacity(0.55))
+        .occlude()
         .on_mouse_down(MouseButton::Left, |_ev, _window, cx| cx.stop_propagation())
         .on_scroll_wheel(|_ev, _window, cx| cx.stop_propagation())
         .child(

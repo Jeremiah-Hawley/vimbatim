@@ -148,6 +148,8 @@ impl AppState {
             .ok_or_else(|| "Document tab is no longer open".into())
     }
     fn ai_snapshot(tab: &mut super::Tab) {
+        tab.document.remember_saved();
+        tab.document.typing = false;
         tab.document
             .undo_stack
             .push(tab.document.paragraphs().to_vec());
@@ -229,6 +231,7 @@ impl AppState {
         }
         doc.mark_changed();
         doc.is_modified = true;
+        doc.saved = None; // undo keeps the delivery, so it can't get back to the saved text
         Self::ai_splice(tab, at, new);
         Ok(at + 1)
     }

@@ -318,7 +318,10 @@ impl AppState {
 
     pub fn toggle_command_palette_enabled(&mut self) {
         self.preferences.command_palette_enabled = !self.preferences.command_palette_enabled;
-        self.save_flag("command_palette", self.preferences.command_palette_enabled);
+        self.save_flag(
+            "command_palette_enabled",
+            self.preferences.command_palette_enabled,
+        );
         // Turning the feature off closes an already-open palette, rather than
         // leaving a panel up that its keybind can no longer reopen.
         if !self.preferences.command_palette_enabled {
@@ -539,6 +542,13 @@ impl AppState {
         }
         let value = hidden.join(",");
         self.save_setting("hidden_ribbon_buttons", &value);
+    }
+
+    /// `level` is 0 for Pocket to 3 for Tag.
+    pub fn toggle_insert_block_level(&mut self, level: usize) {
+        self.preferences.insert_block_levels[level] ^= true;
+        let line = self.preferences.insert_block_levels_line();
+        self.save_setting("insert_block_levels", &line);
     }
 
     pub fn set_spellcheck_underline_color(&mut self, color: &str) {

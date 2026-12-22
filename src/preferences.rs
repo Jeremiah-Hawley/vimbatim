@@ -35,6 +35,8 @@ pub struct Preferences {
     pub quick_card_profile: String,
     /// Virtual tub: one file path per line (saved with `;` for newlines).
     pub tub_files: String,
+    /// Whether Insert Block lists Pockets, Hats, Blocks and Tags.
+    pub insert_block_levels: [bool; 4],
     pub send_prefix: String,
     pub read_prefix: String,
     pub marked_prefix: String,
@@ -119,6 +121,7 @@ impl Default for Preferences {
             speech_folder: String::new(),
             quick_card_profile: "Default".into(),
             tub_files: String::new(),
+            insert_block_levels: [true; 4],
             send_prefix: "SEND_".into(),
             read_prefix: "READ_".into(),
             marked_prefix: "MARKED_".into(),
@@ -173,6 +176,13 @@ impl Default for Preferences {
 }
 
 impl Preferences {
+    /// The shown levels by name, as saved.
+    pub fn insert_block_levels_line(&self) -> String {
+        let kinds = crate::blocks::KINDS.iter().zip(self.insert_block_levels);
+        let shown = kinds.filter(|(_, on)| *on).map(|(k, _)| k.to_lowercase());
+        shown.collect::<Vec<_>>().join(",")
+    }
+
     pub fn load(path: &Path) -> Result<Self, io::Error> {
         let contents = std::fs::read_to_string(path)?;
         let values: HashMap<_, _> = contents
@@ -228,6 +238,10 @@ impl Preferences {
         p.tub_files = values
             .get("tub_files")
             .map_or(String::new(), |v| v.replace(';', "\n"));
+        if let Some(v) = values.get("insert_block_levels") {
+            p.insert_block_levels = crate::blocks::KINDS
+                .map(|kind| v.split(',').any(|l| l.trim().eq_ignore_ascii_case(kind)));
+        }
         p.send_prefix = string("send_prefix", &p.send_prefix);
         p.read_prefix = string("read_prefix", &p.read_prefix);
         p.marked_prefix = string("marked_prefix", &p.marked_prefix);
@@ -313,7 +327,9 @@ impl Preferences {
         p.timer_panel_enabled = bool("timer_panel_enabled", p.timer_panel_enabled);
         p.search_from_list_enabled = bool("search_from_list", p.search_from_list_enabled);
         p.search_list_whole_words = bool("search_list_whole_words", p.search_list_whole_words);
-        p.command_palette_enabled = bool("command_palette", p.command_palette_enabled);
+        // Once saved as `command_palette`, which is the shortcut's name too.
+        let old_palette_flag = contents.lines().any(|l| l.trim() == "command_palette=true");
+        p.command_palette_enabled = bool("command_palette_enabled", old_palette_flag);
         p.working_directory = values
             .get("working_directory")
             .filter(|v| !v.is_empty())
@@ -374,6 +390,7 @@ impl Preferences {
             ("speech_folder", self.speech_folder.clone()),
             ("quick_card_profile", self.quick_card_profile.clone()),
             ("tub_files", self.tub_files.replace('\n', ";")),
+            ("insert_block_levels", self.insert_block_levels_line()),
             ("send_prefix", self.send_prefix.clone()),
             ("read_prefix", self.read_prefix.clone()),
             ("marked_prefix", self.marked_prefix.clone()),

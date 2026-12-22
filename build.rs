@@ -11,5 +11,6 @@ fn main() {
         .unwrap_or_else(|| "unknown".to_string());
 
     println!("cargo:rustc-env=VIMBATIM_GIT_SHA={sha}");
-    println!("cargo:rerun-if-changed=.git/HEAD");
+    // Unlike HEAD, which only names the branch, this changes with every commit.
+    println!("cargo:rerun-if-changed=.git/logs/HEAD");
 }

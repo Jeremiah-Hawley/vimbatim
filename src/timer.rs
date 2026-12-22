@@ -1051,7 +1051,7 @@ impl Render for Timer {
                             .justify_center()
                             .items_center()
                             .gap(px(space::XS))
-                            .child(div().text_lg().child(prep_display))
+                            .child(div().text_lg().text_color(rgb(p.text)).child(prep_display))
                             .child(self.prep_button(
                                 "prep-start",
                                 "Start",

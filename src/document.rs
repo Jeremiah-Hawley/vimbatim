@@ -20,6 +20,10 @@ pub struct DocumentBuffer {
     pub undo_stack: Vec<Vec<Paragraph>>,
     pub redo_stack: Vec<Vec<Paragraph>>,
     pub last_edit_at: Option<std::time::Instant>,
+    /// The current undo step is typing, which only more typing may join.
+    pub typing: bool,
+    /// The text as saved, once edited, so undoing back to it is not "unsaved". `None` when unknown.
+    pub saved: Option<Vec<Paragraph>>,
     /// Time of the last content change of any kind (typing, undo, AI);
     /// autosave idles on this, not on the undo-coalescing `last_edit_at`.
     pub last_change_at: Option<std::time::Instant>,
@@ -35,6 +39,8 @@ impl DocumentBuffer {
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             last_edit_at: None,
+            typing: false,
+            saved: None,
             last_change_at: None,
         }
     }
@@ -43,6 +49,13 @@ impl DocumentBuffer {
     pub fn mark_changed(&mut self) {
         self.content_version += 1;
         self.last_change_at = Some(std::time::Instant::now());
+    }
+
+    /// Call before changing the text: remembers it if it is what's on disk.
+    pub fn remember_saved(&mut self) {
+        if !self.is_modified {
+            self.saved = Some(self.paragraphs.clone());
+        }
     }
 
     pub fn paragraphs(&self) -> &[Paragraph] {

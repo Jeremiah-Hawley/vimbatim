@@ -451,6 +451,7 @@ pub(crate) fn make_state(
                 vim_jump_back: Vec::new(),
                 vim_jump_forward: Vec::new(),
                 pending_scroll_to_cursor: false,
+                pending_reveal_cursor: false,
                 folded_headings: std::collections::HashSet::new(),
                 folded_para_count: 0,
                 fold_version: 0,
@@ -15458,6 +15459,7 @@ fn undo_is_autosaved() {
     s.preferences.autosave_seconds = 30;
     s.workspace.tabs[0].file_path = Some("/r/a.docx".into());
     s.insert_char('b');
+    s.workspace.tabs[0].document.is_modified = false; // saved
     s.undo();
     let later = std::time::Instant::now() + std::time::Duration::from_secs(60);
     assert_eq!(s.autosave_due(later).len(), 1);
@@ -15913,4 +15915,219 @@ fn a_block_opens_in_its_own_file_with_the_cursor_on_it() {
     let tab = &s.workspace.tabs[s.workspace.active_tab];
     assert_eq!(tab.file_path.as_ref(), Some(&path));
     assert!(tab.document.content()[tab.cursor..].starts_with("Condo good"));
+}
+
+// ── Crashes and undo bugs found by driving the app ──────────────────────
+
+fn bullet(text: &str) -> Paragraph {
+    Paragraph {
+        runs: vec![Run {
+            text: text.into(),
+            ..Run::default()
+        }],
+        list: Some(ListItem {
+            kind: ListKind::BulletSolid,
+            level: 0,
+            marker: None,
+        }),
+        ..Paragraph::default()
+    }
+}
+
+#[test]
+fn test_pasting_lines_onto_an_empty_list_item_keeps_every_line_break() {
+    // The first newline used to end the list instead of splitting, leaving the cursor past the end.
+    for rich in [true, false] {
+        let mut s = make_state_with_paragraphs(vec![bullet("one"), bullet("")], 4);
+        let runs = [Run {
+            text: "\na\nb".into(),
+            ..Run::default()
+        }];
+        if rich {
+            s.insert_str_with_runs("\na\nb", &runs);
+        } else {
+            s.insert_str("\na\nb");
+        }
+        let tab = &s.workspace.tabs[0];
+        assert_eq!(tab.document.content(), "one\n\na\nb");
+        assert_eq!(tab.cursor, tab.document.content().len());
+    }
+}
+
+#[test]
+fn test_vim_visual_operators_on_a_multibyte_character() {
+    for (key, shift, visual) in [(">", true, "v"), ("<", true, "v"), ("d", false, "V")] {
+        let mut s = make_state("“\nnext", 0, None);
+        s.global_vim.vim_enabled = true;
+        s.handle_vim_key("v", visual == "V", Some(visual));
+        s.workspace.tabs[0].selection = Some((0, 3));
+        s.handle_vim_key(key, shift, Some(key));
+        let content = s.workspace.tabs[0].document.content();
+        assert!(content.ends_with("next"), "{key}: {content:?}");
+    }
+}
+
+#[test]
+fn test_alphabetize_leaves_the_cursor_between_characters() {
+    let tag = |t: &str| Paragraph {
+        heading: 4,
+        ..plain_paragraphs(t).remove(0)
+    };
+    let mut s = make_state_with_paragraphs(vec![tag("zb"), tag("aé tag")], 2);
+    s.workspace.tabs[0].selection = Some((9, 2));
+    s.alphabetize_selection();
+    let tab = &s.workspace.tabs[0];
+    assert_eq!(tab.document.content(), "aé tag\nzb");
+    assert!(tab.document.content().is_char_boundary(tab.cursor));
+}
+
+#[test]
+fn test_similar_ranges_survive_formatting_but_not_edits() {
+    let mut s = make_state("x one\nlast é", 0, None);
+    s.select_similar_formatting();
+    let ranges = s.workspace.tabs[0].similar_ranges.clone();
+    assert!(!ranges.is_empty());
+    s.apply_formatting_to_selection(FormatOp::Bold(true));
+    s.apply_emphasis_style();
+    assert_eq!(s.workspace.tabs[0].similar_ranges, ranges);
+    s.insert_str_with_runs("x", &[]);
+    assert!(s.workspace.tabs[0].similar_ranges.is_empty());
+    s.select_similar_formatting();
+    s.undo();
+    assert!(s.workspace.tabs[0].similar_ranges.is_empty());
+}
+
+fn type_text(s: &mut AppState, text: &str) {
+    text.chars().for_each(|c| s.insert_char(c));
+}
+
+#[test]
+fn test_undo_takes_back_fast_typing_a_word_at_a_time() {
+    let mut s = make_state("", 0, None);
+    s.global_vim.vim_enabled = false;
+    type_text(&mut s, "one two\nsix");
+    for want in ["one two\n", "one two", "one ", ""] {
+        s.undo();
+        assert_eq!(s.workspace.tabs[0].document.content(), want);
+    }
+}
+
+#[test]
+fn test_styling_a_line_right_after_typing_it_is_its_own_undo_step() {
+    let mut s = make_state("", 0, None);
+    type_text(&mut s, "Tag");
+    s.apply_card_style(CardStyleKind::Tag);
+    s.undo();
+    let tab = &s.workspace.tabs[0];
+    assert_eq!(tab.document.content(), "Tag");
+    assert_eq!(tab.document.paragraphs()[0].heading, 0);
+}
+
+#[test]
+fn test_vim_insert_keeps_a_whole_fast_insert_in_one_step() {
+    let mut s = make_state("", 0, None);
+    s.global_vim.vim_enabled = true;
+    type_text(&mut s, "one two");
+    s.undo();
+    assert_eq!(s.workspace.tabs[0].document.content(), "");
+}
+
+#[test]
+fn test_undo_and_redo_move_the_cursor_to_the_change() {
+    let mut s = make_state("one\ntwo é\nthree", 8, None);
+    s.insert_str("XX");
+    s.workspace.tabs[0].cursor = 0;
+    s.workspace.tabs[0].pending_reveal_cursor = false;
+    s.undo();
+    assert_eq!(s.workspace.tabs[0].cursor, 8);
+    assert!(s.workspace.tabs[0].pending_reveal_cursor);
+    s.workspace.tabs[0].cursor = 0;
+    s.redo();
+    assert_eq!(s.workspace.tabs[0].cursor, 10);
+    // Formatting changes no text, so the cursor stays put.
+    s.workspace.tabs[0].selection = Some((0, 3));
+    s.apply_formatting_to_selection(FormatOp::Bold(true));
+    s.workspace.tabs[0].cursor = 5;
+    s.undo();
+    assert_eq!(s.workspace.tabs[0].cursor, 5);
+}
+
+#[test]
+fn test_undo_skips_steps_that_changed_nothing() {
+    let mut s = make_state("a", 1, None);
+    s.insert_str("b");
+    s.workspace.tabs[0].document.last_edit_at = None;
+    s.push_undo_snapshot(); // a command that found nothing to change
+    s.undo();
+    assert_eq!(s.workspace.tabs[0].document.content(), "a");
+}
+
+#[test]
+fn test_undoing_back_to_the_saved_text_is_not_unsaved() {
+    let mut s = make_state("a", 1, None);
+    s.insert_str("b");
+    s.undo();
+    assert!(!s.workspace.tabs[0].document.is_modified);
+    s.redo();
+    assert!(s.workspace.tabs[0].document.is_modified);
+    // A tab that was already unsaved has no saved text to get back to.
+    let mut s = make_state("a", 1, None);
+    s.workspace.tabs[0].document.is_modified = true;
+    s.insert_str("b");
+    s.undo();
+    assert!(s.workspace.tabs[0].document.is_modified);
+}
+
+#[test]
+fn test_undoing_past_a_save_is_unsaved_again() {
+    let mut s = make_state("a", 1, None);
+    s.insert_str("b");
+    // What a finished save does.
+    s.workspace.tabs[0].document.is_modified = false;
+    s.undo();
+    assert!(s.workspace.tabs[0].document.is_modified);
+    s.redo();
+    assert!(!s.workspace.tabs[0].document.is_modified);
+}
+
+#[test]
+fn test_vim_put_drops_a_selection_its_text_would_shift() {
+    let mut s = make_state("a é", 0, Some((0, 4)));
+    s.global_vim.registers.insert('"', "x".into());
+    s.vim_paste_register(false);
+    assert_eq!(s.workspace.tabs[0].selection, None);
+}
+
+#[test]
+fn insert_block_lists_only_the_heading_levels_turned_on() {
+    let labels = |s: &AppState, q: &str| -> Vec<String> {
+        let rows = block_rows(s, q).into_iter();
+        rows.map(|r| r.label.trim().to_string()).collect()
+    };
+    let (mut s, _) = block_state("insert_block_levels");
+    let file = |s: &AppState| match block_rows(s, "g/").remove(0).pick {
+        crate::blocks::Pick::Complete(q) => q,
+        other => panic!("{other:?}"),
+    };
+    read_blocks(&mut s);
+    let q = file(&s);
+    assert_eq!(
+        labels(&s, &q),
+        ["Theory", "Condo bad", "Condo good", "Entire file"]
+    );
+
+    s.toggle_insert_block_level(2);
+    let saved = crate::preferences::Preferences::load(&s.settings_path).unwrap();
+    assert_eq!(saved.insert_block_levels, [true, true, false, true]);
+    // The file is cached by now; the setting still applies.
+    read_blocks(&mut s);
+    assert_eq!(labels(&s, &q), ["Theory", "Entire file"]);
+    assert!(!labels(&s, "condo bad").contains(&"Condo bad".to_string()));
+    // What's inserted isn't filtered.
+    assert!(pick_block(&mut s, &format!("{q}theory")));
+    assert!(s.workspace.tabs[0].document.content().contains("Condo bad"));
+
+    s.toggle_insert_block_level(0);
+    read_blocks(&mut s);
+    assert_eq!(block_rows(&s, &q)[0].pick, crate::blocks::Pick::Nothing);
 }

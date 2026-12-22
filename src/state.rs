@@ -219,6 +219,8 @@ pub struct Tab {
     pub vim_jump_forward: Vec<usize>,
     /// Set by Nav jumps; consumed by the editor's next render (Nav has no `TextEditor` handle).
     pub pending_scroll_to_cursor: bool,
+    /// Scroll on next render only if the cursor is off screen (undo, redo, paste).
+    pub pending_reveal_cursor: bool,
     /// Collapsed heading paragraph indices: view state, never saved. ponytail: index-keyed and
     /// cleared when the paragraph count changes unexpectedly; give paragraphs stable ids if folds
     /// need to survive more edits.
@@ -279,7 +281,10 @@ pub fn clamp_split_ratio(ratio: f32) -> f32 {
 impl Tab {
     /// An untouched blank tab, reused when opening a file. Undo back to empty doesn't count.
     pub fn is_blank_new_tab(&self) -> bool {
-        self.file_path.is_none() && self.document.content().is_empty() && !self.document.is_modified
+        self.file_path.is_none()
+            && self.document.content().is_empty()
+            && !self.document.is_modified
+            && self.document.redo_stack.is_empty()
     }
 
     pub fn new_empty(id: TabId) -> Self {
@@ -316,6 +321,7 @@ impl Tab {
             vim_jump_back: Vec::new(),
             vim_jump_forward: Vec::new(),
             pending_scroll_to_cursor: false,
+            pending_reveal_cursor: false,
             folded_headings: std::collections::HashSet::new(),
             folded_para_count: 0,
             fold_version: 0,
@@ -386,6 +392,7 @@ impl Tab {
             vim_jump_back: Vec::new(),
             vim_jump_forward: Vec::new(),
             pending_scroll_to_cursor: false,
+            pending_reveal_cursor: false,
             folded_headings: std::collections::HashSet::new(),
             folded_para_count: 0,
             fold_version: 0,

@@ -943,6 +943,10 @@ impl Keybinds {
                 continue;
             }
             if let Some((key, value)) = line.split_once('=') {
+                // The palette's on/off setting was once saved under its shortcut's name.
+                if key.trim() == "command_palette" && matches!(value.trim(), "true" | "false") {
+                    continue;
+                }
                 values
                     .entry(key.trim())
                     .or_default()
@@ -1589,6 +1593,27 @@ mod tests {
     fn toggle_ai_sidebar_is_unbound_and_rebindable() {
         assert!(KeybindAction::ToggleAiSidebar.default_combo().is_unbound());
         assert_eq!(KeybindAction::ToggleAiSidebar.label(), "Toggle AI Sidebar");
+    }
+
+    #[test]
+    fn the_palette_setting_does_not_unbind_its_shortcut() {
+        let path = std::env::temp_dir().join(format!("vimbatim-palette-{}", std::process::id()));
+        for (conf, enabled) in [
+            ("command_palette=true\n", true),
+            ("command_palette_enabled=true\n", true),
+            (
+                "command_palette=true\ncommand_palette_enabled=false\n",
+                false,
+            ),
+        ] {
+            std::fs::write(&path, conf).unwrap();
+            let action = KeybindAction::CommandPalette;
+            let combos = Keybinds::load(&path).get_all(action);
+            assert_eq!(combos, vec![action.default_combo()], "{conf}");
+            let prefs = crate::preferences::Preferences::load(&path).unwrap();
+            assert_eq!(prefs.command_palette_enabled, enabled, "{conf}");
+        }
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

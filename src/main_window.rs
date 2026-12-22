@@ -146,6 +146,26 @@ impl MainWindow {
         // Each pane needs its own scroll handle, caches and focus.
         let text_editor_secondary =
             cx.new(|cx| TextEditor::for_pane(state.clone(), crate::state::Pane::Secondary, cx));
+        // Dialogs that need an answer keep keys from the document behind them.
+        {
+            let s = state.clone();
+            cx.intercept_keystrokes(move |event, _window, cx| {
+                let st = s.read(cx);
+                let closing = st.ui().pending_close.is_some();
+                if !closing && !st.ui().welcome_visible && st.recovery().pending_entries.is_empty()
+                {
+                    return;
+                }
+                if closing && event.keystroke.key == "escape" {
+                    s.update(cx, |st, cx| {
+                        st.cancel_close();
+                        cx.notify();
+                    });
+                }
+                cx.stop_propagation();
+            })
+            .detach();
+        }
         {
             let s = state.clone();
             cx.intercept_keystrokes(move |event, _window, cx| {

@@ -889,6 +889,7 @@ impl AppState {
         let Some(tab) = self.workspace.tabs.get_mut(self.workspace.active_tab) else {
             return;
         };
+        tab.selection = None;
         if text.ends_with('\n') {
             let insert_at = if before {
                 line_start(&tab.document.content(), tab.cursor)
@@ -1598,7 +1599,8 @@ impl AppState {
         if tab.vim_mode != VimMode::VisualLine && !operator_forces_linewise(operator) {
             return Some((min, max, MotionKind::ExclusiveChar));
         }
-        let last_included = if max > min { max - 1 } else { min };
+        let last_included =
+            clamp_to_char_boundary(&tab.document.content(), max.saturating_sub(1).max(min));
         let start = line_start(&tab.document.content(), min);
         let line_end_pos = line_end(&tab.document.content(), last_included);
         let (start, end) =

@@ -115,7 +115,6 @@ const SPELLCHECK_COLORS: [(&str, u32); 5] = [
     ("magenta", 0xFF00FF),
 ];
 
-/// GPUI has no scroll-to-element, so the sidebar switches panes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SettingsSection {
     Appearance,
@@ -259,6 +258,7 @@ pub const SETTINGS_INDEX: &[(&str, SettingsSection)] = &[
     ("Autosave after idle", SettingsSection::Files),
     ("Reopen Last Session", SettingsSection::Files),
     ("Block files", SettingsSection::Files),
+    ("Insert Block headings", SettingsSection::Files),
     ("Keep versions", SettingsSection::Files),
     ("Auto-open folder", SettingsSection::Files),
     ("Quick Card profile", SettingsSection::Files),
@@ -321,6 +321,9 @@ pub struct SettingsModal {
     section: SettingsSection,
     /// Label of the row a search result jumped to, washed for about a second.
     flash: Option<&'static str>,
+    body_scroll: ScrollHandle,
+    /// Follows the flashed row, to scroll it into view.
+    flash_anchor: ScrollAnchor,
     /// The Quick Card profile box holds a name `quick_cards::valid_name`
     /// rejects; the saved profile is unchanged.
     quick_card_profile_error: bool,
@@ -331,7 +334,10 @@ pub struct SettingsModal {
 
 impl SettingsModal {
     pub fn new(state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
+        let body_scroll = ScrollHandle::new();
         SettingsModal {
+            flash_anchor: ScrollAnchor::for_handle(body_scroll.clone()),
+            body_scroll,
             state,
             focus_handle: cx.focus_handle(),
             capturing: None,
@@ -1201,6 +1207,12 @@ impl SettingsModal {
 
     /// A search result was clicked: clear the search, open its section and
     /// wash its row for about a second.
+    /// Marks `label`'s row as where a search jump to it scrolls.
+    fn jump_target(&self, label: &'static str) -> Stateful<Div> {
+        let anchor = (self.flash == Some(label)).then(|| self.flash_anchor.clone());
+        div().id(label).anchor_scroll(anchor)
+    }
+
     fn jump_to_setting(
         &mut self,
         label: &'static str,
@@ -1212,6 +1224,12 @@ impl SettingsModal {
         self.section = section;
         self.flash = Some(label);
         cx.notify();
+        // The first frame lays the row out, the second scrolls to it.
+        let anchor = self.flash_anchor.clone();
+        window.on_next_frame(move |window, cx| {
+            anchor.scroll_to(window, cx);
+            window.on_next_frame(|window, _| window.refresh());
+        });
         cx.spawn_in(window, async move |this, cx| {
             cx.background_executor()
                 .timer(std::time::Duration::from_millis(1000))

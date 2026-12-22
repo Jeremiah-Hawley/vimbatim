@@ -121,14 +121,14 @@ impl SettingsModal {
         p: crate::theme::Palette,
         on_click: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
     ) -> impl IntoElement {
-        div()
+        self.jump_target(label)
             .flex()
             .flex_row()
             .items_start()
             .justify_between()
             .gap(px(16.0))
-            // ponytail: only toggle rows flash after a search jump; other rows
-            // just open their section. Add a flash to a row builder if missed.
+            // ponytail: only some rows flash after a search jump; the others are
+            // just scrolled to. Add a flash to a row builder if missed.
             .when(self.flash == Some(label), |d| {
                 d.bg(rgb(p.accent_wash)).rounded(px(4.0))
             })
@@ -258,7 +258,7 @@ impl SettingsModal {
                                     div()
                                         .text_xs()
                                         .text_color(rgb(p.text_muted))
-                                        .child("Underline color"),
+                                        .child(self.jump_target("Underline color").child("Underline color")),
                                 )
                                 .child(
                                     div()
@@ -302,7 +302,7 @@ impl SettingsModal {
                 p,
                 cx.listener(|this, _ev, _window, cx| this.toggle_f9_applies_emphasis(cx)),
             ))
-            .child(Self::checkbox(
+            .child(self.checkbox(
                 "paragraph-integrity",
                 "Paragraph integrity",
                 paragraph_integrity,
@@ -314,7 +314,7 @@ impl SettingsModal {
                     });
                 }),
             ))
-            .child(Self::checkbox(
+            .child(self.checkbox(
                 "show-pilcrows",
                 "Show pilcrows",
                 pilcrows,
@@ -365,7 +365,7 @@ impl SettingsModal {
                                 div()
                                     .text_xs()
                                     .text_color(rgb(p.text_muted))
-                                    .child("Replace --- with"),
+                                    .child(self.jump_target("Replace --- with").child("Replace --- with")),
                             )
                             .children(DASH_CHOICES.iter().map(|&(value, label)| {
                                 div()
@@ -483,7 +483,7 @@ impl SettingsModal {
                                     .text_sm()
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(rgb(p.text))
-                                    .child("Spreading rate"),
+                                    .child(self.jump_target("Spreading rate (wpm)").child("Spreading rate")),
                             )
                             .child(
                                 div()
@@ -542,7 +542,7 @@ impl SettingsModal {
             text
         };
         let error = target == WordListTarget::QuickCardProfile && self.quick_card_profile_error;
-        div()
+        self.jump_target(label)
             .flex()
             .flex_col()
             .gap(px(4.0))
@@ -687,7 +687,7 @@ impl SettingsModal {
                             .text_sm()
                             .font_weight(FontWeight::BOLD)
                             .text_color(rgb(p.text))
-                            .child("Ribbon buttons"),
+                            .child(self.jump_target("Ribbon buttons").child("Ribbon buttons")),
                     )
                     .child(
                         div()
@@ -727,7 +727,7 @@ impl SettingsModal {
                     crate::formatting_ribbon::SPEECH_BUTTONS.iter().enumerate().map(
                         |(i, &(label, _, _))| {
                             let shown = !hidden.iter().any(|h| h == label);
-                            Self::checkbox(
+                            self.checkbox(
                                 ElementId::named_usize("ribbon-button-visible", i),
                                 label,
                                 shown,
@@ -769,7 +769,7 @@ impl SettingsModal {
                         div()
                             .text_xs()
                             .text_color(rgb(p.text_muted))
-                            .child("Autosave after idle"),
+                            .child(self.jump_target("Autosave after idle").child("Autosave after idle")),
                     )
                     .children(AUTOSAVE_CHOICES.iter().map(|&(secs, label)| {
                         div()
@@ -815,7 +815,7 @@ impl SettingsModal {
                             .flex()
                             .flex_col()
                             .gap(px(4.0))
-                            .child(div().text_sm().font_weight(FontWeight::BOLD).text_color(rgb(p.text)).child("Keep versions"))
+                            .child(div().text_sm().font_weight(FontWeight::BOLD).text_color(rgb(p.text)).child(self.jump_target("Keep versions").child("Keep versions")))
                             .child(div().text_xs().text_color(rgb(p.text_muted)).max_w(px(400.0)).child("Previous versions kept per file in the app data folder. 0 = keep no versions.")),
                     )
                     .child(Self::stepper("keep-versions-down", "keep-versions-up", keep_versions.to_string(), p, cx, Self::adjust_keep_versions)),
@@ -824,6 +824,7 @@ impl SettingsModal {
             .child(self.render_text_row(WordListTarget::QuickCardProfile, p, cx))
             .child(self.render_block_files(p, cx))
             .child(self.render_word_list_box(WordListTarget::Tub, p, cx))
+            .child(self.render_insert_block_levels(p, cx))
     }
 
     /// The files and folders Insert Block reads: click a name to change it, or remove one.
@@ -965,13 +966,51 @@ impl SettingsModal {
                     .text_sm()
                     .font_weight(FontWeight::BOLD)
                     .text_color(rgb(p.text))
-                    .child("Block files"),
+                    .child(self.jump_target("Block files").child("Block files")),
             )
             .child(div().text_xs().text_color(rgb(p.text_muted)).child(help))
             .children(rows)
             .when_some(self.block_name_error.clone(), |d, error| {
                 d.child(div().text_xs().text_color(rgb(p.accent)).child(error))
             })
+    }
+
+    /// Which heading levels Insert Block lists.
+    fn render_insert_block_levels(
+        &self,
+        p: crate::theme::Palette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let levels = self.state.read(cx).preferences().insert_block_levels;
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .child(
+                self.jump_target("Insert Block headings")
+                    .text_sm()
+                    .text_color(rgb(p.text))
+                    .child("Insert Block headings"),
+            )
+            .child(div().text_xs().text_color(rgb(p.text_muted)).child(
+                "Which headings Insert Block lists. Inserting one still brings everything under it.",
+            ))
+            .child(div().flex().flex_row().gap(px(16.0)).children(
+                crate::blocks::KINDS.into_iter().enumerate().map(|(i, kind)| {
+                    self.checkbox(
+                        ElementId::named_usize("insert-block-level", i),
+                        kind,
+                        levels[i],
+                        p,
+                        cx.listener(move |this, _ev, _window, cx| {
+                            this.state.update(cx, |s, cx| {
+                                s.toggle_insert_block_level(i);
+                                cx.notify();
+                            });
+                        }),
+                    )
+                }),
+            ))
     }
 
     /// One −/+ button of a numeric stepper.
@@ -999,6 +1038,7 @@ impl SettingsModal {
     }
 
     fn checkbox(
+        &self,
         id: impl Into<ElementId>,
         label: &'static str,
         checked: bool,
@@ -1034,7 +1074,12 @@ impl SettingsModal {
                         d.bg(rgb(p.chrome_active)).border_color(rgb(p.border))
                     }),
             )
-            .child(div().text_sm().text_color(rgb(p.text)).child(label))
+            .child(
+                self.jump_target(label)
+                    .text_sm()
+                    .text_color(rgb(p.text))
+                    .child(label),
+            )
     }
 
     fn render_timer_settings(
@@ -1051,7 +1096,12 @@ impl SettingsModal {
                 .flex_row()
                 .items_center()
                 .justify_between()
-                .child(div().text_sm().text_color(rgb(p.text)).child(label))
+                .child(
+                    self.jump_target(label)
+                        .text_sm()
+                        .text_color(rgb(p.text))
+                        .child(label),
+                )
                 .child(
                     div()
                         .flex()
@@ -1145,7 +1195,7 @@ impl SettingsModal {
     ) -> impl IntoElement {
         let (bold, underline, boxed) = emphasis;
         let heading = |text: &'static str| {
-            div()
+            self.jump_target(text)
                 .text_sm()
                 .font_weight(FontWeight::BOLD)
                 .text_color(rgb(p.text))
@@ -1219,7 +1269,7 @@ impl SettingsModal {
                                 .items_center()
                                 .gap(px(6.0))
                                 .child(
-                                    div()
+                                    self.jump_target(label)
                                         .w(px(64.0))
                                         .text_sm()
                                         .text_color(rgb(p.text))
@@ -1439,28 +1489,28 @@ impl SettingsModal {
                             .flex()
                             .flex_row()
                             .gap(px(16.0))
-                            .child(Self::checkbox("emphasis-bold", "Bold", bold, p,
+                            .child(self.checkbox("emphasis-bold", "Bold", bold, p,
                                 cx.listener(move |this, _ev, _window, cx| {
                                     this.state.update(cx, |s, cx| {
                                         s.set_emphasis(!bold, underline, boxed);
                                         cx.notify();
                                     });
                                 })))
-                            .child(Self::checkbox("emphasis-underline", "Underline", underline, p,
+                            .child(self.checkbox("emphasis-underline", "Underline", underline, p,
                                 cx.listener(move |this, _ev, _window, cx| {
                                     this.state.update(cx, |s, cx| {
                                         s.set_emphasis(bold, !underline, boxed);
                                         cx.notify();
                                     });
                                 })))
-                            .child(Self::checkbox("emphasis-box", "Box", boxed, p,
+                            .child(self.checkbox("emphasis-box", "Box", boxed, p,
                                 cx.listener(move |this, _ev, _window, cx| {
                                     this.state.update(cx, |s, cx| {
                                         s.set_emphasis(bold, underline, !boxed);
                                         cx.notify();
                                     });
                                 })))
-                            .child(Self::checkbox("emphasis-change-size", "Change size", emphasis_change_size, p,
+                            .child(self.checkbox("emphasis-change-size", "Change size", emphasis_change_size, p,
                                 cx.listener(move |this, _ev, _window, cx| {
                                     this.state.update(cx, |s, cx| {
                                         s.set_emphasis_change_size(!emphasis_change_size);
@@ -1504,7 +1554,7 @@ impl SettingsModal {
                     .gap(px(8.0))
                     .child(heading("Paste"))
                     .child(note("The ribbon's Para Integrity and Pilcrows buttons drive these same two settings."))
-                    .child(Self::checkbox("paste-condense", "Condense by default", paste_condense, p,
+                    .child(self.checkbox("paste-condense", "Condense by default", paste_condense, p,
                         cx.listener(move |this, _ev, _window, cx| {
                             this.state.update(cx, |s, cx| {
                                 s.set_paste_condense(!paste_condense);
@@ -1515,7 +1565,7 @@ impl SettingsModal {
                     // rather than sitting inert.
                     .when(paste_condense, |d| {
                         d.child(
-                            div().pl(px(22.0)).child(Self::checkbox(
+                            div().pl(px(22.0)).child(self.checkbox(
                                 "paste-condense-pilcrow",
                                 "Mark collapsed newlines with ¶",
                                 paste_condense_pilcrow,
@@ -1565,7 +1615,7 @@ impl SettingsModal {
                                     .text_sm()
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(rgb(p.text))
-                                    .child("Theme"),
+                                    .child(self.jump_target("Theme").child("Theme")),
                             )
                             .when(!theme_preview, |d| {
                                 d.child(
@@ -1671,7 +1721,7 @@ impl SettingsModal {
                                     .text_sm()
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(rgb(p.text))
-                                    .child("Theme Color"),
+                                    .child(self.jump_target("Theme Color").child("Theme Color")),
                             )
                             .child(div().flex().flex_row().gap(px(6.0)).children(
                                 ThemeColorMode::all().iter().map(|mode| {
@@ -1699,7 +1749,7 @@ impl SettingsModal {
                                     .text_sm()
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(rgb(p.text))
-                                    .child("Mode"),
+                                    .child(self.jump_target("Mode").child("Mode")),
                             )
                             .child(div().flex().flex_row().gap(px(6.0)).children(
                                 ThemeMode::all().iter().map(|mode| {
@@ -1731,7 +1781,7 @@ impl SettingsModal {
                             .text_sm()
                             .font_weight(FontWeight::BOLD)
                             .text_color(rgb(p.text))
-                            .child("Custom Theme"),
+                            .child(self.jump_target("Custom Theme").child("Custom Theme")),
                     )
                     .child(
                         div()
@@ -1825,10 +1875,9 @@ impl SettingsModal {
                             .items_center()
                             .gap(px(6.0))
                             .child(
-                                div()
-                                    .text_sm()
-                                    .text_color(rgb(p.text_muted))
-                                    .child("Max text width"),
+                                div().text_sm().text_color(rgb(p.text_muted)).child(
+                                    self.jump_target("Max text width").child("Max text width"),
+                                ),
                             )
                             .children(TEXT_WIDTH_CHOICES.iter().map(|&(w, label)| {
                                 Self::mode_pill(
@@ -1897,7 +1946,7 @@ impl SettingsModal {
                     .text_sm()
                     .font_weight(FontWeight::BOLD)
                     .text_color(rgb(p.text))
-                    .child("Imported Fonts"),
+                    .child(self.jump_target("Imported Fonts").child("Imported Fonts")),
             )
             .child(Self::mode_pill(
                 "add-font".into(),
@@ -2058,6 +2107,7 @@ impl Render for SettingsModal {
             .items_center()
             .justify_center()
             .bg(black().opacity(if theme_preview { 0.0 } else { 0.55 }))
+            .occlude()
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _ev, window, cx| {
@@ -2186,6 +2236,7 @@ impl Render for SettingsModal {
                                     .min_w_0()
                                     .min_h_0()
                                     .overflow_y_scroll()
+                                    .track_scroll(&self.body_scroll)
                                     .when_some(search.as_deref(), |d, q| {
                                         d.child(self.render_search_results(q, p, cx))
                                     })

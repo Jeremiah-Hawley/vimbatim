@@ -600,7 +600,7 @@ impl AppState {
             }
         });
         tab.document.is_modified = true;
-        tab.cursor = tab.cursor.min(tab.document.content().len());
+        tab.cursor = clamp_to_char_boundary(&tab.document.content(), tab.cursor);
         tab.selection = None;
         // The paragraph count changed, so fold indices are stale.
         tab.folded_headings.clear();
@@ -677,7 +677,7 @@ impl AppState {
         if self.move_heading_section_to_end(i).is_some() {
             // Deliberate: Verbatim restores the selection start, not the moved heading.
             let tab = &mut self.workspace.tabs[self.workspace.active_tab];
-            tab.cursor = start.min(tab.document.content().len());
+            tab.cursor = clamp_to_char_boundary(&tab.document.content(), start);
             tab.selection = None;
         }
     }

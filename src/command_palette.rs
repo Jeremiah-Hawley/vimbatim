@@ -333,6 +333,9 @@ pub fn fuzzy_score(query: &str, label: &str) -> Option<i32> {
             .then_some(0);
     }
 
+    // Letters picked out from the middle of a word match nearly anything ("stats" found
+    // "Reset to default styles"), so a scattered match has to begin at the start of a word.
+    let unbroken = lower.windows(q.len()).any(|w| w == q);
     let mut score = 0;
     let mut qi = 0;
     let mut first_match: Option<usize> = None;
@@ -345,11 +348,14 @@ pub fn fuzzy_score(query: &str, label: &str) -> Option<i32> {
         if c != q[qi] {
             continue;
         }
+        // Word start: the first character, or one preceded by a separator.
+        let at_word_start = i == 0 || !l[i - 1].is_alphanumeric();
         if first_match.is_none() {
+            if !unbroken && !at_word_start {
+                continue;
+            }
             first_match = Some(i);
         }
-        // Word start: the first character, or one preceded by a separator.
-        let at_word_start = i == 0 || matches!(l[i - 1], ' ' | '-' | '/' | '(' | ',' | '&');
         if at_word_start {
             score += 12;
         }
@@ -1194,6 +1200,13 @@ mod tests {
                 .map(|c| c.label.as_str()),
             Some("Save")
         );
+    }
+
+    #[test]
+    fn fuzzy_does_not_pick_letters_out_of_the_middle_of_words() {
+        assert!(fuzzy_score("stats", "Reset to default styles").is_none());
+        assert!(fuzzy_score("count", "Word Count").is_some());
+        assert!(fuzzy_score("light", "Highlight").is_some());
     }
 
     #[test]
