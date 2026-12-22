@@ -248,7 +248,7 @@ impl TextEditor {
                         // grid's own pitch, not by a full line of text.
                         let slot_px = real_row_height_px(
                             &self.uniform_list_scroll_handle,
-                            display_to_wrap.len(),
+                            self.list_len.get(),
                             normal_size_px,
                             zoom,
                             line_spacing,

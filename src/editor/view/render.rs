@@ -36,10 +36,16 @@ impl Render for TextEditor {
                 .unwrap_or_default();
             self.scroll_handle.set_offset(restore);
             self.last_seen_active_tab = active_tab_id;
+            if self.pane == Pane::Primary {
+                self.state.update(cx, |s, _| s.forget_read_page());
+            }
         }
-        if self.state.read(cx).ui().read_mode {
-            self.pin_read_mode_page(cx);
-        }
+        let read_page = self
+            .state
+            .read(cx)
+            .ui()
+            .read_mode
+            .then(|| self.pin_read_mode_page(window, cx));
 
         let idx = pane_idx;
         let state = self.state.read(cx);
@@ -343,19 +349,24 @@ impl Render for TextEditor {
             wrap_to_display[wrap_row]
         });
 
-        let list_rows = if read_mode {
+        let list_rows = if let Some(page) = &read_page {
             let slot = row_slot_px(normal_size_px, line_spacing, zoom);
             let pad = if slot > 0.0 {
                 (2.0 * self.scroll_handle.bounds().size.height.as_f32() / slot).ceil() as usize + 1
             } else {
                 0
             };
-            let mut padded = (*display_to_wrap).clone();
+            // Only this page's rows, so nothing of the next one shows half cut off below it.
+            let mut padded: Vec<_> = (0..)
+                .zip(display_to_wrap.iter())
+                .map(|(i, row)| row.filter(|_| page.contains(&i)))
+                .collect();
             padded.resize(padded.len() + pad, None);
             Rc::new(padded)
         } else {
             display_to_wrap.clone()
         };
+        self.list_len.set(list_rows.len());
         let page_label = read_mode.then(|| {
             let ui = self.state.read(cx).ui();
             let page = ui.read_page.unwrap_or(0) + usize::from(self.pane == Pane::Secondary);
@@ -471,7 +482,7 @@ impl Render for TextEditor {
                                 this.cached_or_fresh_row_tables(cx, bounds.size.width.as_f32());
                             let row_height_px = real_row_height_px(
                                 &this.uniform_list_scroll_handle,
-                                display_to_wrap.len(),
+                                this.list_len.get(),
                                 font_size_px,
                                 zoom,
                                 line_spacing,
@@ -563,7 +574,7 @@ impl Render for TextEditor {
                                 this.cached_or_fresh_row_tables(cx, bounds.size.width.as_f32());
                             let row_height_px = real_row_height_px(
                                 &this.uniform_list_scroll_handle,
-                                display_to_wrap.len(),
+                                this.list_len.get(),
                                 font_size_px,
                                 zoom,
                                 line_spacing,
@@ -667,7 +678,7 @@ impl Render for TextEditor {
                             this.cached_or_fresh_row_tables(cx, bounds.size.width.as_f32());
                         let row_height_px = real_row_height_px(
                             &this.uniform_list_scroll_handle,
-                            display_to_wrap.len(),
+                            this.list_len.get(),
                             font_size_px,
                             zoom,
                             line_spacing,
@@ -1082,6 +1093,7 @@ impl Render for TextEditor {
                             normal_size_px,
                             body_font: picture_body_font,
                             palette: p,
+                            page: read_page,
                         })
                         .with_decoration(ScrollbarDecoration {
                             scroll_handle: self.scroll_handle.clone(),

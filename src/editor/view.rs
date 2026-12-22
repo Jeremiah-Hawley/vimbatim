@@ -11,8 +11,8 @@ use crate::document::{FootnoteRef, VertAlign};
 use crate::document_ops::paragraph_run_char_spans;
 use crate::docx_parser::{Paragraph, Run, OBJECT_CHAR};
 use crate::editor::geometry::{
-    caret_anchor_if_visible, caret_anchored_offset, max_scroll_for_display_rows, page_count,
-    page_index_for_offset, page_step, CaretAnchor,
+    caret_anchor_if_visible, caret_anchored_offset, max_scroll_for_display_rows, page_starts,
+    CaretAnchor,
 };
 use crate::editor::layout::{
     build_visual_rows_reusing, column_for_x_in_row, display_line, document_lines, drawing_size_px,
@@ -151,6 +151,8 @@ struct PictureDecoration {
     normal_size_px: f32,
     body_font: SharedString,
     palette: Palette,
+    /// Display rows of the read mode page; pictures on other pages aren't drawn.
+    page: Option<std::ops::Range<usize>>,
 }
 
 impl UniformListDecoration for PictureDecoration {
@@ -176,6 +178,12 @@ impl UniformListDecoration for PictureDecoration {
             let bottom = (placement.content_slot + 1) as f32 * slot;
             let top = bottom - h;
             if bottom < view_top || top > view_bottom {
+                continue;
+            }
+            let on_page = |r: &std::ops::Range<usize>| {
+                placement.content_slot >= r.start && top + 0.5 < r.end as f32 * slot
+            };
+            if !self.page.as_ref().is_none_or(on_page) {
                 continue;
             }
             let (li, row_start, row_end) = self.rows[placement.wrap_row];
@@ -398,6 +406,8 @@ pub struct TextEditor {
     scroll_handle: ScrollHandle,
     /// Its `base_handle` is shared with `scroll_handle`.
     uniform_list_scroll_handle: UniformListScrollHandle,
+    /// Rows in the list GPUI last measured, read mode's blank ones included.
+    list_len: Rc<Cell<usize>>,
     /// Drives continuous scrolling while a click-drag sits near the top/
     /// bottom edge of the viewport — see `auto_scroll::AutoScroller`.
     auto_scroller: AutoScroller,
@@ -489,12 +499,15 @@ impl TextEditor {
         let scroll_handle = uniform_list_scroll_handle.0.borrow().base_handle.clone();
         let auto_scroll_state = state.clone();
         let auto_scroll_list = uniform_list_scroll_handle.clone();
+        let list_len = Rc::new(Cell::new(0));
+        let auto_scroll_list_len = list_len.clone();
         let auto_scroller = AutoScroller::new(
             scroll_handle.clone(),
             Rc::new(move |position, bounds, scroll_y, cx| {
                 extend_auto_scroll_selection(
                     &auto_scroll_state,
                     &auto_scroll_list,
+                    auto_scroll_list_len.get(),
                     position,
                     bounds,
                     scroll_y,
@@ -507,6 +520,7 @@ impl TextEditor {
             focus_handle,
             scroll_handle,
             uniform_list_scroll_handle,
+            list_len,
             auto_scroller,
             macro_at_pending: false,
             row_cache: None,
@@ -577,10 +591,9 @@ impl TextEditor {
         let visual_row = visual_row_for_line_col(&rows, cursor_line, cursor_col);
         let display_row = wrap_to_display[visual_row];
         // `display_row` is the bottom slot of the line; its glyphs paint upward.
-        let item_count = display_to_wrap.len();
         let slot_px = real_row_height_px(
             &self.uniform_list_scroll_handle,
-            item_count,
+            self.list_len.get(),
             normal_size_px,
             zoom,
             line_spacing,
@@ -690,74 +703,83 @@ impl TextEditor {
         (rows, Rc::new(display_to_wrap), Rc::new(wrap_to_display))
     }
 
-    /// Centers the cursor's line, so a Nav jump to a visible line still moves.
-    fn pin_read_mode_page(&mut self, cx: &mut Context<Self>) {
-        let (zoom, size, spacing) = {
-            let st = self.state.read(cx);
-            (
-                st.zoom(),
-                st.effective_normal_size_half_points() as f32 / 2.0,
-                st.preferences().line_spacing,
-            )
-        };
-        let bounds = self.scroll_handle.bounds();
+    /// The list's bounds and row height as last laid out, which pages are computed from.
+    fn page_layout(&self, cx: &Context<Self>) -> (Bounds<Pixels>, f32) {
+        let st = self.state.read(cx);
+        let slot = real_row_height_px(
+            &self.uniform_list_scroll_handle,
+            self.list_len.get(),
+            st.effective_normal_size_half_points() as f32 / 2.0,
+            st.zoom(),
+            st.preferences().line_spacing,
+        );
+        (self.scroll_handle.bounds(), slot)
+    }
+
+    /// Scrolls to this pane's read mode page and returns its display rows. Both panes work the
+    /// pages out from the same wrap, so the right one starts where the left one ends.
+    fn pin_read_mode_page(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> std::ops::Range<usize> {
+        let layout = self.page_layout(cx);
+        // That was the last frame's layout: page again if this frame's turns out different.
+        cx.on_next_frame(window, move |this, _, cx| {
+            if this.page_layout(cx) != layout {
+                cx.notify();
+            }
+        });
+        let (bounds, slot) = layout;
         let viewport_h = bounds.size.height.as_f32() - 2.0 * CONTENT_PADDING_PX;
-        if viewport_h <= 0.0 {
-            return;
+        if viewport_h <= 0.0 || slot <= 0.0 {
+            return 0..0;
         }
         let max_px = self.state.read(cx).preferences().max_text_width_px;
         let width = text_bounds(bounds, max_px).1.size.width.as_f32();
         let (wrap_rows, rows, _) = self.cached_or_fresh_row_tables(cx, width);
-        let slot = real_row_height_px(
-            &self.uniform_list_scroll_handle,
-            rows.len(),
-            size,
-            zoom,
-            spacing,
-        );
-        if slot <= 0.0 {
-            return;
-        }
+        let pages = page_starts(&rows, (viewport_h / slot) as usize);
         let offset = self.scroll_handle.offset();
         let left = if self.pane == Pane::Primary {
-            let count = page_count(rows.len() as f32 * slot, viewport_h, slot);
-            let here = page_index_for_offset(offset.y.as_f32(), viewport_h, slot);
-            // Each page's top as a byte offset, so a read-mode marker lands on the page shown.
-            let per_page = (page_step(viewport_h, slot) / slot).round() as usize;
-            let starts: Vec<usize> = {
+            let top_row = ((0.5 - offset.y.as_f32()) / slot).max(0.0) as usize;
+            // Pages as byte offsets, so markers and relayouts can find the text shown.
+            let (scroll_top, starts) = {
                 let st = self.state.read(cx);
                 let index = st
                     .pane_tab_index(self.pane)
                     .and_then(|i| st.workspace().tabs.get(i))
                     .map(|t| t.document.plain_text_index());
-                (0..count)
-                    .filter_map(|p| {
-                        let index = index.as_ref()?;
-                        let w = nearest_wrap_row_for_display_row(&rows, p * per_page);
-                        let &(li, start, _) = wrap_rows.get(w)?;
-                        let ls = *index.paragraph_starts.get(li)?;
-                        let line = &index.text[ls..];
-                        Some(
-                            ls + line
-                                .char_indices()
-                                .nth(start)
-                                .map_or(line.len(), |(b, _)| b),
-                        )
-                    })
-                    .collect()
+                let byte_at = |row: usize| {
+                    let index = index.as_ref()?;
+                    let row = row.min(rows.len().checked_sub(1)?);
+                    let w = nearest_wrap_row_for_display_row(&rows, row);
+                    let &(li, start, _) = wrap_rows.get(w)?;
+                    let ls = *index.paragraph_starts.get(li)?;
+                    let line = &index.text[ls..];
+                    Some(
+                        ls + line
+                            .char_indices()
+                            .nth(start)
+                            .map_or(line.len(), |(b, _)| b),
+                    )
+                };
+                let starts: Vec<usize> = pages.iter().filter_map(|&row| byte_at(row)).collect();
+                (byte_at(top_row).unwrap_or(0), starts)
             };
             self.state
-                .update(cx, |s, _| s.sync_read_page(here, count, starts))
+                .update(cx, |s, _| s.sync_read_page(scroll_top, starts))
         } else {
             self.state.read(cx).ui().read_page.unwrap_or(0)
         };
         let page = left + usize::from(self.pane == Pane::Secondary);
-        self.scroll_handle.set_offset(point(
-            offset.x,
-            px(-(page as f32 * page_step(viewport_h, slot))),
-        ));
+        let start = pages.get(page).copied().unwrap_or(rows.len());
+        let end = pages.get(page + 1).copied().unwrap_or(rows.len());
+        self.scroll_handle
+            .set_offset(point(offset.x, px(-(start as f32 * slot))));
+        start..end
     }
 
+    /// Centers the cursor's line, so a Nav jump to a visible line still moves.
     fn scroll_to_cursor_centered(&self, cx: &Context<Self>) {
         let Some((cursor_top, viewport_h, max_y, offset_x, zoom, normal_size_px, line_spacing)) =
             self.cursor_scroll_geometry(cx)
@@ -1829,6 +1851,7 @@ fn visual_row_step(
 fn extend_auto_scroll_selection(
     state: &Entity<AppState>,
     list_handle: &UniformListScrollHandle,
+    list_len: usize,
     position: Point<Pixels>,
     bounds: Bounds<Pixels>,
     scroll_y: f32,
@@ -1880,13 +1903,7 @@ fn extend_auto_scroll_selection(
         line_spacing,
         wrap_key.wrap_width_px,
     );
-    let row_height_px = real_row_height_px(
-        list_handle,
-        display_to_wrap.len(),
-        font_size_px,
-        zoom,
-        line_spacing,
-    );
+    let row_height_px = real_row_height_px(list_handle, list_len, font_size_px, zoom, line_spacing);
     let (line, col) = line_col_from_mouse_position(
         position,
         bounds,

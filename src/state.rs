@@ -605,6 +605,8 @@ pub struct UiState {
     pub sidebar_before_read_mode: bool,
     /// Read mode's left-hand page (0-based); the right pane shows the next one.
     pub read_page: Option<usize>,
+    /// Byte offset of the reader's place. Only turning the page moves it; zooming doesn't.
+    pub read_top: usize,
     /// Pages in the document at the current pane size and zoom.
     pub read_page_count: usize,
     /// Byte offset at the top of each read-mode page, from the last layout.
@@ -654,6 +656,7 @@ impl Default for UiState {
             read_mode: false,
             sidebar_before_read_mode: true,
             read_page: None,
+            read_top: 0,
             read_page_count: 1,
             read_page_starts: Vec::new(),
             invisibility_mode: false,

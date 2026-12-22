@@ -14,9 +14,7 @@ use super::{
     SCROLLBAR_IDLE_OPACITY, SCROLLBAR_MIN_THUMB_PX, SERIF_CHAR_ADVANCE_RATIO,
 };
 use crate::docx_parser::{Alignment, ListItem, ListKind, Paragraph, Run};
-use crate::editor::geometry::{
-    caret_anchor_if_visible, caret_anchored_offset, page_count, page_index_for_offset, page_step,
-};
+use crate::editor::geometry::{caret_anchor_if_visible, caret_anchored_offset, page_starts};
 use crate::editor::layout::build_visual_rows;
 use crate::editor::layout::wrap_line_into_rows;
 use crate::editor::style::effective_char_advance_ratio;
@@ -1679,30 +1677,34 @@ fn test_hidden_rows_get_no_display_slot() {
 
 // ── read mode pagination ─────────────────────────────────────────────────
 #[test]
-fn test_page_step_is_whole_rows_and_at_least_one() {
-    assert_eq!(page_step(100.0, 24.0), 96.0);
-    assert_eq!(page_step(10.0, 24.0), 24.0);
+fn read_pages_cover_every_row_once_and_never_split_a_line() {
+    // Lines 1 to 9 slots tall: blank slots, then the text.
+    let mut rows = Vec::new();
+    for line in 0..200usize {
+        rows.extend(vec![None; (line * 7) % 9]);
+        rows.push(Some(line));
+    }
+    for per_page in [9, 10, 23, 64, 5000] {
+        let starts = page_starts(&rows, per_page);
+        assert_eq!(starts[0], 0);
+        let ends = starts[1..].iter().copied().chain([rows.len()]);
+        for (&start, end) in starts.iter().zip(ends) {
+            assert!(start < end && end - start <= per_page, "{per_page}");
+            assert!(rows[end - 1].is_some(), "a page ended inside a line");
+        }
+    }
 }
 #[test]
-fn test_page_count_includes_short_last_page() {
-    assert_eq!(page_count(1000.0, 100.0, 24.0), 11);
-}
-#[test]
-fn test_page_count_exact_multiple_has_no_phantom_page() {
-    assert_eq!(page_count(192.0, 100.0, 24.0), 2);
-    assert_eq!(page_count(192.0001, 100.0, 24.0), 2);
-}
-#[test]
-fn test_page_count_short_or_empty_document_is_one_page() {
-    assert_eq!(page_count(50.0, 100.0, 24.0), 1);
-    assert_eq!(page_count(0.0, 100.0, 24.0), 1);
-}
-#[test]
-fn test_page_index_for_offset() {
-    assert_eq!(page_index_for_offset(0.0, 100.0, 24.0), 0);
-    assert_eq!(page_index_for_offset(-50.0, 100.0, 24.0), 0);
-    assert_eq!(page_index_for_offset(-146.0, 100.0, 24.0), 1);
-    assert_eq!(page_index_for_offset(-191.9999, 100.0, 24.0), 2);
+fn a_line_taller_than_a_page_is_split_and_short_documents_are_one_page() {
+    let mut rows = vec![Some(0)];
+    rows.extend([None; 24]);
+    rows.push(Some(1));
+    // The tall line starts its own page, then fills pages to its end.
+    assert_eq!(page_starts(&rows, 10), [0, 1, 11, 21]);
+    assert_eq!(page_starts(&rows, 0).len(), rows.len());
+    assert_eq!(page_starts(&[Some(0)], 10), [0]);
+    assert_eq!(page_starts(&[], 10), [0]);
+    assert_eq!(page_starts(&[Some(0); 20], 10), [0, 10]);
 }
 
 // ── spell cache ──────────────────────────────────────────────────────────

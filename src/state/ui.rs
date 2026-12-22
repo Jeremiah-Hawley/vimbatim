@@ -594,6 +594,11 @@ impl AppState {
             current.saturating_sub(1)
         };
         self.ui.read_page = Some(next);
+        if next != current {
+            if let Some(&top) = self.ui.read_page_starts.get(next) {
+                self.ui.read_top = top;
+            }
+        }
         next != current
     }
 
@@ -615,20 +620,21 @@ impl AppState {
         }
     }
 
-    /// Places an uninitialized spread at the current scroll page and clamps it after relayout.
-    pub(crate) fn sync_read_page(
-        &mut self,
-        page_at_scroll: usize,
-        count: usize,
-        starts: Vec<usize>,
-    ) -> usize {
-        self.ui.read_page_count = count.max(1);
+    /// Another tab is showing: its page comes from its own scroll position.
+    pub(crate) fn forget_read_page(&mut self) {
+        self.ui.read_page = None;
+    }
+
+    /// Takes the byte each page now starts at and returns the left page: the one holding the
+    /// reader's place, or `scroll_top` if they have no place yet.
+    pub(crate) fn sync_read_page(&mut self, scroll_top: usize, starts: Vec<usize>) -> usize {
+        if self.ui.read_page.is_none() {
+            self.ui.read_top = scroll_top;
+        }
+        let page = starts.partition_point(|&start| start <= self.ui.read_top);
+        self.ui.read_page_count = starts.len().max(1);
         self.ui.read_page_starts = starts;
-        let page = self
-            .ui
-            .read_page
-            .unwrap_or(page_at_scroll)
-            .min(self.max_read_page());
+        let page = page.saturating_sub(1).min(self.max_read_page());
         self.ui.read_page = Some(page);
         page
     }

@@ -15619,6 +15619,27 @@ fn a_marker_on_a_block_leaves_its_cards_markers_alone() {
 }
 
 #[test]
+fn read_mode_keeps_its_place_when_the_pages_change() {
+    let mut s = make_state("text", 0, None);
+    s.toggle_read_mode();
+    let pages = |n: usize, size: usize| (0..n).map(|p| p * size).collect::<Vec<_>>();
+    assert_eq!(s.sync_read_page(350, pages(9, 100)), 3);
+    assert!(s.read_mode_page(true)); // page 4, byte 400
+                                     // Zooming in and back out returns to the same page, whatever came between.
+    for size in [70, 50, 30, 130] {
+        let page = s.sync_read_page(0, pages(2000 / size, size));
+        assert_eq!(page, 400 / size);
+    }
+    assert_eq!(s.sync_read_page(0, pages(9, 100)), 4);
+    // Another tab starts from its own scroll position.
+    s.forget_read_page();
+    assert_eq!(s.sync_read_page(120, pages(9, 100)), 1);
+    // The last page stays on the right, and an empty document has one page.
+    assert_eq!(s.sync_read_page(0, pages(2, 100)), 0);
+    assert_eq!(s.sync_read_page(0, vec![]), 0);
+}
+
+#[test]
 fn read_mode_marker_lands_on_the_visible_page_not_the_old_cursor() {
     let paras = vec![
         tag_para("T1"),

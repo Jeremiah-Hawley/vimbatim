@@ -1600,13 +1600,13 @@ impl MainWindow {
 }
 
 impl Render for MainWindow {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // Lays out tab bar, ribbon, sidebar and editor, plus overlays.
         let pending_keybinds = self
             .state
             .update(cx, |state, _| state.take_pending_keybinds());
         for action in pending_keybinds {
-            _window.dispatch_action(crate::keybinds::action_for(action), cx);
+            window.dispatch_action(crate::keybinds::action_for(action), cx);
         }
         let ai_visible = {
             let ai = self.ai_store.read(cx);
@@ -1615,6 +1615,12 @@ impl Render for MainWindow {
         let ai_resize_store = self.ai_store.clone();
         let sidebar_visible = self.state.read(cx).ui().sidebar_visible;
         let read_mode = self.state.read(cx).ui().read_mode;
+        // Read mode's two pages must be equally wide, in whole device pixels: any difference wraps
+        // lines differently, and text goes missing between them.
+        let page_w = read_mode.then(|| {
+            let scale = window.scale_factor();
+            px((window.viewport_size().width.as_f32() * scale / 2.0).floor() / scale)
+        });
         let settings_visible = self.state.read(cx).ui().settings_visible;
         let pending_close = self.state.read(cx).ui().pending_close;
         let font_import_modal_open = self.state.read(cx).ui().font_import_modal_open;
@@ -1661,7 +1667,7 @@ impl Render for MainWindow {
         let split_state = self.state.clone();
         let ai_split_store = self.ai_store.clone();
         let drag_end_state = self.state.clone();
-        let window_width = _window.viewport_size().width.as_f32();
+        let window_width = window.viewport_size().width.as_f32();
         div()
             // Closes the file context menu; the root also ends a divider drag so the flag can't
             // stick.
@@ -1827,8 +1833,12 @@ impl Render for MainWindow {
                             .child(
                                 div()
                                     .flex()
-                                    .flex_grow(if split_view { split_ratio } else { 1.0 })
-                                    .flex_basis(px(0.0))
+                                    .map(|d| match page_w {
+                                        Some(w) => d.flex_none().w(w),
+                                        None => d
+                                            .flex_grow(if split_view { split_ratio } else { 1.0 })
+                                            .flex_basis(px(0.0)),
+                                    })
                                     .min_w_0()
                                     .min_h_0()
                                     .child(self.text_editor.clone()),
@@ -1855,14 +1865,27 @@ impl Render for MainWindow {
                                 .child(
                                     div()
                                         .flex()
-                                        .flex_grow(if read_mode { 1.0 } else { 1.0 - split_ratio })
-                                        .when(read_mode, |d| {
-                                            d.border_l_1().border_color(rgb(p.border))
+                                        .map(|d| match page_w {
+                                            Some(w) => d.flex_none().w(w),
+                                            None => {
+                                                d.flex_grow(1.0 - split_ratio).flex_basis(px(0.0))
+                                            }
                                         })
-                                        .flex_basis(px(0.0))
                                         .min_w_0()
                                         .min_h_0()
                                         .child(self.text_editor_secondary.clone()),
+                                )
+                            })
+                            // Drawn over the pages: a border would make one of them narrower.
+                            .when_some(page_w, |d, w| {
+                                d.child(
+                                    div()
+                                        .absolute()
+                                        .top_0()
+                                        .bottom_0()
+                                        .left(w)
+                                        .w(px(1.0))
+                                        .bg(rgb(p.border)),
                                 )
                             })
                             .when(find_bar_visible, |d| {

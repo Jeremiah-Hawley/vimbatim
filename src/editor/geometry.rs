@@ -37,21 +37,21 @@ pub(crate) fn max_scroll_for_display_rows(
 }
 
 // ── Read mode pagination ──────────────────────────────────────────────────
-/// One page's scroll distance in whole rows, with at least one row per page.
-pub(crate) fn page_step(viewport_h: f32, slot_px: f32) -> f32 {
-    (viewport_h / slot_px).floor().max(1.0) * slot_px
-}
-
-/// Pages needed to show content, always at least one.
-pub(crate) fn page_count(content_h: f32, viewport_h: f32, slot_px: f32) -> usize {
-    let step = page_step(viewport_h, slot_px);
-    (((content_h - 0.5).max(0.0) / step).ceil() as usize).max(1)
-}
-
-/// Page whose top is at or just above the given negative scroll offset.
-pub(crate) fn page_index_for_offset(offset_y: f32, viewport_h: f32, slot_px: f32) -> usize {
-    let step = page_step(viewport_h, slot_px);
-    ((-offset_y + 0.5) / step).floor().max(0.0) as usize
+/// The display row each page starts at. A page holds at most `per_page` rows and never ends inside
+/// a line (blank slots, then its text), unless that line is taller than a whole page.
+pub(crate) fn page_starts(display_rows: &[Option<usize>], per_page: usize) -> Vec<usize> {
+    let per_page = per_page.max(1);
+    let mut starts = vec![0];
+    let mut start = 0;
+    while start + per_page < display_rows.len() {
+        let full = start + per_page;
+        let line_end = (start + 1..=full)
+            .rev()
+            .find(|&end| display_rows[end - 1].is_some());
+        start = line_end.unwrap_or(full);
+        starts.push(start);
+    }
+    starts
 }
 
 // ── Caret anchoring across relayout ───────────────────────────────────────
