@@ -35,6 +35,9 @@ pub fn send_doc(p: &[Paragraph]) -> Vec<Paragraph> {
 pub fn read_doc(p: &[Paragraph], cite_size: u16) -> Vec<Paragraph> {
     p.iter()
         .filter_map(|q| {
+            if q.table.is_some() {
+                return Some(q.clone()); // saved as it was, so shown as it was
+            }
             let runs: Vec<Run> = q
                 .runs
                 .iter()
@@ -42,7 +45,7 @@ pub fn read_doc(p: &[Paragraph], cite_size: u16) -> Vec<Paragraph> {
                     !crate::editor::style::run_is_hidden(
                         true,
                         q.heading,
-                        r.highlight,
+                        crate::editor::style::always_read(r),
                         r.bold,
                         r.size,
                         cite_size,
@@ -58,11 +61,7 @@ pub fn read_doc(p: &[Paragraph], cite_size: u16) -> Vec<Paragraph> {
             } else {
                 runs
             };
-            Some(Paragraph {
-                runs,
-                unsupported_xml: None,
-                ..q.clone()
-            })
+            Some(Paragraph { runs, ..q.clone() })
         })
         .collect()
 }
@@ -137,9 +136,7 @@ pub fn speech_file_name(info: &str, now: &jiff::civil::DateTime) -> String {
     }
 }
 
-/// Cite request for one card body (the paragraphs after its tag). `None` when
-/// the body is 50 words or fewer; otherwise the cite, the first and last 15
-/// words, joined by an `AND` paragraph, with highlighting cleared.
+/// `None` for bodies of 50 words or fewer; else cite plus first and last 15 words.
 pub fn cite_request(card_body: &[Paragraph]) -> Option<Vec<Paragraph>> {
     let cite_at = card_body
         .iter()
@@ -300,6 +297,11 @@ mod tests {
         assert_eq!(out.len(), 2); // the plain body paragraph is dropped
         assert_eq!(out[1].runs.len(), 1);
         assert_eq!(out[1].runs[0].text, "a");
+
+        // A run marked as a cite stays even when it doesn't match the cite size.
+        let mut cite = para("Smith 24");
+        cite.runs[0].style = Some(CardStyle::Cite);
+        assert_eq!(read_doc(&[cite], 26).len(), 1);
     }
 
     #[test]

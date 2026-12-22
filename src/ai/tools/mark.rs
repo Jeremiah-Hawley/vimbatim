@@ -1,6 +1,4 @@
-//! `mark_card`: underline, emphasise and highlight card text in one call, and
-//! answer with only what a listener would hear, so the card body never has to
-//! be read back.
+//! `mark_card`: underline, emphasise and highlight card text in one call.
 use super::{str_arg, usize_arg, AiTool, EditPreview};
 use crate::{
     ai::doc_text::{self, DocRef},
@@ -10,9 +8,7 @@ use crate::{
 };
 use serde_json::{json, Value};
 
-/// Straightens quotes, dashes and non-breaking spaces, which models often
-/// retype as ASCII. The second value maps each byte of the result (and its
-/// end) back to a byte offset in `text`.
+/// Straightens quotes/dashes/nbsp; also returns a byte map back into `text`.
 pub(crate) fn fold(text: &str) -> (String, Vec<usize>) {
     let (mut out, mut map) = (String::new(), Vec::new());
     for (i, c) in text.char_indices() {

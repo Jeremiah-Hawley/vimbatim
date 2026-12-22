@@ -27,19 +27,20 @@ use crate::keybinds::{
     CopyRichTextAction, CreateReferenceAction, CutAction, DeleteHeadingAction, DeleteTagsAction,
     DropMarkerAction, EmphasisAction, EmphasizeAcronymAction, ExpandQuickCardAction,
     ExtractCardAction, ExtractUndertagAction, FindAction, FindReplaceAction, HatAction,
-    HighlightAcronymAction, HighlightAction, HighlightUnderlinedAction, InsertPictureAction,
-    ItalicAction, LockHighlightingAction, ManageQuickCardsAction, MarkSpeechDocAction,
-    MoveSectionToBottomAction, NewFileAction, NewSpeechDocAction, NewTabAction, NextBlockAction,
-    NextHatAction, NextHeadingAction, NextPocketAction, NextTabAction, NextTagAction,
-    NumberTagsAction, OpenFileAction, OpenFolderAction, OpenShareRoomAction, OpenStatsAction,
-    PasteAction, PasteCondenseAction, PasteSmartAction, PasteWithoutFormattingAction, PocketAction,
-    PopOutTimerAction, PrevBlockAction, PrevHatAction, PrevHeadingAction, PrevPocketAction,
-    PrevTabAction, PrevTagAction, ReadModeKey, RecoverPreviousVersionAction, RedoAction,
-    RefreshFileTreeAction, RegrowAction, ReopenClosedTabAction, RepairParagraphIntegrityAction,
-    SaveAction, SaveAsAction, SaveMarkedCardsAction, SaveReadDocAction, SaveSendDocAction,
-    SelectAllAction, SelectSimilarFormattingAction, SendToDropzoneAction, SendToSpeechAction,
-    SendToSpeechEndAction, ShowRecentMessagesAction, ShrinkAction, ShrinkAllAction,
-    ShrinkPilcrowsAction, SmartShrinkAction, StartTimerAction, SubscriptAction, SuperscriptAction,
+    HighlightAcronymAction, HighlightAction, HighlightUnderlinedAction, InsertBlockAction,
+    InsertPictureAction, ItalicAction, LockHighlightingAction, ManageQuickCardsAction,
+    MarkSpeechDocAction, MoveSectionToBottomAction, NewFileAction, NewSpeechDocAction,
+    NewTabAction, NextBlockAction, NextHatAction, NextHeadingAction, NextPocketAction,
+    NextTabAction, NextTagAction, NumberTagsAction, OpenFileAction, OpenFolderAction,
+    OpenShareRoomAction, OpenStatsAction, PasteAction, PasteCondenseAction, PasteSmartAction,
+    PasteWithoutFormattingAction, PocketAction, PopOutTimerAction, PrevBlockAction, PrevHatAction,
+    PrevHeadingAction, PrevPocketAction, PrevTabAction, PrevTagAction, ReadModeKey,
+    RecoverPreviousVersionAction, RedoAction, RefreshFileTreeAction, RegrowAction,
+    ReopenClosedTabAction, RepairParagraphIntegrityAction, SaveAction, SaveAsAction,
+    SaveMarkedCardsAction, SaveReadDocAction, SaveSendDocAction, SelectAllAction,
+    SelectSimilarFormattingAction, SendToDropzoneAction, SendToSpeechAction, SendToSpeechEndAction,
+    ShowRecentMessagesAction, ShrinkAction, ShrinkAllAction, ShrinkPilcrowsAction,
+    SmartShrinkAction, StartTimerAction, SubscriptAction, SuperscriptAction,
     SwitchActivePaneAction, TagAction, TogglePaintbrushAction, ToggleReadModeAction,
     ToggleSettingsAction, ToggleShowFormattingAction, ToggleSidebarAction, ToggleSidebarModeAction,
     ToggleUnderlineModeAction, UnderlineAcronymAction, UnderlineAction, UnderlineKeyAction,
@@ -54,13 +55,7 @@ use crate::text_editor::TextEditor;
 use crate::timer::Timer;
 use crate::word_count::WordCount;
 
-/// Carried by the split-view divider's drag, and picked up by this window's
-/// `on_drag_move` handler.
-///
-/// A distinct type rather than a flag on the sidebar's payload: GPUI
-/// discriminates `on_drag_move` listeners *by payload type*, which is the whole
-/// reason `SidebarResizePayload` is its own struct. Two drags, two types, no
-/// interference.
+/// A separate type: GPUI routes `on_drag_move` by payload type.
 #[derive(Clone)]
 pub struct SplitResizePayload;
 
@@ -70,24 +65,8 @@ impl Render for SplitResizePayload {
     }
 }
 
-/// The root view of the application window.
-///
-/// Owns all child views and the shared `AppState` model, and composes the
-/// full layout. Every configurable, non-vim keybind action (`src/keybinds.rs`)
-/// is handled by a closure registered via `App::on_action` in `new()` below
-/// — deliberately *not* `.on_action(cx.listener(...))` on a div in
-/// `render()`, which was the original approach and turned out to be broken:
-/// that form only fires when the specific div it's attached to is on the
-/// *currently focused* dispatch path (computed from `Window.focus`), so
-/// e.g. Ctrl+, silently did nothing unless the text editor specifically had
-/// focus — clicking the sidebar, the ribbon, or nothing at all left no
-/// path to this view's div at all. `App::on_action` is registered globally
-/// (`App.global_action_listeners`) and fires for a matching action
-/// regardless of `dispatch_path`/focus entirely (confirmed against GPUI's
-/// own `Window::dispatch_action_on_node_inner` — its "Bubble phase for
-/// global actions" block never reads `dispatch_path`), which is what these
-/// need: they're meant to work everywhere in the app, not just inside one
-/// specific view.
+/// The root view. Keybind actions use `App::on_action` (global): element `.on_action` only fires on
+/// the focused path.
 pub struct MainWindow {
     pub state: Entity<AppState>,
     tab_bar: Entity<TabBar>,
@@ -152,15 +131,6 @@ pub(crate) fn spawn_copy_save(
 
 impl MainWindow {
     pub fn new(cx: &mut Context<Self>) -> Self {
-        /*
-         * Constructs the MainWindow and all child views. A single shared AppState entity
-         * is created here and passed (cloned as a handle) to every child view so they
-         * all read/write the same state without explicit message-passing.
-         *
-         * Global keybind action handlers are also registered here, once, via
-         * `cx.on_action` (see the struct's doc comment for why) — each
-         * closure captures its own clone of `state`.
-         */
         let state = cx.new(|_cx| {
             let mut s = AppState::new();
             if s.preferences().reopen_last_session {
@@ -173,9 +143,7 @@ impl MainWindow {
         let app_toolbar = cx.new(|_cx| AppToolbar::new(state.clone()));
         let formatting_ribbon = cx.new(|cx| FormattingRibbon::new(state.clone(), cx));
         let text_editor = cx.new(|cx| TextEditor::new(state.clone(), cx));
-        // Constructed always, mounted only while the split is open. Each pane
-        // needs its own scroll handle, row cache, spell cache and focus handle
-        // — sharing one editor would make the panes fight over all four.
+        // Each pane needs its own scroll handle, caches and focus.
         let text_editor_secondary =
             cx.new(|cx| TextEditor::for_pane(state.clone(), crate::state::Pane::Secondary, cx));
         {
@@ -221,32 +189,15 @@ impl MainWindow {
         let recovery_prompt = cx.new(|_cx| RecoveryPrompt::new(state.clone()));
         let word_count = cx.new(|_cx| WordCount::new(state.clone()));
 
-        // ── Crash-recovery snapshots ────────────────────────────────────
-        // One task for the whole app, not one per tab: it wakes on a fixed
-        // 1s tick and asks each tab whether it is due, using that tab's own
-        // interval (derived from what its last snapshot actually cost). So
-        // a cheap tab and an expensive one in the same window snapshot at
-        // 3s and 30s off the same tick.
-        //
-        // The write itself runs on the background executor so a slow zip
-        // never blocks the tick, and never blocks the UI thread.
-        //
-        // Held as a *weak* handle: this task must not be the thing keeping
-        // AppState alive. When the window (and with it `state`) is dropped,
-        // `read_with`/`update` start returning `Err` and the loop exits
-        // instead of spinning forever on a dead entity.
+        // ── Crash-recovery snapshots: one task ticks every 1s and asks each tab if it is due. Weak
+        // handle, so it doesn't keep AppState alive ──
         let snapshot_state = state.downgrade();
         cx.spawn(async move |_this, cx| {
             let mut tick = 0u32;
             loop {
                 cx.background_executor().timer(Duration::from_secs(1)).await;
 
-                // Collect the work under one short read, then release it
-                // before doing any (potentially slow) I/O. Keyed by the
-                // tab's stable `id` rather than its index into `tabs`: a tab
-                // can close while an earlier entry in this same batch is
-                // being written (each write below is awaited in turn), which
-                // would shift every later index — the id is immune to that.
+                // Collect under a short read; key by tab id since indices shift during the awaits.
                 let due: Vec<(
                     TabId,
                     u64,
@@ -307,9 +258,7 @@ impl MainWindow {
                     });
                 }
 
-                // Keep the panic hook's view of the dirty tabs current. Cheap
-                // relative to the snapshot writes below, and it must be fresh
-                // at the instant of a panic, which we cannot predict.
+                // Keep the panic hook's dirty-tab mirror fresh.
                 if let Ok(mirror) = snapshot_state.read_with(cx, |s, _| s.dirty_tab_snapshots()) {
                     if let Some(slot) = crate::recovery::PANIC_SNAPSHOT.get() {
                         if let Ok(mut guard) = slot.lock() {
@@ -334,9 +283,7 @@ impl MainWindow {
                 }
 
                 for (tab_id, version, paragraphs, origin, path, title, doc_style) in due {
-                    // `version` is the content_version captured above, before
-                    // the write — not re-read afterwards, or an edit landing
-                    // mid-write would be silently marked as snapshotted.
+                    // `version` was captured before the write.
                     let cost = cx
                         .background_executor()
                         .spawn(async move {
@@ -351,10 +298,7 @@ impl MainWindow {
                         })
                         .await;
 
-                    // Only record success. A failed write leaves
-                    // last_snapshot_version untouched so the next tick
-                    // retries — snapshotting is best-effort and never
-                    // surfaces an error to the user mid-edit.
+                    // Record only success, so failures retry.
                     if let Ok(cost) = cost {
                         let _ = snapshot_state.update(cx, |s, _| {
                             s.complete_recovery_snapshot(tab_id, version, cost);
@@ -388,20 +332,7 @@ impl MainWindow {
         }
     }
 
-    /// Registers one `App::on_action` handler per configurable keybind
-    /// action. Takes `&mut App` specifically, not `&mut Context<Self>` —
-    /// `Context<T>` has its own, differently-shaped `on_action` (window-
-    /// scoped, tied to a specific view) that shadows `App::on_action` by
-    /// name, so calling this through a `Context<MainWindow>` would silently
-    /// resolve to the wrong method. `Context<Self>` derefs to `&mut App`,
-    /// so callers just pass their `cx` straight through.
-    ///
-    /// Adding a future bindable action means: one enum variant in
-    /// `keybinds.rs`, one action struct there, one keybinding arm in
-    /// `rebuild_keymap`, and one `cx.on_action` call here.
-    /// Evaluates application effects that require platform/window capabilities
-    /// (shelling out, dialogs, clipboard, keybinds), resolving them asynchronously
-    /// or mutating `state` when done.
+    /// Takes `&mut App`: `Context::on_action` is a different, window-scoped method.
     pub fn handle_app_effects(
         state: Entity<AppState>,
         effects: Vec<crate::app::command::AppEffect>,
@@ -732,11 +663,7 @@ impl MainWindow {
 
         let s = state.clone();
         cx.on_action(move |_: &CloseTabAction, cx| {
-            // Routes through request_close_tab (not close_tab directly) so
-            // the Ctrl+W keybind gets the same Save/Discard/Cancel dialog
-            // as the tab bar's × button (tab_bar.rs) when the tab is dirty
-            // — otherwise this keybind would be a silent-discard backdoor
-            // around the whole point of this confirmation flow.
+            // Goes through the unsaved-changes prompt.
             let idx = s.read(cx).workspace().active_tab;
             s.update(cx, |st, cx| {
                 st.request_close_tab(idx);
@@ -756,11 +683,7 @@ impl MainWindow {
 
         let s = state.clone();
         cx.on_action(move |_: &CommandPaletteAction, cx| {
-            // The *handler* is what the Toggle Features switch gates, not the
-            // key binding: `rebuild_keymap` binds unconditionally, and making
-            // it conditional would mean rebuilding the keymap on every toggle
-            // flip. Nothing else claims Ctrl+P, so swallowing the keystroke
-            // while the feature is off costs nothing.
+            // Gate the handler, not the binding.
             if !s.read(cx).preferences().command_palette_enabled {
                 return;
             }
@@ -768,6 +691,16 @@ impl MainWindow {
                 st.open_command_palette();
                 cx.notify();
             });
+        });
+
+        // Works with the command palette switched off: it has its own shortcut.
+        let s = state.clone();
+        cx.on_action(move |_: &InsertBlockAction, cx| {
+            s.update(cx, |st, cx| {
+                st.open_blocks();
+                cx.notify();
+            });
+            crate::command_palette::load_blocks(&s, cx);
         });
 
         let s = state.clone();
@@ -788,9 +721,6 @@ impl MainWindow {
             });
         });
 
-        // Flips the sidebar between Files and Nav. Ships unbound (see
-        // `keybinds.rs`) — the handler exists so the action does something
-        // the moment a user assigns it a key in Settings.
         let s = state.clone();
         cx.on_action(move |_: &ToggleSidebarModeAction, cx| {
             s.update(cx, |st, cx| {
@@ -873,9 +803,6 @@ impl MainWindow {
             .detach();
         });
 
-        // Ctrl+F and Ctrl+H open the same panel — it always carries both a
-        // Find and a Replace field, so there is nothing for the two bindings
-        // to differ on beyond which field starts focused.
         let s = state.clone();
         cx.on_action(move |_: &FindAction, cx| {
             s.update(cx, |st, cx| {
@@ -925,9 +852,7 @@ impl MainWindow {
             let Some(item) = cx.read_from_clipboard() else {
                 return;
             };
-            // A copied picture (a screenshot, an image from a browser). Only
-            // when there's no text: Word can put a rendering of copied text
-            // on the clipboard beside the text itself.
+            // Only when there's no text: Word puts a rendering of copied text beside it.
             let picture = item
                 .text()
                 .is_none()
@@ -1316,7 +1241,7 @@ impl MainWindow {
             cx.open_url(&format!("file://{}", dir.display()));
         });
 
-        // ponytail: share.tabroom has no documented upload API (Phase 12, I3);
+        // ponytail: share.tabroom has no documented upload API;
         // open the site and the file's folder so the user drags the file in.
         let s = state.clone();
         cx.on_action(move |_: &OpenShareRoomAction, cx| {
@@ -1483,9 +1408,7 @@ impl MainWindow {
             });
         });
 
-        // Opens the timer popup rather than starting the clock directly: Start
-        // lives on the panel, and starting an invisible timer is not something
-        // anyone can act on.
+        // Opens the panel; Start lives there.
         let s = state.clone();
         cx.on_action(move |_: &StartTimerAction, cx| {
             s.update(cx, |st, cx| {
@@ -1670,7 +1593,7 @@ impl MainWindow {
         let s = state.clone();
         cx.on_action(move |_: &WikifiAction, cx| {
             s.update(cx, |st, _cx| {
-                let _ = st.wikify_current_tab();
+                st.wikify_current_tab();
             });
         });
     }
@@ -1678,23 +1601,7 @@ impl MainWindow {
 
 impl Render for MainWindow {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        /*
-         * Lays out the full application chrome:
-         *
-         *   ┌─────────────────────────────────────────┐
-         *   │ Tab bar                                 │
-         *   ├─────────────────────────────────────────┤
-         *   │ Formatting ribbon (2 rows of buttons)   │
-         *   ├────────────────────────────┬────────────┤
-         *   │ Text editor (flex-1)       │ Sidebar    │
-         *   └────────────────────────────┴────────────┘
-         *
-         * When settings_visible is true, SettingsModal is rendered as an absolute-
-         * positioned child that overlays everything else.
-         *
-         * The outer container has `.relative()` so the modal's `.absolute()` is
-         * scoped to this window rather than the display.
-         */
+        // Lays out tab bar, ribbon, sidebar and editor, plus overlays.
         let pending_keybinds = self
             .state
             .update(cx, |state, _| state.take_pending_keybinds());
@@ -1754,19 +1661,10 @@ impl Render for MainWindow {
         let split_state = self.state.clone();
         let ai_split_store = self.ai_store.clone();
         let drag_end_state = self.state.clone();
-        // The divider drag reports a window-absolute X; converting it to a
-        // ratio needs the window's own width, sampled here rather than inside
-        // the handler (which has no view to measure from).
         let window_width = _window.viewport_size().width.as_f32();
         div()
-            // Closes the file explorer's right-click menu (found_bugs.md)
-            // on any left-click elsewhere in the app — its own rows call
-            // `cx.stop_propagation()` so a click inside the menu never
-            // reaches here.
-            // Ends a divider drag. `on_mouse_up` fires on release wherever the
-            // cursor happens to be, and this root spans the window, so the flag
-            // can't be stranded on — which would otherwise leave the document
-            // wrapped at a stale width indefinitely.
+            // Closes the file context menu; the root also ends a divider drag so the flag can't
+            // stick.
             .on_mouse_up(MouseButton::Left, {
                 let s = drag_end_state.clone();
                 let ai = ai_resize_store.clone();
@@ -1793,16 +1691,8 @@ impl Render for MainWindow {
                     }
                 });
             })
-            // Sidebar resize drag (FileExplorer's handle starts it via
-            // `.on_drag(SidebarResizePayload, ...)`). Registered on this
-            // root, window-spanning div — not on the sidebar itself, whose
-            // handle is only 4px wide — so the drag keeps tracking even
-            // when the cursor moves faster than the handle's own bounds.
-            // Mirrors Zed's own `Workspace::on_drag_move` dock-resize
-            // pattern (`workspace.rs`), the reference this was built from.
-            // Split-view divider. Registered on this same window-spanning
-            // root, and for the same reason as the sidebar's: a 4px handle
-            // cannot track a cursor moving faster than its own width.
+            // Drag handlers sit on the window-spanning root: a 4px handle can't track a fast
+            // cursor.
             .on_drag_move(move |e: &DragMoveEvent<SplitResizePayload>, _window, cx| {
                 let x = e.event.position.x.as_f32();
                 split_state.update(cx, |s, cx| {
@@ -1864,19 +1754,8 @@ impl Render for MainWindow {
                 div()
                     .relative()
                     .when(!read_mode, |d| d.child(self.formatting_ribbon.clone()))
-                    // ── Command palette ────────────────────────────────────
-                    // Hosted by this ribbon-relative wrapper: centring against the
-                    // *window* is what "centred" actually means to the eye,
-                    // and the editor area below is offset by the sidebar, so a
-                    // palette centred there sits visibly off-centre whenever
-                    // the sidebar is open. `left_0`/`right_0` here span the
-                    // ribbon's own full width, so `relative(0.5)` is half the
-                    // ribbon regardless of sidebar state or window size.
-                    //
-                    // `deferred` with a priority above the ribbon's own
-                    // dropdowns (100): the palette is
-                    // taller than the ribbon and deliberately overlays it,
-                    // spilling down over the editor.
+                    // ── Command palette: centred on the window; `deferred` above the ribbon
+                    // dropdowns ──
                     .when(command_palette_visible, |d| {
                         d.child(
                             deferred(
@@ -1934,11 +1813,8 @@ impl Render for MainWindow {
                                 }),
                         )
                     })
-                    // The editor and the find bar share a stacking context so
-                    // the bar can float over the top-left of the editor area
-                    // (spec 4.6) without taking layout space from it — an
-                    // inline sibling would reflow the document every time the
-                    // bar opened, re-wrapping every line.
+                    // Shared stacking context so the find bar floats over the editor without
+                    // reflowing it.
                     .child(
                         div()
                             .relative()
@@ -1947,9 +1823,7 @@ impl Render for MainWindow {
                             .flex_1()
                             .min_w_0()
                             .min_h_0()
-                            // Primary pane. `flex_grow` carries the ratio so
-                            // the two panes always fill the row exactly, with
-                            // no leftover gap to reconcile.
+                            // `flex_grow` carries the split ratio.
                             .child(
                                 div()
                                     .flex()
@@ -2008,24 +1882,15 @@ impl Render for MainWindow {
             // ── Settings modal overlay ─────────────────────────────────────
             // Added last so it paints on top of all other children
             .when(settings_visible, |d| d.child(self.settings_modal.clone()))
-            // ── Close-confirm overlay ───────────────────────────────────────
-            // Mounted only while a tab-close or app-close is awaiting a
-            // Save/Discard/Cancel answer; painted after the settings modal
-            // so it's still on top even if somehow both were open at once.
+            // ── Close-confirm overlay, above settings ──
             .when(pending_close.is_some(), |d| {
                 d.child(self.close_confirm.clone())
             })
-            // ── Add Font overlay ─────────────────────────────────────────────
-            // Mounted from the Font Family dropdown's "+ Add Font" row or the
-            // Fonts settings section; painted after close-confirm so it can
-            // still be opened from within Settings.
+            // ── Add Font overlay, above close-confirm so it opens from Settings ──
             .when(font_import_modal_open, |d| {
                 d.child(self.font_import_modal.clone())
             })
-            // ── Recovery prompt overlay ─────────────────────────────────────
-            // Mounted at launch when a previous session left unsaved work
-            // behind. Painted last so it sits above both other modals — it
-            // must be answered before anything else is usable.
+            // ── Recovery prompt overlay, above everything ──
             .when(welcome_visible, |d| {
                 d.child(crate::recovery_prompt::welcome_modal(
                     self.state.clone(),

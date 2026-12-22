@@ -76,9 +76,7 @@ pub fn classify_cite_line(text: &str, this_year: u16) -> CiteLine {
     }
 }
 
-/// Verbatim's AutoFormatCite rule: the word before the first comma (plus one
-/// more word back if it is a year), then the date after it, then the year or
-/// the month/day part of that date.
+/// Verbatim AutoFormatCite: the word before the first comma (two if a year), then the date.
 pub fn auto_cite_spans(text: &str, this_year: u16) -> Vec<Range<usize>> {
     let Some(comma) = text.find(',') else {
         return vec![];
@@ -146,9 +144,7 @@ pub fn style_cite_spans(p: &mut [Paragraph], para: usize, spans: &[Range<usize>]
     }
 }
 
-/// Re-derives the cite formatting of every paragraph with a Cite run. Only
-/// paragraphs that classify as `Spans` are touched; URLs and non-cites keep
-/// their formatting. Returns whether any paragraph was restyled.
+/// Only paragraphs that classify as `Spans` are restyled.
 pub fn reformat_cites(p: &mut [Paragraph], this_year: u16, cite_size: u16, normal: u16) -> bool {
     let mut changed = false;
     for i in 0..p.len() {
@@ -277,9 +273,6 @@ pub fn lock_highlighting(p: &mut [Paragraph], start: usize, end: usize) -> bool 
     !hits.is_empty()
 }
 
-/// Heading `<<cite FOR REFERENCE>>`, then the card's body paragraphs with runs
-/// shrunk by `body_shrink` (size 0 counts as `normal`) and highlights set to
-/// `LOCK_COLOR`.
 pub fn reference_copy(
     card: &[Paragraph],
     cite: &str,
@@ -327,9 +320,8 @@ pub fn para_range(p: &[Paragraph], start: usize, end: usize) -> Range<usize> {
     lo.min(hi)..hi
 }
 
-/// Smart Shrink (D5): a body paragraph with no underline or emphasis drops to
-/// 5pt; otherwise only its plain (not underlined, not emphasized) runs drop to
-/// `small`.
+/// A body paragraph with no underline or emphasis drops to 5pt; otherwise only unmarked runs
+/// shrink.
 pub fn smart_shrink(body: &mut [Paragraph], small: u16) -> bool {
     let mut changed = false;
     for p in body
@@ -363,7 +355,7 @@ pub fn smart_shrink(body: &mut [Paragraph], small: u16) -> bool {
     changed
 }
 
-/// Regrow (D5): plain body runs (not underlined, not emphasized) go back to
+/// Regrow: plain body runs (not underlined, not emphasized) go back to
 /// `normal`.
 pub fn regrow(body: &mut [Paragraph], normal: u16) -> bool {
     let mut changed = false;
@@ -386,7 +378,7 @@ pub fn regrow(body: &mut [Paragraph], normal: u16) -> bool {
     changed
 }
 
-/// Shrink All (D4): every card's unmarked (not underlined or emphasized) body text drops to `small`.
+/// Shrink All: every card's unmarked (not underlined or emphasized) body text drops to `small`.
 pub fn shrink_all(p: &mut [Paragraph], small: u16) -> bool {
     let q: &[Paragraph] = &*p;
     let sections: Vec<(usize, usize)> = (0..q.len())
@@ -419,7 +411,7 @@ pub fn shrink_all(p: &mut [Paragraph], small: u16) -> bool {
     changed
 }
 
-/// Unshrink All (D4): body runs that are neither underlined nor emphasized, and sized
+/// Unshrink All: body runs that are neither underlined nor emphasized, and sized
 /// below `normal`, go back to `normal`.
 pub fn unshrink_all(p: &mut [Paragraph], normal: u16) -> bool {
     let mut changed = false;
@@ -446,7 +438,7 @@ pub fn unshrink_all(p: &mut [Paragraph], normal: u16) -> bool {
     changed
 }
 
-/// Shrink Pilcrows (D6): every `¶` in `[start, end)` becomes 6pt, not
+/// Shrink Pilcrows: every `¶` in `[start, end)` becomes 6pt, not
 /// underlined, not bold.
 pub fn shrink_pilcrows(p: &mut [Paragraph], start: usize, end: usize) -> bool {
     let mut hits = Vec::new();
@@ -505,11 +497,8 @@ pub fn split_around(start: usize, end: usize, skip: &[usize]) -> Vec<(usize, usi
     out
 }
 
-/// Fix Formatting Gaps (F1): for each `[0-9A-Za-z][.,;:?()\-! ]+[0-9A-Za-z]`
-/// match in `[start, end)`, format the gap from its two end characters. Both
-/// emphasized: emphasize the gap. Otherwise both underlined or emphasized: underline it. Both
-/// highlighted: highlight it with the left end's color. Matches stay inside one
-/// paragraph.
+/// `X...Y` punctuation gaps take the formatting shared by both ends (emphasis, underline,
+/// highlight).
 pub fn fix_formatting_gaps(p: &mut [Paragraph], start: usize, end: usize) -> bool {
     let re = regex::Regex::new(r"[0-9A-Za-z][.,;:?()\-! ]+[0-9A-Za-z]").unwrap();
     let mut ops: Vec<(usize, usize, FormatOp)> = Vec::new();
@@ -634,7 +623,7 @@ pub fn flip_quotes_in_range(p: &mut [Paragraph], start: usize, end: usize) -> bo
     changed
 }
 
-/// Unique phrase match (D7): `Ok(offset)` when `phrase` occurs exactly once in
+/// Unique phrase match: `Ok(offset)` when `phrase` occurs exactly once in
 /// `body_text`, ASCII case-insensitively. `Err(count)` otherwise.
 pub fn unique_match(body_text: &str, phrase: &str) -> Result<usize, usize> {
     if phrase.is_empty() {
@@ -655,9 +644,6 @@ pub fn unique_match(body_text: &str, phrase: &str) -> Result<usize, usize> {
     }
 }
 
-/// Splits paragraph `para` at byte `offset` into two paragraphs with the same
-/// heading, alignment and run formatting. Only the first keeps `list`. `false`
-/// when `offset` is 0 or at the end.
 pub fn split_paragraph_at_offset(p: &mut Vec<Paragraph>, para: usize, offset: usize) -> bool {
     let len: usize = p[para].runs.iter().map(|r| r.text.len()).sum();
     if offset == 0 || offset >= len {
@@ -697,9 +683,8 @@ pub fn split_paragraph_at_offset(p: &mut Vec<Paragraph>, para: usize, offset: us
     true
 }
 
-/// The body of card `card` (its non-heading paragraphs up to the section end)
-/// joined by `\n`, with each paragraph's `(index, start in the joined text,
-/// start in the document)`.
+/// The card's body joined by `
+/// `, with each paragraph's (index, joined start, document start).
 pub fn card_body(p: &[Paragraph], card: usize) -> (String, Vec<(usize, usize, usize)>) {
     let (mut text, mut parts) = (String::new(), Vec::new());
     let Some(end) = section_end(p, card) else {

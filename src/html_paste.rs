@@ -38,9 +38,7 @@ pub fn highlight_name_for_hex(hex: &str) -> String {
         .map_or_else(|| h.to_ascii_lowercase(), |(n, _)| n.to_string())
 }
 
-/// A CSS colour (`#rrggbb`, `#rgb`, `rgb()`, `rgba()`) as 6-digit lowercase
-/// hex. `None` for anything else (CSS names included) and for a fully
-/// transparent `rgba`.
+/// CSS color to 6-digit hex; `None` for names and fully transparent `rgba`.
 fn css_hex(v: &str) -> Option<String> {
     let v = v.trim().to_ascii_lowercase();
     if let Some(h) = v.strip_prefix('#') {

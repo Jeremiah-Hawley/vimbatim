@@ -57,10 +57,7 @@ fn test_non_boxed_emphasis_emits_no_bdr() {
 
 #[test]
 fn test_emphasis_box_bdr_precedes_highlight_and_shd() {
-    // CT_RPr's schema order (and Word's real-world tolerance) requires
-    // <w:bdr> before <w:shd>; a border emitted after <w:highlight>/<w:shd>
-    // has been observed silently dropped by Word on reopen even though this
-    // parser's own reparse (which is order-insensitive) would still pass.
+    // `<w:bdr>` must precede `<w:shd>` or Word drops it, though our parser wouldn't notice.
     let named_highlight = Run {
         text: "hi".into(),
         emphasis: true,
@@ -137,10 +134,7 @@ fn test_custom_highlight_survives_a_write_read_round_trip() {
 
 #[test]
 fn two_concurrent_writes_to_one_path_get_different_temp_files() {
-    // The panic hook writes snapshots on the panicking thread while the
-    // background snapshot task may already be mid-write on the same tab's
-    // file. A shared temp name lets both truncate and interleave into one
-    // file, then rename a corrupt zip into place.
+    // Panic hook and snapshot task can write the same file at once.
     let dest = Path::new("/tmp/vimbatim-example.docx");
     assert_ne!(tmp_write_path(dest), tmp_write_path(dest));
 }
@@ -167,7 +161,7 @@ fn no_styles() -> HashMap<String, StyleDefaults> {
     HashMap::new()
 }
 
-fn no_numbering() -> HashMap<u32, (String, String, Option<String>)> {
+fn no_numbering() -> Numbering {
     HashMap::new()
 }
 
@@ -189,7 +183,7 @@ fn text_entities_survive_parse_and_repeated_save() {
     }
 }
 
-// ── italic/font/color parsing (rich-text formatting plan, Phase 1) ──────
+// ── italic/font/color parsing ──
 
 #[test]
 fn test_parses_italic_run_property() {
@@ -262,7 +256,7 @@ fn test_rebuild_emits_center_alignment() {
         }],
         heading: 0,
         alignment: Alignment::Center,
-        unsupported_xml: None,
+        ..Default::default()
     }];
     let xml = rebuild_document_xml("<w:document>", "", &paragraphs);
     assert!(xml.contains(r#"<w:jc w:val="center"/>"#));
@@ -278,7 +272,7 @@ fn test_rebuild_omits_jc_for_left_alignment() {
         }],
         heading: 0,
         alignment: Alignment::Left,
-        unsupported_xml: None,
+        ..Default::default()
     }];
     let xml = rebuild_document_xml("<w:document>", "", &paragraphs);
     assert!(!xml.contains("w:jc"));
@@ -286,14 +280,7 @@ fn test_rebuild_omits_jc_for_left_alignment() {
 
 #[test]
 fn test_rebuild_preserves_leading_and_trailing_run_space_even_when_flag_unset() {
-    // Reproduces the Bug_Test.docx report: a run split at a highlight
-    // boundary (e.g. by `apply_formatting`) ends up with a leading or
-    // trailing space but its `whitespace_preserve` flag was never
-    // recomputed for the new boundary (it's only set at parse time from
-    // an existing file's own `xml:space="preserve"`). Without the
-    // attribute, Word trims that edge space on open even though
-    // vimbatim's own renderer — which reads `run.text` directly, not
-    // this XML-serialisation flag — still shows it.
+    // A split run with edge spaces must still get `xml:space="preserve"`.
     let paragraphs = vec![Paragraph {
         list: None,
         runs: vec![
@@ -316,7 +303,7 @@ fn test_rebuild_preserves_leading_and_trailing_run_space_even_when_flag_unset() 
         ],
         heading: 0,
         alignment: Alignment::Left,
-        unsupported_xml: None,
+        ..Default::default()
     }];
     let xml = rebuild_document_xml("<w:document>", "", &paragraphs);
     assert!(
@@ -339,13 +326,9 @@ fn test_rebuild_emits_heading_style() {
         }],
         heading: 2,
         alignment: Alignment::Left,
-        unsupported_xml: None,
+        ..Default::default()
     }];
     let xml = rebuild_document_xml("<w:document>", "", &paragraphs);
-    // Capitalized to match Word's own built-in styleId casing
-    // ("Heading1".."Heading9") — see
-    // test_rebuild_emits_capitalized_heading_styleid_matching_words_own_styles_xml
-    // for why the casing has to match exactly.
     assert!(xml.contains(r#"<w:pStyle w:val="Heading2"/>"#));
 }
 
@@ -359,26 +342,20 @@ fn test_rebuild_omits_pstyle_for_body_text() {
         }],
         heading: 0,
         alignment: Alignment::Left,
-        unsupported_xml: None,
+        ..Default::default()
     }];
     let xml = rebuild_document_xml("<w:document>", "", &paragraphs);
     assert!(!xml.contains("w:pStyle"));
 }
 
-/// Bug report: applying a heading (Pocket/Hat/Block/Tag) to a line that
-/// was already a list item made the heading's formatting disappear when
-/// the saved file was opened in real Word. Root cause: `<w:pStyle>`
-/// isn't repeatable per CT_PPrBase, but a paragraph carrying both
-/// `heading` and `list` got one pStyle write from each source —
-/// `rebuild_document_xml` now skips the list one whenever `heading != 0`
-/// (defense in depth; `AppState::apply_card_style` is the primary fix,
-/// clearing `.list` so this combination isn't created going forward).
+/// A heading on a list item must emit only the heading `<w:pStyle>`.
 #[test]
 fn test_rebuild_heading_wins_over_list_emits_exactly_one_pstyle() {
     let paragraphs = vec![Paragraph {
         list: Some(ListItem {
             kind: ListKind::BulletSolid,
             level: 0,
+            marker: None,
         }),
         runs: vec![Run {
             text: "hi".into(),
@@ -386,7 +363,7 @@ fn test_rebuild_heading_wins_over_list_emits_exactly_one_pstyle() {
         }],
         heading: 1,
         alignment: Alignment::Left,
-        unsupported_xml: None,
+        ..Default::default()
     }];
     let xml = rebuild_document_xml("<w:document>", "", &paragraphs);
     assert_eq!(xml.matches("<w:pStyle").count(), 1, "got: {xml}");
@@ -408,7 +385,7 @@ fn test_rebuild_omits_ppr_entirely_for_plain_paragraph() {
         }],
         heading: 0,
         alignment: Alignment::Left,
-        unsupported_xml: None,
+        ..Default::default()
     }];
     let xml = rebuild_document_xml("<w:document>", "", &paragraphs);
     assert!(!xml.contains("w:pPr"));
@@ -424,7 +401,7 @@ fn test_alignment_and_heading_round_trip_through_parse_and_rebuild() {
         }],
         heading: 1,
         alignment: Alignment::Center,
-        unsupported_xml: None,
+        ..Default::default()
     }];
     let xml = rebuild_document_xml("<w:document>", "", &original);
     let reparsed = parse_document_xml(&xml, &no_styles(), &no_numbering()).unwrap();
@@ -452,12 +429,6 @@ fn test_parses_single_underline_val_as_plain_underline() {
 
 #[test]
 fn test_u_val_none_is_not_underlined() {
-    // OOXML boolean-toggle semantics: `w:val="none"` (also seen as "0"/
-    // "false") explicitly turns underline OFF, same as the property
-    // being absent — not "anything other than double means single".
-    // Real debate-community docx files declare this on character
-    // styles like "Style13ptBold" (`<w:u w:val="none"/>`) to explicitly
-    // suppress underline that would otherwise carry over.
     let xml = wrap_run_xml(r#"<w:rPr><w:u w:val="none"/></w:rPr>"#);
     let paragraphs = parse_document_xml(&xml, &no_styles(), &no_numbering()).unwrap();
     assert!(!paragraphs[0].runs[0].underline);
@@ -473,12 +444,7 @@ fn test_b_val_0_is_not_bold() {
 
 #[test]
 fn test_rstyle_resolves_character_style_underline_and_bold() {
-    // Reported bug repro: real debate docx files (e.g. this app's own
-    // "Affective Labor" test file) underline/bold the emphasized
-    // "read" portions of a card via a *character* style referenced by
-    // <w:rStyle> on the run, rather than direct <w:u>/<w:b> — 4000+
-    // occurrences of `<w:rStyle w:val="StyleUnderline"/>` in that file
-    // alone. Unhandled, that text silently loses its underline.
+    // Files underline read text via a `<w:rStyle>` character style.
     let styles_xml = r#"<w:styles>
             <w:style w:type="character" w:styleId="StyleUnderline">
                 <w:rPr><w:u w:val="single"/></w:rPr>
@@ -495,10 +461,7 @@ fn test_rstyle_resolves_character_style_underline_and_bold() {
 
 #[test]
 fn test_rstyle_direct_formatting_after_it_still_wins() {
-    // Word's own cascade: rStyle (character style) sets the run's
-    // baseline, but any direct formatting appearing later in the same
-    // <w:rPr> still overrides it — matching how a <w:pStyle>'s
-    // paragraph-level defaults already work elsewhere in this parser.
+    // Direct formatting overrides the character style.
     let styles_xml = r#"<w:styles>
             <w:style w:type="character" w:styleId="StyleUnderline">
                 <w:rPr><w:u w:val="single"/></w:rPr>
@@ -516,9 +479,6 @@ fn test_rstyle_direct_formatting_after_it_still_wins() {
 
 #[test]
 fn test_rstyle_resolves_character_style_bdr_into_emphasis_boxed_and_emphasis() {
-    // Mirrors real Verbatim output: the run carries only an rStyle
-    // reference; bold/underline/size/border all live on the referenced
-    // character style.
     let styles_xml = r#"<w:styles>
             <w:style w:type="character" w:styleId="Emphasis">
                 <w:rPr>
@@ -564,10 +524,7 @@ fn test_run_without_bdr_has_emphasis_boxed_false() {
 
 #[test]
 fn test_bdr_val_none_cancels_inherited_emphasis_boxed() {
-    // A run with rStyle pointing to Emphasis (which has a border) can
-    // explicitly cancel the border with <w:bdr w:val="none"/>.
-    // This mirrors the existing behavior for <w:u w:val="none"/> canceling
-    // underline from the style.
+    // `<w:bdr w:val="none"/>` cancels the style's border.
     let styles_xml = r#"<w:styles>
             <w:style w:type="character" w:styleId="Emphasis">
                 <w:rPr>
@@ -599,7 +556,7 @@ fn test_rebuild_emits_double_underline() {
         }],
         heading: 0,
         alignment: Alignment::default(),
-        unsupported_xml: None,
+        ..Default::default()
     }];
     let xml = rebuild_document_xml("<w:document>", "", &paragraphs);
     assert!(xml.contains(r#"<w:u w:val="double"/>"#));
@@ -616,7 +573,7 @@ fn test_double_underline_round_trip_through_parse_and_rebuild() {
         }],
         heading: 0,
         alignment: Alignment::default(),
-        unsupported_xml: None,
+        ..Default::default()
     }];
     let xml = rebuild_document_xml("<w:document>", "", &original);
     let reparsed = parse_document_xml(&xml, &no_styles(), &no_numbering()).unwrap();
@@ -626,9 +583,6 @@ fn test_double_underline_round_trip_through_parse_and_rebuild() {
 
 // ── Emphasis carries Verbatim's own style id ────────────────────────────
 
-/// An emphasized run names Verbatim's `Emphasis` character style, so
-/// Verbatim recognises it as its own Emphasis card type rather than as
-/// anonymous bold-and-underline.
 #[test]
 fn an_emphasized_run_writes_verbatims_emphasis_style() {
     let paragraphs = vec![Paragraph {
@@ -640,7 +594,7 @@ fn an_emphasized_run_writes_verbatims_emphasis_style() {
         }],
         heading: 0,
         alignment: Alignment::default(),
-        unsupported_xml: None,
+        ..Default::default()
     }];
     let xml = rebuild_document_xml(&fallback_preamble(), "", &paragraphs);
     assert!(
@@ -649,10 +603,7 @@ fn an_emphasized_run_writes_verbatims_emphasis_style() {
     );
 }
 
-/// `<w:rStyle>` is not repeatable in CT_RPr, so a run that is both a Cite
-/// and emphasized can only name one style. The card marker wins — it is the
-/// structural identity — and the emphasis still round-trips through
-/// `<w:vimbatimEmphasis/>` and its own direct formatting.
+/// `<w:rStyle>` isn't repeatable; the card marker wins.
 #[test]
 fn a_card_marker_wins_the_single_rstyle_slot_over_emphasis() {
     let paragraphs = vec![Paragraph {
@@ -665,7 +616,7 @@ fn a_card_marker_wins_the_single_rstyle_slot_over_emphasis() {
         }],
         heading: 0,
         alignment: Alignment::default(),
-        unsupported_xml: None,
+        ..Default::default()
     }];
     let xml = rebuild_document_xml(&fallback_preamble(), "", &paragraphs);
     assert_eq!(
@@ -686,9 +637,6 @@ fn a_card_marker_wins_the_single_rstyle_slot_over_emphasis() {
     );
 }
 
-/// Verbatim's Emphasis is read as emphasis whether or not the style draws a
-/// box — whether it does is a per-user setting here, and an unboxed
-/// Emphasis is still an Emphasis.
 #[test]
 fn verbatims_emphasis_style_is_read_as_emphasis_even_unboxed() {
     let styles = parse_styles_xml(
@@ -706,11 +654,7 @@ fn verbatims_emphasis_style_is_read_as_emphasis_even_unboxed() {
 
 // ── new-document parity with Verbatim ───────────────────────────────────
 
-/// `<w:docDefaults>` comes from the user's own settings, not Verbatim's
-/// hardcoded 11pt/1.15. With no `docDefaults` at all, Word applied its own
-/// built-in defaults — which differ by Word version — so a blank document
-/// created here and one created in Verbatim didn't agree on body size or
-/// line spacing.
+/// `<w:docDefaults>` comes from user settings.
 #[test]
 fn doc_defaults_are_generated_from_the_callers_settings() {
     let style = NewDocStyle {
@@ -733,10 +677,6 @@ fn doc_defaults_are_generated_from_the_callers_settings() {
     assert!(!defaults.contains("w:rFonts"), "got: {defaults}");
 }
 
-/// The `Heading1`-`Heading4` definitions carry the configured card sizes.
-/// They used to hardcode `CardStyleKind::font_size`'s constants while
-/// `apply_card_style` applied the configurable values — two sources of
-/// truth for one number.
 #[test]
 fn heading_styles_carry_the_configured_card_sizes() {
     let style = NewDocStyle {
@@ -759,10 +699,6 @@ fn heading_styles_carry_the_configured_card_sizes() {
     }
 }
 
-/// Verbatim page-breaks before Pocket, Hat and Block, but deliberately not
-/// before Tag. Vimbatim never reads `<w:pageBreakBefore/>` and its editor
-/// is continuous, so this changes nothing here and makes a card file
-/// paginate in Word the way a Verbatim-authored one does.
 #[test]
 fn page_breaks_match_verbatim_exactly() {
     let xml = build_new_doc_styles_xml(Default::default());
@@ -783,11 +719,7 @@ fn page_breaks_match_verbatim_exactly() {
     );
 }
 
-/// The `Emphasis` character style is generated from *this* app's Emphasis
-/// settings, not copied from Verbatim's fixed bold+underline+box — what
-/// Emphasis means here is a user preference, and a style that disagreed
-/// with the direct formatting on the run would show one thing in Word's
-/// Styles pane and another on the page.
+/// The Emphasis style follows this app's Emphasis settings.
 #[test]
 fn the_emphasis_style_reflects_the_users_emphasis_settings() {
     let body = |style: NewDocStyle| {
@@ -841,9 +773,7 @@ fn heading_char_styles_exist_for_every_link() {
 
 // ── docDefaults, read direction ─────────────────────────────────────────
 
-/// A document that declares its body font and size only in
-/// `<w:docDefaults>` — which is where Word puts them — must have them read,
-/// or an imported file renders at this app's settings instead of its own.
+/// Fonts and sizes declared only in `<w:docDefaults>` must be read.
 #[test]
 fn doc_defaults_are_read_back() {
     let xml = "<w:styles><w:docDefaults><w:rPrDefault><w:rPr>\
@@ -880,15 +810,7 @@ fn generated_doc_defaults_round_trip() {
 
 // ── empty paragraphs ────────────────────────────────────────────────────
 
-/// Every shape of blank line Word writes must survive as exactly one
-/// paragraph holding at least one run.
-///
-/// `<w:p/>` used to yield *no* paragraph, and the two `<w:pPr>`-only forms
-/// yielded a paragraph with *no runs*. Both broke the "at least one
-/// paragraph, at least one run" invariant every rich-text-aware function
-/// here assumes, so a blank line either vanished from the document (and,
-/// since saving rewrites `document.xml` from this list, from the user's
-/// file) or panicked `sync_insert_char` on the first keystroke.
+/// Every blank-line shape yields one paragraph with at least one run.
 #[test]
 fn every_shape_of_empty_paragraph_yields_one_paragraph_with_one_run() {
     for (label, body) in [
@@ -912,9 +834,6 @@ fn every_shape_of_empty_paragraph_yields_one_paragraph_with_one_run() {
     }
 }
 
-/// A body with nothing this parser recognises still has to produce the one
-/// paragraph every caller assumes, rather than an empty document that
-/// indexes out of bounds the moment it is edited.
 #[test]
 fn a_document_with_no_paragraphs_still_yields_one() {
     let paras = parse_document_xml(
@@ -958,11 +877,7 @@ fn blank_lines_between_cards_survive_a_round_trip() {
 
 // ── XML attribute escaping (escape_xml_attr / attr_value) ───────────────
 
-/// A font family carrying XML metacharacters used to end the attribute
-/// early — `<w:rFonts w:ascii="Ev"il<&>"/>` — producing a `.docx` Word
-/// refuses to open. `font_import` takes the family name verbatim from the
-/// TTF `name` table, so any font can do this; a hand-edited
-/// `settings.conf` colour reaches `w:color` the same way.
+/// `font_import` takes family names verbatim from the TTF, so they can contain XML metacharacters.
 #[test]
 fn attribute_values_with_xml_metacharacters_survive_a_round_trip() {
     let original = vec![Paragraph {
@@ -975,7 +890,7 @@ fn attribute_values_with_xml_metacharacters_survive_a_round_trip() {
         }],
         heading: 0,
         alignment: Alignment::default(),
-        unsupported_xml: None,
+        ..Default::default()
     }];
     let xml = rebuild_document_xml("<w:document>", "", &original);
     assert!(
@@ -989,16 +904,9 @@ fn attribute_values_with_xml_metacharacters_survive_a_round_trip() {
         Some("Ev\"il<&>'s Sans")
     );
     assert_eq!(reparsed[0].runs[0].color.as_deref(), Some("aa\"bb"));
-    // `highlight_color` deliberately isn't exercised here: `w:shd`'s own
-    // parse already refuses anything that isn't 6 hex digits (so ordinary
-    // Word documents don't gain phantom highlights), which is a filter,
-    // not an escaping bug.
 }
 
-/// The escape and the unescape only work as a pair: escaping output while
-/// still reading raw source text back in would re-escape a legitimate
-/// `Foo &amp; Bar` one level deeper on every save. Two round trips must
-/// be identical to one.
+/// Two round trips must equal one: no double escaping.
 #[test]
 fn an_ampersand_in_a_font_name_does_not_grow_on_repeated_saves() {
     let paras = |font: &str| {
@@ -1011,7 +919,7 @@ fn an_ampersand_in_a_font_name_does_not_grow_on_repeated_saves() {
             }],
             heading: 0,
             alignment: Alignment::default(),
-            unsupported_xml: None,
+            ..Default::default()
         }]
     };
     let once = parse_document_xml(
@@ -1051,7 +959,7 @@ fn test_rebuild_emits_strikethrough() {
         }],
         heading: 0,
         alignment: Alignment::default(),
-        unsupported_xml: None,
+        ..Default::default()
     }];
     let xml = rebuild_document_xml("<w:document>", "", &paragraphs);
     assert!(xml.contains("<w:strike/>"));
@@ -1068,7 +976,7 @@ fn test_strikethrough_round_trip_through_parse_and_rebuild() {
         }],
         heading: 0,
         alignment: Alignment::default(),
-        unsupported_xml: None,
+        ..Default::default()
     }];
     let xml = rebuild_document_xml("<w:document>", "", &original);
     let reparsed = parse_document_xml(&xml, &no_styles(), &no_numbering()).unwrap();
@@ -1081,9 +989,7 @@ fn test_strikethrough_round_trip_through_parse_and_rebuild() {
 fn test_parses_paragraph_border_as_box_format_on_every_run() {
     let xml = "<w:document><w:body><w:p><w:pPr><w:pBdr><w:top w:val=\"single\" w:sz=\"4\" w:space=\"1\" w:color=\"000000\"/><w:bottom w:val=\"single\" w:sz=\"4\" w:space=\"1\" w:color=\"000000\"/><w:left w:val=\"single\" w:sz=\"4\" w:space=\"1\" w:color=\"000000\"/><w:right w:val=\"single\" w:sz=\"4\" w:space=\"1\" w:color=\"000000\"/></w:pBdr></w:pPr><w:r><w:t>a</w:t></w:r><w:r><w:t>b</w:t></w:r></w:p></w:body></w:document>";
     let paragraphs = parse_document_xml(xml, &no_styles(), &no_numbering()).unwrap();
-    // Parse-time run merging collapses "a"+"b" (identical formatting)
-    // into one run, so check the property holds across whatever runs
-    // remain rather than hardcoding a run count.
+    // Parse-time merging may collapse runs.
     assert!(paragraphs[0].runs.iter().all(|r| r.box_format));
 }
 
@@ -1094,9 +1000,6 @@ fn test_paragraph_without_pbdr_has_box_format_false() {
     assert!(!paragraphs[0].runs[0].box_format);
 }
 
-/// The Pocket heading style's own border has to satisfy the same CT_PBdr
-/// ordering as the direct one — a style Word repairs is a style that stops
-/// applying.
 #[test]
 fn new_doc_styles_emit_pbdr_in_schema_order() {
     let styles = build_new_doc_styles_xml(Default::default());
@@ -1124,20 +1027,12 @@ fn test_rebuild_emits_four_sided_pbdr_when_box_format_set() {
         }],
         heading: 0,
         alignment: Alignment::default(),
-        unsupported_xml: None,
+        ..Default::default()
     }];
     let xml = rebuild_document_xml("<w:document>", "", &paragraphs);
     assert!(xml.contains("<w:pBdr>"));
-    // top/bottom: space="1"; left/right: space="4" — matching real Verbatim's
-    // own Heading1/"Pocket" style exactly (Verbatim_Formatting_To_Compare_To.docx),
-    // not a uniform value. A uniform space="1" is what made Vimbatim's pocket
-    // box render visibly narrower than Verbatim's when opened in Verbatim.
-    //
-    // Asserted as one contiguous string, not four independent `contains`
-    // calls, because CT_PBdr's child *order* is part of being valid: top,
-    // left, bottom, right. `w:color="auto"` follows the text colour the way
-    // Verbatim's own style does, instead of a hard black that disappears on
-    // a dark document theme.
+    // Matches Verbatim's Pocket border: space 1 top/bottom, 4 left/right, CT_PBdr order, auto
+    // color.
     assert!(
         xml.contains(
             "<w:pBdr>\
@@ -1161,7 +1056,7 @@ fn test_rebuild_omits_pbdr_when_no_run_has_box_format() {
         }],
         heading: 0,
         alignment: Alignment::default(),
-        unsupported_xml: None,
+        ..Default::default()
     }];
     let xml = rebuild_document_xml("<w:document>", "", &paragraphs);
     assert!(!xml.contains("w:pBdr"));
@@ -1171,11 +1066,6 @@ fn test_rebuild_omits_pbdr_when_no_run_has_box_format() {
 /// Cite instead of being re-guessed from bold + font size.
 #[test]
 fn test_style_marker_round_trips_through_parse_and_rebuild() {
-    // The four card styles ride on their paragraph's heading level, which
-    // is where Verbatim keeps them too — `from_heading` restores the run
-    // marker at parse, so nothing is written at run level and nothing is
-    // lost. Cite and Analytic have no heading to ride on and keep an
-    // explicit `<w:rStyle>`.
     let by_heading = [
         (CardStyle::Pocket, 1u8),
         (CardStyle::Hat, 2),
@@ -1192,7 +1082,7 @@ fn test_style_marker_round_trips_through_parse_and_rebuild() {
             }],
             heading,
             alignment: Alignment::default(),
-            unsupported_xml: None,
+            ..Default::default()
         }];
         let xml = rebuild_document_xml(&fallback_preamble(), "", &paragraphs);
         assert!(
@@ -1217,7 +1107,7 @@ fn test_style_marker_round_trips_through_parse_and_rebuild() {
             }],
             heading: 0,
             alignment: Alignment::default(),
-            unsupported_xml: None,
+            ..Default::default()
         }];
         let xml = rebuild_document_xml(&fallback_preamble(), "", &paragraphs);
         let reparsed = parse_document_xml(&xml, &no_styles(), &no_numbering()).unwrap();
@@ -1229,9 +1119,6 @@ fn test_style_marker_round_trips_through_parse_and_rebuild() {
     }
 }
 
-/// Every `<w:rStyle>` this app writes must be a style a new document
-/// actually defines. The four card markers it used to emit
-/// (`VimbatimPocket` and friends) were in no stylesheet anywhere.
 #[test]
 fn every_emitted_rstyle_id_is_defined_in_a_new_documents_styles() {
     let styles = build_new_doc_styles_xml(Default::default());
@@ -1253,10 +1140,7 @@ fn every_emitted_rstyle_id_is_defined_in_a_new_documents_styles() {
     }
 }
 
-/// Files written before the switch to Verbatim's ids still resolve their
-/// markers — the legacy arm in `from_style_id`. Dropping it early would
-/// silently strip the Cite marker from every document already saved, with
-/// the direct bold and size still making it look correct.
+/// Older saves used `Vimbatim*` ids; they must still resolve.
 #[test]
 fn legacy_vimbatim_style_ids_are_still_read() {
     for (id, expected) in [
@@ -1285,7 +1169,7 @@ fn test_style_marker_is_written_as_an_rstyle_reference() {
         }],
         heading: 0,
         alignment: Alignment::default(),
-        unsupported_xml: None,
+        ..Default::default()
     }];
     let xml = rebuild_document_xml(&fallback_preamble(), "", &paragraphs);
     // Verbatim's own id for a Cite, so a card written here is the same
@@ -1296,9 +1180,6 @@ fn test_style_marker_is_written_as_an_rstyle_reference() {
     );
 }
 
-/// The Emphasis markers round-trip through save/load, and independently
-/// of each other and of `box_format`/`style` — a run can be Block-styled
-/// and emphasized-but-not-boxed at the same time.
 #[test]
 fn test_emphasis_markers_survive_round_trip() {
     let paragraphs = vec![Paragraph {
@@ -1318,12 +1199,9 @@ fn test_emphasis_markers_survive_round_trip() {
                 ..Run::default()
             },
         ],
-        // A Block-marked run lives on a Block paragraph — that is where
-        // the marker round-trips from now that the four card styles ride
-        // on `pStyle` rather than an `<w:rStyle>` of their own.
         heading: 3,
         alignment: Alignment::default(),
-        unsupported_xml: None,
+        ..Default::default()
     }];
     let xml = rebuild_document_xml(&fallback_preamble(), "", &paragraphs);
     assert!(xml.contains("<w:vimbatimEmphasis/>"), "got: {xml}");
@@ -1387,13 +1265,10 @@ fn test_box_format_round_trip_through_parse_and_rebuild() {
         ],
         heading: 0,
         alignment: Alignment::default(),
-        unsupported_xml: None,
+        ..Default::default()
     }];
     let xml = rebuild_document_xml("<w:document>", "", &original);
     let reparsed = parse_document_xml(&xml, &no_styles(), &no_numbering()).unwrap();
-    // Parse-time run merging collapses "a"+"b" (identical formatting)
-    // into one run, so check the property holds across whatever runs
-    // remain rather than hardcoding a run count.
     assert!(reparsed[0].runs.iter().all(|r| r.box_format));
 }
 
@@ -1414,7 +1289,7 @@ fn test_real_file_round_trip_preserves_all_five_fixed_attributes() {
         }],
         heading: 0,
         alignment: Alignment::default(),
-        unsupported_xml: None,
+        ..Default::default()
     }];
     create_new_docx(&initial, &path, Default::default()).unwrap();
 
@@ -1423,9 +1298,6 @@ fn test_real_file_round_trip_preserves_all_five_fixed_attributes() {
     let (mut paragraphs, origin) = parse_docx(&path).unwrap();
     assert_eq!(paragraphs[0].runs[0].text, "hello");
 
-    // 3. Apply every attribute this plan fixed, directly on the parsed
-    //    model (mirroring what AppState::apply_card_style and
-    //    apply_formatting_to_selection do in the real app).
     paragraphs[0].heading = 1;
     paragraphs[0].alignment = Alignment::Center;
     paragraphs[0].runs[0].double_underline = true;
@@ -1436,9 +1308,6 @@ fn test_real_file_round_trip_preserves_all_five_fixed_attributes() {
     //    bare string).
     origin.save(&paragraphs, &path).unwrap();
 
-    // 5. Parse it again from scratch — a completely fresh read of the
-    //    file just written, proving the round trip survives a real
-    //    save/reload, not just an in-memory transformation.
     let (reparsed, _origin2) = parse_docx(&path).unwrap();
     assert_eq!(reparsed[0].heading, 1);
     assert_eq!(reparsed[0].alignment, Alignment::Center);
@@ -1452,10 +1321,7 @@ fn test_real_file_round_trip_preserves_all_five_fixed_attributes() {
 
 // ── regression tests against a real Verbatim-authored reference file ───
 
-/// Parses the actual file real Verbatim produced (the reference pair the
-/// `Round Trip Bug Fixes.md` tracker itself was built from) and confirms
-/// Emphasis's box now survives, using real Verbatim bytes rather than a
-/// hand-written XML fixture.
+/// Real Verbatim bytes, not a hand-written fixture.
 #[test]
 fn test_parses_real_verbatim_authored_emphasis_box() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -1500,10 +1366,6 @@ fn test_parses_real_verbatim_authored_emphasis_box() {
     assert!(run.highlight && run.highlight_color == "yellow");
 }
 
-/// Round-trips that same real Verbatim file through a real save/reload
-/// (ZIP write, not a bare string), confirming the fix survives the whole
-/// pipeline the app actually uses when a user opens a Verbatim file, edits
-/// it, and saves — not just an in-memory transformation.
 #[test]
 fn test_real_verbatim_file_emphasis_box_survives_save_and_reload() {
     let src = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -1546,17 +1408,6 @@ fn test_real_verbatim_file_emphasis_box_survives_save_and_reload() {
 
 #[test]
 fn test_rebuild_emits_capitalized_heading_styleid_matching_words_own_styles_xml() {
-    // Real Word documents (and every version of Microsoft Word itself)
-    // define the built-in heading styles with a capitalized styleId —
-    // <w:style w:type="paragraph" w:styleId="Heading1"> in word/styles.xml
-    // — and OOXML styleId references are matched case-sensitively. If
-    // rebuild_document_xml emits a differently-cased w:val, the saved
-    // paragraph's <w:pStyle> points at a styleId that doesn't exist in
-    // styles.xml (which this app never rewrites), so Word silently falls
-    // back to Normal: the heading's bold/size/outline-level vanish and it
-    // drops out of Word's Navigation pane, even though parsing it back
-    // into Vimbatim still shows a heading (apply_para_style lower-cases
-    // before matching, so it doesn't notice the mismatch).
     let paragraphs = vec![Paragraph {
         list: None,
         runs: vec![Run {
@@ -1565,55 +1416,185 @@ fn test_rebuild_emits_capitalized_heading_styleid_matching_words_own_styles_xml(
         }],
         heading: 1,
         alignment: Alignment::default(),
-        unsupported_xml: None,
+        ..Default::default()
     }];
     let xml = rebuild_document_xml("<w:document>", "", &paragraphs);
     assert!(xml.contains(r#"<w:pStyle w:val="Heading1"/>"#));
 }
 
-// ── block-level unsupported content detection ───────────────────────────
+// ── tables and Word comments ────────────────────────────────────────────
 
-#[test]
-fn test_detects_table_in_document_xml() {
-    let xml = "<w:document><w:body><w:tbl><w:tr><w:tc><w:p><w:r><w:t>cell</w:t></w:r></w:p></w:tc></w:tr></w:tbl></w:body></w:document>";
-    assert!(xml.contains("<w:tbl"));
+const TWO_ROW_TABLE: &str = r#"<w:tbl><w:tblPr><w:tblW w:w="0" w:type="auto"/></w:tblPr><w:tblGrid><w:gridCol w:w="100"/></w:tblGrid><w:tr w:rsidR="1"><w:trPr/><w:tc><w:p><w:r><w:rPr><w:b/></w:rPr><w:t>a1</w:t></w:r></w:p><w:p><w:r><w:t>more</w:t></w:r></w:p></w:tc><w:tc><w:p/></w:tc></w:tr><w:bookmarkStart w:id="9" w:name="b"/><w:tr><w:tc><w:tbl><w:tr><w:tc><w:p><w:r><w:t>inner</w:t></w:r></w:p></w:tc></w:tr></w:tbl><w:p/></w:tc><w:tc><w:p><w:r><w:t>b2</w:t></w:r></w:p></w:tc></w:tr><w:bookmarkEnd w:id="9"/></w:tbl>"#;
+
+fn text_para(text: &str) -> String {
+    format!("<w:p><w:r><w:t>{text}</w:t></w:r></w:p>")
+}
+
+fn parse_body(body: &str) -> Vec<Paragraph> {
+    let xml = format!("<w:document><w:body>{body}</w:body></w:document>");
+    parse_document_xml(&xml, &no_styles(), &no_numbering()).unwrap()
+}
+
+fn saved_body(paragraphs: &[Paragraph]) -> String {
+    rebuild_document_xml("<w:document>", "", paragraphs)
 }
 
 #[test]
-fn test_parse_docx_sets_has_unsupported_blocks_for_real_file_with_table() {
+fn table_round_trips_byte_identical_as_one_line_per_row() {
+    let body = format!(
+        "{}{TWO_ROW_TABLE}{TWO_ROW_TABLE}{}",
+        text_para("up"),
+        text_para("down")
+    );
+    let p = parse_body(&body);
+    let lines = paragraphs_to_plain_text(&p);
+    let rows: Vec<_> = lines.lines().collect();
+    assert_eq!(rows.len(), 6);
+    assert_eq!((rows[0], rows[5]), ("up", "down"));
+    assert_eq!(rows[1], "a1 more\t");
+    assert!(rows[2].starts_with("inner") && rows[2].ends_with("\tb2"));
+    assert!(p[1].runs[0].bold);
+    let saved = saved_body(&p);
+    assert!(
+        saved.contains(&format!("{TWO_ROW_TABLE}{TWO_ROW_TABLE}")),
+        "{saved}"
+    );
+    assert_eq!(
+        parse_document_xml(&saved, &no_styles(), &no_numbering()).unwrap(),
+        p
+    );
+}
+
+#[test]
+fn deleting_a_row_or_ending_on_a_table_still_saves_well_formed_xml() {
+    let mut p = parse_body(&format!("{TWO_ROW_TABLE}{}", text_para("x")));
+    p.remove(2);
+    p.remove(0);
+    let saved = saved_body(&p);
+    assert!(saved.contains("</w:tblGrid><w:bookmarkStart"), "{saved}");
+    assert!(
+        saved.ends_with("</w:tbl><w:p></w:p></w:body></w:document>"),
+        "{saved}"
+    );
+    let mut reader = quick_xml::Reader::from_str(&saved);
+    while !matches!(reader.read_event().unwrap(), Event::Eof) {}
+}
+
+const COMMENT_BODY: &str = r#"<w:p><w:r><w:t xml:space="preserve">one </w:t></w:r><w:commentRangeStart w:id="4"/><w:r><w:t>two</w:t></w:r></w:p><w:p><w:r><w:t>three</w:t></w:r><w:commentRangeEnd w:id="4"/><w:r><w:rPr><w:rStyle w:val="CommentReference"/></w:rPr><w:commentReference w:id="4"/></w:r><w:r><w:t xml:space="preserve"> four</w:t></w:r></w:p>"#;
+
+fn comment_tags(xml: &str) -> [usize; 3] {
+    ["commentRangeStart", "commentRangeEnd", "commentReference"]
+        .map(|tag| xml.matches(&format!("<w:{tag} w:id=")).count())
+}
+
+#[test]
+fn comment_anchors_survive_an_edit_to_their_paragraph() {
+    let mut p = parse_body(COMMENT_BODY);
+    assert!(saved_body(&p).contains(COMMENT_BODY), "{}", saved_body(&p));
+    crate::document_ops::sync_insert_char(&mut p, 5, 'X'); // inside "two"
+    let saved = saved_body(&p);
+    assert!(
+        saved.contains(r#"<w:commentRangeStart w:id="4"/><w:r><w:t>tXwo"#),
+        "{saved}"
+    );
+    assert_eq!(comment_tags(&saved), [1, 1, 1]);
+}
+
+#[test]
+fn deleting_commented_text_shrinks_then_drops_the_whole_comment() {
+    let mut p = parse_body(COMMENT_BODY);
+    // Takes the range's start and joins the two paragraphs.
+    crate::document_ops::sync_delete_range(&mut p, 2, 10);
+    assert_eq!(paragraphs_to_plain_text(&p), "onree four");
+    assert_eq!(comment_tags(&saved_body(&p)), [1, 1, 1]);
+    crate::document_ops::sync_delete_range(&mut p, 2, 5);
+    assert_eq!(comment_tags(&saved_body(&p)), [0, 0, 0]);
+}
+
+#[test]
+fn comments_without_text_and_beside_preserved_xml_are_written_once() {
+    // No range at all, first on a character and then in an empty paragraph.
+    let point = r#"<w:r><w:commentReference w:id="1"/></w:r>"#;
+    let p = parse_body(&format!("<w:p><w:r><w:t>ab</w:t></w:r>{point}</w:p>"));
+    assert_eq!(p[0].runs[1].comments, ["1"]);
+    assert_eq!(comment_tags(&saved_body(&p)), [1, 1, 1]);
+    let p = parse_body(&format!("<w:p>{point}</w:p>"));
+    assert_eq!(comment_tags(&saved_body(&p)), [1, 1, 1]);
+
+    // Starts in a paragraph kept as raw XML and ends in an ordinary one.
+    let raw = r#"<w:p><w:commentRangeStart w:id="2"/><w:hyperlink r:id="r"><w:r><w:t>link</w:t></w:r></w:hyperlink></w:p>"#;
+    let end = r#"<w:p><w:r><w:t>end</w:t></w:r><w:commentRangeEnd w:id="2"/><w:r><w:commentReference w:id="2"/></w:r></w:p>"#;
+    let mut p = parse_body(&format!("{raw}{end}"));
+    assert_eq!(comment_tags(&saved_body(&p)), [1, 1, 1]);
+    p.pop();
+    assert_eq!(comment_tags(&saved_body(&p)), [1, 1, 1]);
+
+    // Ends in a table row that outlives the paragraph it ended in.
+    let cell = r#"<w:tbl><w:tr><w:tc><w:p><w:commentRangeStart w:id="3"/><w:r><w:t>c</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"#;
+    let mut p = parse_body(&format!("{cell}{}", end.replace("\"2\"", "\"3\"")));
+    assert_eq!(comment_tags(&saved_body(&p)), [1, 1, 1]);
+    p.pop();
+    assert_eq!(comment_tags(&saved_body(&p)), [1, 1, 1]);
+}
+
+/// A real file with a table and a comment, edited, saved and reopened.
+#[test]
+fn tables_and_comments_survive_a_file_save() {
     let dir = std::env::temp_dir().join(format!("vimbatim_docx_table_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("with_table.docx");
+    create_new_docx(&[Paragraph::default()], &path, Default::default()).unwrap();
+    let comments = r#"<w:comments><w:comment w:id="4" w:author="Judge"><w:p><w:r><w:t>Cut this &amp; go</w:t></w:r></w:p></w:comment></w:comments>"#;
+    let source = std::fs::read(&path).unwrap();
+    let mut archive = ZipArchive::new(std::io::Cursor::new(source)).unwrap();
+    let mut writer = ZipWriter::new(std::fs::File::create(&path).unwrap());
+    for i in 0..archive.len() {
+        let file = archive.by_index_raw(i).unwrap();
+        if file.name() != "word/document.xml" {
+            writer.raw_copy_file(file).unwrap();
+        }
+    }
+    let opts = SimpleFileOptions::default();
+    writer.start_file("word/document.xml", opts).unwrap();
+    let body =
+        format!("<w:document><w:body>{COMMENT_BODY}{TWO_ROW_TABLE}<w:p/></w:body></w:document>");
+    writer.write_all(body.as_bytes()).unwrap();
+    writer.start_file("word/comments.xml", opts).unwrap();
+    writer.write_all(comments.as_bytes()).unwrap();
+    writer.finish().unwrap();
 
-    let paragraphs = vec![Paragraph {
-        list: None,
-        runs: vec![Run {
-            text: "before table".into(),
-            ..Run::default()
-        }],
-        heading: 0,
-        alignment: Alignment::default(),
-        unsupported_xml: None,
-    }];
-    create_new_docx(&paragraphs, &path, Default::default()).unwrap();
+    let (mut p, origin) = parse_docx(&path).unwrap();
+    assert_eq!(origin.comments["4"], "Judge: Cut this & go");
+    crate::document_ops::sync_insert_char(&mut p, 0, 'X');
+    origin.save(&p, &path).unwrap();
+    let (again, _) = parse_docx(&path).unwrap();
+    assert_eq!(again, p);
+    let mut archive = ZipArchive::new(std::fs::File::open(&path).unwrap()).unwrap();
+    let mut read = |name: &str| {
+        let mut s = String::new();
+        archive
+            .by_name(name)
+            .unwrap()
+            .read_to_string(&mut s)
+            .unwrap();
+        s
+    };
+    assert_eq!(read("word/comments.xml"), comments);
+    assert!(read("word/document.xml").contains(TWO_ROW_TABLE));
 
-    // create_new_docx has no table support itself, so this only confirms
-    // the negative case end-to-end through a real file — splicing a real
-    // <w:tbl> into a ZIP-written file for the positive case is
-    // significant extra machinery for marginal coverage beyond the
-    // already-passing test_detects_table_in_document_xml string check.
-    let (_paragraphs, origin) = parse_docx(&path).unwrap();
-    assert!(!origin.has_unsupported_blocks);
-
-    std::fs::remove_file(&path).ok();
-    std::fs::remove_dir(&dir).ok();
+    // In a brand-new file neither has anything to point at.
+    create_new_docx(&p, &path, Default::default()).unwrap();
+    let (plain, _) = parse_docx(&path).unwrap();
+    assert!(plain.iter().all(|q| q.table.is_none()));
+    assert!(plain
+        .iter()
+        .flat_map(|q| &q.runs)
+        .all(|r| r.comments.is_empty()));
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 // ── paragraph-style-based formatting (word/styles.xml resolution) ───────
 
-// Mirrors the shape real Word (and the "Verbatim" tool the user tested
-// with) actually writes for a named paragraph style: box+center+bold+
-// size live on the STYLE, not inline on each paragraph that uses it.
 const POCKET_STYLE_XML: &str = r#"<w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/><w:aliases w:val="Pocket"/><w:basedOn w:val="Normal"/><w:pPr><w:pBdr><w:top w:val="single" w:sz="24" w:space="1" w:color="auto"/><w:left w:val="single" w:sz="24" w:space="4" w:color="auto"/><w:bottom w:val="single" w:sz="24" w:space="1" w:color="auto"/><w:right w:val="single" w:sz="24" w:space="4" w:color="auto"/></w:pBdr><w:jc w:val="center"/></w:pPr><w:rPr><w:b/><w:sz w:val="52"/></w:rPr></w:style>"#;
 
 #[test]
@@ -1667,10 +1648,6 @@ fn test_paragraph_without_pstyle_is_unaffected_by_styles_map() {
 
 #[test]
 fn test_adjacent_runs_with_identical_formatting_merge_at_parse_time() {
-    // Word fragments runs at spell-check/revision boundaries even when
-    // formatting doesn't change; merging these once at parse time keeps
-    // every later per-keystroke edit as cheap on a loaded document as on
-    // a freshly-typed one (both O(runs), but this keeps `runs` small).
     let xml = "<w:document><w:body><w:p><w:r><w:rPr><w:b/></w:rPr><w:t>foo</w:t></w:r><w:r><w:rPr><w:b/></w:rPr><w:t>bar</w:t></w:r></w:p></w:body></w:document>";
     let paragraphs = parse_document_xml(xml, &no_styles(), &no_numbering()).unwrap();
     assert_eq!(paragraphs[0].runs.len(), 1);
@@ -1739,13 +1716,11 @@ fn test_rebuild_reemits_unsupported_xml_verbatim_when_present() {
         unsupported_xml: Some(
             "<w:hyperlink r:id=\"rId1\"><w:r><w:t>link text</w:t></w:r></w:hyperlink>".to_string(),
         ),
+        ..Default::default()
     }];
     let xml = rebuild_document_xml("<w:document>", "", &paragraphs);
     assert!(xml.contains("<w:hyperlink r:id=\"rId1\">"));
     assert!(xml.contains("link text"));
-    // The runs the app *did* manage to parse for display purposes must
-    // NOT also be independently re-emitted - unsupported_xml IS the
-    // paragraph's entire content on save.
     assert!(!xml.contains("ignored"));
 }
 
@@ -1777,7 +1752,7 @@ fn test_rebuild_emits_italic() {
         }],
         heading: 0,
         alignment: Alignment::default(),
-        unsupported_xml: None,
+        ..Default::default()
     }];
     let xml = rebuild_document_xml("<w:document>", "", &paragraphs);
     assert!(xml.contains("<w:i/>"));
@@ -1794,10 +1769,10 @@ fn test_rebuild_emits_font_ascii() {
         }],
         heading: 0,
         alignment: Alignment::default(),
-        unsupported_xml: None,
+        ..Default::default()
     }];
     let xml = rebuild_document_xml("<w:document>", "", &paragraphs);
-    assert!(xml.contains(r#"<w:rFonts w:ascii="Georgia"/>"#));
+    assert!(xml.contains(r#"<w:rFonts w:ascii="Georgia" w:hAnsi="Georgia"/>"#));
 }
 
 #[test]
@@ -1811,7 +1786,7 @@ fn test_rebuild_emits_color() {
         }],
         heading: 0,
         alignment: Alignment::default(),
-        unsupported_xml: None,
+        ..Default::default()
     }];
     let xml = rebuild_document_xml("<w:document>", "", &paragraphs);
     assert!(xml.contains(r#"<w:color w:val="FF0000"/>"#));
@@ -1827,7 +1802,7 @@ fn test_rebuild_omits_rpr_entirely_when_no_properties_set() {
         }],
         heading: 0,
         alignment: Alignment::default(),
-        unsupported_xml: None,
+        ..Default::default()
     }];
     let xml = rebuild_document_xml("<w:document>", "", &paragraphs);
     assert!(!xml.contains("<w:rPr>"));
@@ -1846,7 +1821,7 @@ fn test_italic_font_color_round_trip_through_parse_and_rebuild() {
         }],
         heading: 0,
         alignment: Alignment::default(),
-        unsupported_xml: None,
+        ..Default::default()
     }];
     let xml = rebuild_document_xml("<w:document>", "", &original);
     // rebuild_document_xml wraps in <w:body>...</w:body></w:document>,
@@ -1911,7 +1886,7 @@ fn test_parse_numbering_xml_extracts_numfmt_lvltext_font_per_numid() {
     );
     let map = parse_numbering_xml(&xml);
     assert_eq!(
-        map.get(&1),
+        map.get(&(1, 0)),
         Some(&(
             "bullet".to_string(),
             "\u{f0b7}".to_string(),
@@ -1919,7 +1894,7 @@ fn test_parse_numbering_xml_extracts_numfmt_lvltext_font_per_numid() {
         ))
     );
     assert_eq!(
-        map.get(&2),
+        map.get(&(2, 0)),
         Some(&("decimal".to_string(), "%1.".to_string(), None))
     );
 }
@@ -1980,7 +1955,7 @@ fn test_parses_numpr_into_paragraph_list() {
                    </w:p></w:body></w:document>";
     let mut numbering = HashMap::new();
     numbering.insert(
-        1u32,
+        (1u32, 0),
         (
             "bullet".to_string(),
             "\u{f0b7}".to_string(),
@@ -1992,7 +1967,8 @@ fn test_parses_numpr_into_paragraph_list() {
         paragraphs[0].list,
         Some(ListItem {
             kind: ListKind::BulletSolid,
-            level: 0
+            level: 0,
+            marker: None
         })
     );
 }
@@ -2016,7 +1992,7 @@ fn test_build_numbering_xml_returns_none_for_no_lists() {
         heading: 0,
         alignment: Alignment::default(),
         list: None,
-        unsupported_xml: None,
+        ..Default::default()
     }];
     assert!(build_numbering_xml(&paragraphs).is_none());
 }
@@ -2033,8 +2009,9 @@ fn test_build_numbering_xml_emits_all_13_abstract_nums_with_9_levels_each() {
         list: Some(ListItem {
             kind: ListKind::BulletSolid,
             level: 0,
+            marker: None,
         }),
-        unsupported_xml: None,
+        ..Default::default()
     }];
     let xml = build_numbering_xml(&paragraphs).unwrap();
     assert_eq!(xml.matches("<w:abstractNum ").count(), 13, "got: {xml}");
@@ -2061,12 +2038,7 @@ fn test_build_numbering_xml_emits_all_13_abstract_nums_with_9_levels_each() {
     );
 }
 
-/// Exhaustive ilvl 1-8 check against the *complete* real-Word cascade
-/// (not just ilvl 1-2, which the version of `cascade_level_xml` that
-/// first shipped in Task 3 checked — it collapsed cascade positions 1
-/// and 2 into one match arm, silently wrong at ilvl 3, 6 for both
-/// bullets and numbers; see that function's own doc comment for the
-/// full fix history).
+/// Checks every level 1-8 against Word's cascade.
 #[test]
 fn test_cascade_level_xml_matches_the_complete_real_word_cascade() {
     let bullet_expected = [
@@ -2127,8 +2099,9 @@ fn test_build_numbering_xml_emits_one_num_per_contiguous_list_run() {
             list: Some(ListItem {
                 kind: ListKind::NumberDecimalDot,
                 level: 0,
+                marker: None,
             }),
-            unsupported_xml: None,
+            ..Default::default()
         },
         Paragraph {
             runs: vec![Run {
@@ -2140,8 +2113,9 @@ fn test_build_numbering_xml_emits_one_num_per_contiguous_list_run() {
             list: Some(ListItem {
                 kind: ListKind::NumberDecimalDot,
                 level: 0,
+                marker: None,
             }),
-            unsupported_xml: None,
+            ..Default::default()
         },
         Paragraph {
             runs: vec![Run {
@@ -2151,7 +2125,7 @@ fn test_build_numbering_xml_emits_one_num_per_contiguous_list_run() {
             heading: 0,
             alignment: Alignment::default(),
             list: None,
-            unsupported_xml: None,
+            ..Default::default()
         },
         Paragraph {
             runs: vec![Run {
@@ -2163,8 +2137,9 @@ fn test_build_numbering_xml_emits_one_num_per_contiguous_list_run() {
             list: Some(ListItem {
                 kind: ListKind::NumberDecimalDot,
                 level: 0,
+                marker: None,
             }),
-            unsupported_xml: None,
+            ..Default::default()
         },
     ];
     let xml = build_numbering_xml(&paragraphs).unwrap();
@@ -2172,15 +2147,7 @@ fn test_build_numbering_xml_emits_one_num_per_contiguous_list_run() {
     assert_eq!(xml.matches("<w:num ").count(), 2, "got: {xml}");
 }
 
-/// Confirmed against real Word (`Lists.docx`'s six-different-bullets
-/// example, six immediately consecutive paragraphs each with their own
-/// numId): a `ListKind` change starts a new numbering run even with no
-/// non-list paragraph between them. An earlier version of
-/// `assign_list_num_ids` broke runs only on `list.is_some()` going
-/// false, silently collapsing all six styles onto one shared numId —
-/// caught by `test_real_lists_docx_survives_save_and_reload` resolving
-/// a saved `Checkmark` paragraph back as a different style entirely
-/// after a round trip.
+/// A `ListKind` change starts a new numId even between consecutive paragraphs.
 #[test]
 fn test_build_numbering_xml_gives_each_list_kind_its_own_num_even_with_no_break_between() {
     let paragraphs = vec![
@@ -2194,8 +2161,9 @@ fn test_build_numbering_xml_gives_each_list_kind_its_own_num_even_with_no_break_
             list: Some(ListItem {
                 kind: ListKind::BulletSolid,
                 level: 0,
+                marker: None,
             }),
-            unsupported_xml: None,
+            ..Default::default()
         },
         Paragraph {
             runs: vec![Run {
@@ -2207,8 +2175,9 @@ fn test_build_numbering_xml_gives_each_list_kind_its_own_num_even_with_no_break_
             list: Some(ListItem {
                 kind: ListKind::BulletHollow,
                 level: 0,
+                marker: None,
             }),
-            unsupported_xml: None,
+            ..Default::default()
         },
         Paragraph {
             runs: vec![Run {
@@ -2220,8 +2189,9 @@ fn test_build_numbering_xml_gives_each_list_kind_its_own_num_even_with_no_break_
             list: Some(ListItem {
                 kind: ListKind::BulletCheckmark,
                 level: 0,
+                marker: None,
             }),
-            unsupported_xml: None,
+            ..Default::default()
         },
     ];
     let xml = rebuild_document_xml("<w:document>", "", &paragraphs);
@@ -2269,8 +2239,9 @@ fn test_rebuild_emits_pstyle_and_numpr_for_list_paragraphs() {
             list: Some(ListItem {
                 kind: ListKind::BulletSolid,
                 level: 0,
+                marker: None,
             }),
-            unsupported_xml: None,
+            ..Default::default()
         },
         Paragraph {
             runs: vec![Run {
@@ -2282,8 +2253,9 @@ fn test_rebuild_emits_pstyle_and_numpr_for_list_paragraphs() {
             list: Some(ListItem {
                 kind: ListKind::BulletSolid,
                 level: 0,
+                marker: None,
             }),
-            unsupported_xml: None,
+            ..Default::default()
         },
     ];
     let xml = rebuild_document_xml("<w:document>", "", &paragraphs);
@@ -2314,8 +2286,9 @@ fn test_rebuild_gives_separate_list_runs_different_numids() {
             list: Some(ListItem {
                 kind: ListKind::NumberDecimalDot,
                 level: 0,
+                marker: None,
             }),
-            unsupported_xml: None,
+            ..Default::default()
         },
         Paragraph {
             runs: vec![Run {
@@ -2325,7 +2298,7 @@ fn test_rebuild_gives_separate_list_runs_different_numids() {
             heading: 0,
             alignment: Alignment::default(),
             list: None,
-            unsupported_xml: None,
+            ..Default::default()
         },
         Paragraph {
             runs: vec![Run {
@@ -2337,8 +2310,9 @@ fn test_rebuild_gives_separate_list_runs_different_numids() {
             list: Some(ListItem {
                 kind: ListKind::NumberDecimalDot,
                 level: 0,
+                marker: None,
             }),
-            unsupported_xml: None,
+            ..Default::default()
         },
     ];
     let xml = rebuild_document_xml("<w:document>", "", &paragraphs);
@@ -2356,7 +2330,7 @@ fn test_rebuild_omits_pstyle_numpr_for_non_list_paragraphs() {
         heading: 0,
         alignment: Alignment::default(),
         list: None,
-        unsupported_xml: None,
+        ..Default::default()
     }];
     let xml = rebuild_document_xml("<w:document>", "", &paragraphs);
     assert!(!xml.contains("ListParagraph"), "got: {xml}");
@@ -2381,8 +2355,9 @@ fn test_write_docx_includes_numbering_xml_and_plumbing_when_document_has_a_list(
         list: Some(ListItem {
             kind: ListKind::BulletSolid,
             level: 0,
+            marker: None,
         }),
-        unsupported_xml: None,
+        ..Default::default()
     }];
     create_new_docx(&paragraphs, &path, Default::default()).unwrap();
 
@@ -2435,7 +2410,7 @@ fn test_write_docx_omits_numbering_xml_when_document_has_no_list() {
         heading: 0,
         alignment: Alignment::default(),
         list: None,
-        unsupported_xml: None,
+        ..Default::default()
     }];
     create_new_docx(&paragraphs, &path, Default::default()).unwrap();
 
@@ -2447,7 +2422,7 @@ fn test_write_docx_omits_numbering_xml_when_document_has_no_list() {
     std::fs::remove_dir(&dir).ok();
 }
 
-// ── styles.xml plumbing (bug report: heading level missing in Word) ─────
+// ── styles.xml plumbing ──
 
 #[test]
 fn test_create_new_docx_includes_styles_xml_with_all_four_card_style_headings() {
@@ -2463,7 +2438,7 @@ fn test_create_new_docx_includes_styles_xml_with_all_four_card_style_headings() 
         heading: 0,
         alignment: Alignment::default(),
         list: None,
-        unsupported_xml: None,
+        ..Default::default()
     }];
     create_new_docx(&paragraphs, &path, Default::default()).unwrap();
 
@@ -2513,13 +2488,7 @@ fn test_create_new_docx_includes_styles_xml_with_all_four_card_style_headings() 
 
 #[test]
 fn test_create_new_docx_pocket_paragraph_round_trips_without_double_applying_style_defaults() {
-    // Regression risk flagged during review: now that a real Heading1
-    // style (with its own pBdr/b/sz) resolves, `apply_paragraph_style_
-    // defaults` seeds those as defaults before the paragraph's own
-    // direct <w:jc>/<w:pBdr>/<w:b>/<w:sz> (always emitted by
-    // rebuild_document_xml for a card-style paragraph) overwrite them —
-    // the run/paragraph that comes back must match exactly what went in,
-    // not some doubled or drifted value.
+    // Style defaults must not double or drift the direct formatting on round trip.
     let dir = std::env::temp_dir().join(format!(
         "vimbatim_pocket_no_doubleapply_{}",
         std::process::id()
@@ -2538,7 +2507,7 @@ fn test_create_new_docx_pocket_paragraph_round_trips_without_double_applying_sty
         heading: 1,
         alignment: Alignment::Center,
         list: None,
-        unsupported_xml: None,
+        ..Default::default()
     }];
     create_new_docx(&paragraphs, &path, Default::default()).unwrap();
 
@@ -2571,7 +2540,7 @@ fn test_real_file_round_trip_preserves_list_through_save() {
         heading: 0,
         alignment: Alignment::default(),
         list: None,
-        unsupported_xml: None,
+        ..Default::default()
     }];
     create_new_docx(&initial, &path, Default::default()).unwrap();
 
@@ -2579,6 +2548,7 @@ fn test_real_file_round_trip_preserves_list_through_save() {
     paragraphs[0].list = Some(ListItem {
         kind: ListKind::NumberUpperRoman,
         level: 0,
+        marker: None,
     });
     origin.save(&paragraphs, &path).unwrap();
 
@@ -2587,7 +2557,8 @@ fn test_real_file_round_trip_preserves_list_through_save() {
         reparsed[0].list,
         Some(ListItem {
             kind: ListKind::NumberUpperRoman,
-            level: 0
+            level: 0,
+            marker: None
         })
     );
 
@@ -2597,22 +2568,13 @@ fn test_real_file_round_trip_preserves_list_through_save() {
 
 // ── real Lists.docx regression (all four examples) ──────────────────────
 
-/// `Lists.docx`'s "Item One"/"Item Two"/"Item Three" text is reused
-/// verbatim by both the plain bulleted list (paragraphs 1-3) and the
-/// plain numbered list (paragraphs 5-7) — asserted by paragraph index,
-/// not by text search, since a text search can't distinguish the two.
-/// Every other example uses unique item text.
+/// Both plain lists reuse the same item text, so assert by index.
 #[test]
 fn test_parses_real_lists_docx_all_four_examples() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/lists_reference.docx");
     let (paragraphs, _origin) = parse_docx(&path).unwrap();
 
-    // By concatenated paragraph text, not a single run's text: some of
-    // this real Word file's own paragraphs split across multiple runs
-    // that can't merge (e.g. the intro sentences, whose middle run
-    // lacks the `xml:space="preserve"` its neighbors have, a genuine
-    // per-run formatting difference in the source file, not a parser
-    // gap) — a single-run search would miss those paragraphs entirely.
+    // Match by paragraph text: some source paragraphs can't merge into one run.
     let find = |text: &str| -> &Paragraph {
         paragraphs
             .iter()
@@ -2628,11 +2590,7 @@ fn test_parses_real_lists_docx_all_four_examples() {
             "index {i}"
         );
     }
-    // Index 4 is a genuinely blank line in the source file, written as a
-    // self-closing `<w:p/>`. The parser used to drop those entirely, which
-    // is why the numbered list below sat at 5-7 here — and why every blank
-    // line between cards disappeared from any Word-authored document this
-    // app opened and resaved.
+    // Index 4 is a blank `<w:p/>` in the source.
     assert!(
         paragraphs[4].runs.iter().all(|r| r.text.is_empty()),
         "index 4 is the file's blank line: {:?}",
@@ -2755,13 +2713,6 @@ fn test_real_lists_docx_survives_save_and_reload() {
     std::fs::remove_dir(&dir).ok();
 }
 
-/// Same bug as `test_rebuild_heading_wins_over_list_emits_exactly_one_
-/// pstyle`, but through the real save path (`DocxOrigin::save`, not a
-/// direct `rebuild_document_xml` call) against a real Word-produced file
-/// that already has lists — confirms the write-side guard holds even
-/// when `.list` is still set on a heading paragraph (i.e. even without
-/// `apply_card_style`'s own fix, which this test deliberately bypasses
-/// by mutating `heading` directly on an existing list item).
 #[test]
 fn test_real_lists_docx_heading_applied_to_a_list_item_survives_resave_as_one_pstyle() {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/lists_reference.docx");
@@ -2817,13 +2768,6 @@ fn test_real_lists_docx_heading_applied_to_a_list_item_survives_resave_as_one_ps
 
 // ── highlight/space-boundary regression (real Bug_Test.docx) ────────────
 
-/// Real repro file for the reported bug: a run boundary falls right at a
-/// space (a plain run, then a `w:highlight`ed word, then a plain run
-/// starting with a space) and neither edge run carries
-/// `xml:space="preserve"` — Word trims that space on open even though
-/// vimbatim showed it, because the flag was never derived from the run's
-/// actual text. Confirms the fix holds on parse→save, not just the
-/// synthetic case above.
 #[test]
 fn test_real_bug_test_docx_gains_xml_space_preserve_around_highlight_boundary_on_save() {
     let src =
@@ -2854,9 +2798,6 @@ fn test_real_bug_test_docx_gains_xml_space_preserve_around_highlight_boundary_on
         "got: {document_xml}"
     );
 
-    // Idempotence: reparsing the now-correct file and saving it again
-    // must not drift — the newly-added `xml:space="preserve"` should
-    // round-trip stably rather than only surviving the first save.
     let (reparsed, origin2) = parse_docx(&path).unwrap();
     origin2.save(&reparsed, &path).unwrap();
     let file2 = std::fs::File::open(&path).unwrap();
@@ -2876,7 +2817,7 @@ fn test_real_bug_test_docx_gains_xml_space_preserve_around_highlight_boundary_on
     std::fs::remove_dir(&dir).ok();
 }
 
-// ── multi-level (Phase 2) round trip ─────────────────────────────────────
+// ── multi-level round trip ──
 
 #[test]
 fn test_multilevel_list_round_trips_through_parse_and_rebuild() {
@@ -2891,8 +2832,9 @@ fn test_multilevel_list_round_trips_through_parse_and_rebuild() {
             list: Some(ListItem {
                 kind: ListKind::BulletSolid,
                 level: 0,
+                marker: None,
             }),
-            unsupported_xml: None,
+            ..Default::default()
         },
         Paragraph {
             runs: vec![Run {
@@ -2904,8 +2846,9 @@ fn test_multilevel_list_round_trips_through_parse_and_rebuild() {
             list: Some(ListItem {
                 kind: ListKind::BulletSolid,
                 level: 1,
+                marker: None,
             }),
-            unsupported_xml: None,
+            ..Default::default()
         },
     ];
     let xml = rebuild_document_xml(&fallback_preamble(), "", &original);
@@ -2915,14 +2858,16 @@ fn test_multilevel_list_round_trips_through_parse_and_rebuild() {
         reparsed[0].list,
         Some(ListItem {
             kind: ListKind::BulletSolid,
-            level: 0
+            level: 0,
+            marker: None
         })
     );
     assert_eq!(
         reparsed[1].list,
         Some(ListItem {
             kind: ListKind::BulletSolid,
-            level: 1
+            level: 1,
+            marker: None
         })
     );
 }
@@ -2959,9 +2904,6 @@ fn test_inline_picture_parses_as_an_object_run() {
     assert_eq!((image.cx, image.cy), (914400, 457200));
 }
 
-/// Bug: editing a paragraph that held a picture deleted the picture on the
-/// next save — the paragraph was only preserved as raw XML, which is
-/// dropped once the paragraph is edited.
 #[test]
 fn test_picture_survives_editing_its_paragraph() {
     let mut paragraphs =
@@ -3052,9 +2994,6 @@ const RELS: &str = r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.
 <Relationship Id="rId7" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="https://example.com/x.png" TargetMode="External"/>
 </Relationships>"#;
 
-/// A picture's bytes live in the original file under `word/`, found by its
-/// relationship id — whichever order the attributes come in, relative or
-/// package-absolute.
 #[test]
 fn test_image_bytes_resolves_relationship_ids() {
     let zip = zip_with(&[
@@ -3083,7 +3022,7 @@ fn test_image_bytes_is_none_for_external_or_missing_pictures() {
     assert_eq!(image_bytes(b"not a zip", "rId5"), None);
 }
 
-// ── Phase 9 Task 1b: superscript and subscript ─────────────────────────────
+// ── superscript and subscript ──
 
 #[test]
 fn vert_align_round_trips_through_docx() {
@@ -3187,7 +3126,7 @@ fn vert_align_survives_a_real_file_save_and_reload() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
-// ── Phase 9 Task 2b: footnote references ───────────────────────────────────
+// ── footnote references ──
 
 const FOOTNOTE_PARA: &str = "<w:document><w:body><w:p><w:r><w:t>Claim</w:t></w:r>\
     <w:r><w:rPr><w:rStyle w:val=\"FootnoteReference\"/></w:rPr><w:footnoteReference w:id=\"2\"/></w:r>\
@@ -3224,9 +3163,12 @@ fn editing_a_paragraph_keeps_its_footnote_reference() {
 #[test]
 fn footnote_text_is_read() {
     let xml = "<w:footnotes><w:footnote w:type=\"separator\" w:id=\"-1\"><w:p/></w:footnote>\
-               <w:footnote w:id=\"1\"><w:p><w:r><w:t>Source</w:t></w:r></w:p><w:p><w:r><w:t>text</w:t></w:r></w:p></w:footnote></w:footnotes>";
+               <w:footnote w:id=\"1\"><w:p><w:r><w:t>Source</w:t></w:r></w:p><w:p><w:r><w:t>text&#8217;s &amp;</w:t></w:r></w:p></w:footnote></w:footnotes>";
     let notes = parse_notes_xml(xml, NoteKind::Footnote);
-    assert_eq!(notes.get("1").map(String::as_str), Some("Source text"));
+    assert_eq!(
+        notes.get("1").map(String::as_str),
+        Some("Source text\u{2019}s &")
+    );
     assert!(!notes.contains_key("-1"));
 }
 
@@ -3335,7 +3277,7 @@ fn saving_after_an_edit_keeps_the_reference_and_footnotes_xml_byte_identical() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
-// ── Phase 9 Task 3b: inserting new pictures ────────────────────────────────
+// ── inserting new pictures ──
 
 fn picture_para(bytes: Vec<u8>) -> Vec<Paragraph> {
     use crate::document::{Drawing, NewMedia, OBJECT_CHAR};
@@ -3449,11 +3391,7 @@ fn saving_twice_adds_media_once() {
     std::fs::remove_file(&path).ok();
 }
 
-/// A Word file with its own picture: inserting one adds a relationship and
-/// part that clash with nothing, keeps the original picture's bytes, and
-/// saving the same live document again (the tab keeps its original origin
-/// and `new_media`) still writes it once. A second insert after reopening
-/// gets the next free names.
+/// Inserting beside an existing picture must not clash, and resaving must not duplicate.
 #[test]
 fn picture_added_to_a_file_that_has_one() {
     let path = std::env::temp_dir().join(format!("vimbatim-pic4-{}.docx", std::process::id()));
@@ -3542,9 +3480,6 @@ fn picture_added_to_a_file_that_has_one() {
     std::fs::remove_file(&path).ok();
 }
 
-/// A package whose relationships part can't take a new entry fails the save
-/// and leaves the file on disk untouched, rather than writing a picture that
-/// points at nothing.
 #[test]
 fn picture_save_refuses_a_package_it_cannot_patch() {
     let path = std::env::temp_dir().join(format!("vimbatim-pic5-{}.docx", std::process::id()));
@@ -3698,7 +3633,7 @@ fn undertag_in_a_file_that_already_defines_it_adds_no_duplicate() {
     std::fs::remove_file(&path).ok();
 }
 
-/// Review Focus 1: a document with no undertag leaves styles.xml byte-identical.
+/// A document with no undertag leaves styles.xml byte-identical.
 #[test]
 fn saving_without_an_undertag_leaves_styles_untouched() {
     let src = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -3719,6 +3654,7 @@ fn undertag_list_item_writes_one_pstyle() {
     p.list = Some(ListItem {
         kind: ListKind::BulletSolid,
         level: 0,
+        marker: None,
     });
     let xml = rebuild_document_xml("<w:document>", "", &[p]);
     assert_eq!(xml.matches("<w:pStyle").count(), 1, "{xml}");
@@ -3990,4 +3926,111 @@ fn a_superscript_note_reference_keeps_its_vert_align_through_save() {
     let r = back[0].runs.iter().find(|r| r.footnote.is_some()).unwrap();
     assert_eq!(r.vert_align, VertAlign::Super);
     std::fs::remove_dir_all(&dir).ok();
+}
+
+// ── inherited styles, nested numbering, fonts ───────────────────────────
+
+fn styled_runs(styles_xml: &str, body: &str) -> Vec<Paragraph> {
+    let xml = format!("<w:document><w:body>{body}</w:body></w:document>");
+    parse_document_xml(&xml, &parse_styles_xml(styles_xml), &no_numbering()).unwrap()
+}
+
+#[test]
+fn styles_inherit_through_based_on_and_can_switch_formatting_off() {
+    let styles = r#"<w:styles>
+        <w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:rPr><w:sz w:val="22"/></w:rPr></w:style>
+        <w:style w:type="paragraph" w:styleId="Child"><w:basedOn w:val="Parent"/><w:rPr><w:b w:val="0"/></w:rPr></w:style>
+        <w:style w:type="paragraph" w:styleId="Parent"><w:basedOn w:val="Normal"/><w:pPr><w:jc w:val="center"/></w:pPr><w:rPr><w:b/><w:u w:val="single"/></w:rPr></w:style>
+        <w:style w:type="paragraph" w:styleId="LoopA"><w:basedOn w:val="LoopB"/><w:rPr><w:b/></w:rPr></w:style>
+        <w:style w:type="paragraph" w:styleId="LoopB"><w:basedOn w:val="LoopA"/></w:style>
+        </w:styles>"#;
+    let para = |style: &str| {
+        let body = format!(
+            r#"<w:p><w:pPr><w:pStyle w:val="{style}"/></w:pPr><w:r><w:t>x</w:t></w:r></w:p>"#
+        );
+        styled_runs(styles, &body).remove(0)
+    };
+    let child = para("Child");
+    assert_eq!(child.alignment, Alignment::Center);
+    let run = &child.runs[0];
+    // Normal's own size stays out, as it does for unstyled paragraphs.
+    assert_eq!((run.bold, run.underline, run.size), (false, true, 0));
+    assert!(para("LoopB").runs[0].bold);
+}
+
+#[test]
+fn nested_list_levels_keep_their_own_markers_through_a_save() {
+    let lvl = |i: u8, fmt: &str, text: &str| {
+        format!(
+            r#"<w:lvl w:ilvl="{i}"><w:numFmt w:val="{fmt}"/><w:lvlText w:val="{text}"/></w:lvl>"#
+        )
+    };
+    let source = format!(
+        r#"<w:numbering><w:abstractNum w:abstractNumId="0">{}{}{}</w:abstractNum><w:num w:numId="5"><w:abstractNumId w:val="0"/><w:lvlOverride w:ilvl="2">{}</w:lvlOverride></w:num></w:numbering>"#,
+        lvl(0, "decimal", "%1."),
+        lvl(1, "lowerLetter", "%2."),
+        lvl(2, "decimal", "%3."),
+        lvl(2, "upperRoman", "%3."),
+    );
+    let item = |level: u8, num: u32| {
+        format!(
+            r#"<w:p><w:pPr><w:numPr><w:ilvl w:val="{level}"/><w:numId w:val="{num}"/></w:numPr></w:pPr><w:r><w:t>x</w:t></w:r></w:p>"#
+        )
+    };
+    let body = format!("{}{}{}", item(0, 5), item(1, 5), item(2, 5));
+    let xml = format!("<w:document><w:body>{body}</w:body></w:document>");
+    let first = parse_document_xml(&xml, &no_styles(), &parse_numbering_xml(&source)).unwrap();
+    let markers: Vec<_> = first
+        .iter()
+        .map(|p| p.list.unwrap().marker_kind())
+        .collect();
+    assert_eq!(
+        markers,
+        [
+            ListKind::NumberDecimalDot,
+            ListKind::NumberLowerLetterDot,
+            ListKind::NumberUpperRoman
+        ]
+    );
+    // Only the level that differs from Word's default needs remembering.
+    assert_eq!(first[1].list.unwrap().marker, None);
+
+    let numbering = build_numbering_xml(&first).unwrap();
+    let saved = rebuild_document_xml("<w:document>", "", &first);
+    let again = parse_document_xml(&saved, &no_styles(), &parse_numbering_xml(&numbering)).unwrap();
+    assert_eq!(first, again);
+}
+
+#[test]
+fn lists_inside_preserved_xml_keep_their_numbering() {
+    let source = r#"<w:numbering><w:abstractNum w:abstractNumId="3"/><w:num w:numId="7"><w:abstractNumId w:val="3"/></w:num></w:numbering>"#;
+    let list = |kind| {
+        Some(ListItem {
+            kind,
+            level: 0,
+            marker: None,
+        })
+    };
+    let own = Paragraph {
+        list: list(ListKind::BulletSolid),
+        runs: vec![Run::default()],
+        ..Default::default()
+    };
+    let plan = plan_numbering(std::slice::from_ref(&own), Some(source));
+    let xml = plan.xml.unwrap();
+    assert!(xml.contains(r#"<w:num w:numId="7"><w:abstractNumId w:val="3"/></w:num>"#));
+    assert!(xml.contains(r#"<w:num w:numId="8"><w:abstractNumId w:val="4"/></w:num>"#));
+    assert!(xml.rfind("<w:abstractNum ").unwrap() < xml.find("<w:num ").unwrap());
+    let doc = rebuild_document_xml_with("<w:document>", "", &[own], &[], plan.num_base);
+    assert!(doc.contains(r#"<w:numId w:val="8"/>"#));
+    // No list of our own: the source part is kept as it was.
+    assert_eq!(plan_numbering(&[], Some(source)).xml.unwrap(), source);
+}
+
+#[test]
+fn a_font_given_only_as_hansi_is_read_and_written_back() {
+    let xml = wrap_run_xml(r#"<w:rPr><w:rFonts w:hAnsi="Georgia"/></w:rPr>"#);
+    let p = parse_document_xml(&xml, &no_styles(), &no_numbering()).unwrap();
+    assert_eq!(p[0].runs[0].font.as_deref(), Some("Georgia"));
+    assert!(run_props_xml(&p[0].runs[0]).contains(r#"w:ascii="Georgia" w:hAnsi="Georgia""#));
 }

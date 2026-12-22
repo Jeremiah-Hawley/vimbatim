@@ -1,7 +1,4 @@
-//! Mouse text selection across the chat's text blocks. GPUI has no
-//! selectable text, so the sidebar numbers every text block it draws, maps
-//! mouse positions to `(block, byte)` through each block's `TextLayout`, and
-//! paints the selected range as one more highlight.
+//! Mouse selection over the chat's numbered text blocks (GPUI has no selectable text).
 use gpui::{HighlightStyle, Hsla};
 use std::ops::Range;
 
@@ -62,9 +59,7 @@ impl TextSelection {
     }
 }
 
-/// Adds the selection's background to a block's existing highlights.
-/// `with_highlights` wants ranges that don't overlap, so the existing ranges
-/// are split at the selection's edges rather than overlaid.
+/// `with_highlights` needs non-overlapping ranges, so existing ones are split.
 pub fn with_selection(
     highlights: Vec<(Range<usize>, HighlightStyle)>,
     selected: Option<Range<usize>>,

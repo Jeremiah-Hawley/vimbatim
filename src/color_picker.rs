@@ -88,9 +88,7 @@ impl CustomColorPicker {
     }
 }
 
-/// Where `pos` falls along a strip, as 0.0..=1.0. Clamped, so dragging past
-/// either end saturates instead of wrapping, and a zero-width strip (one that
-/// hasn't been painted yet) reads 0.0 rather than NaN.
+/// Fraction along a strip, clamped to 0..=1; 0 for an unpainted (zero-width) strip.
 fn fraction(pos: Pixels, origin: Pixels, size: Pixels) -> f32 {
     if size.as_f32() <= 0.0 {
         return 0.0;
@@ -98,9 +96,7 @@ fn fraction(pos: Pixels, origin: Pixels, size: Pixels) -> f32 {
     ((pos.as_f32() - origin.as_f32()) / size.as_f32()).clamp(0.0, 1.0)
 }
 
-/// Black or white, whichever reads against `hex`. Standard perceived-brightness
-/// weighting; extracted from `color_button` so it can be unit tested (the
-/// button itself returns an opaque `impl IntoElement`).
+/// Black or white, whichever reads against `hex`.
 pub fn contrast_text(hex: u32) -> u32 {
     let r = ((hex >> 16) & 0xFF) as f32;
     let g = ((hex >> 8) & 0xFF) as f32;
@@ -123,10 +119,7 @@ pub fn render_picker(
     let current = picker.hex();
     let entity = cx.entity();
 
-    // Saturation/lightness square. No color math: the base is the pure hue,
-    // one horizontal overlay desaturates leftward, and two stacked half-height
-    // overlays lighten upward and darken downward. That's HSL space, and it
-    // maps straight onto `set_sat_light`'s (s, 1 - l).
+    // HSL square: hue base, a horizontal desaturation overlay, two vertical light/dark overlays.
     let sv_entity = entity.clone();
     let square = div()
         .id("picker-sv")
@@ -250,12 +243,8 @@ pub fn render_picker(
             }),
         );
 
-    // Move/up live on the picker root so a drag keeps tracking when the cursor
-    // leaves the strip it started on.
-    //
-    // ponytail: a drag that leaves the whole picker stops updating until it
-    // comes back (values clamp, nothing breaks). Promote these to window-level
-    // listeners only if that actually annoys someone.
+    // ponytail: a drag leaving the whole picker pauses until it returns; use window-level listeners
+    // if that annoys.
     div()
         .id("custom-color-picker")
         .flex()
@@ -313,11 +302,7 @@ pub fn render_picker(
 
 #[cfg(test)]
 mod tests {
-    // Import only what's under test, not `super::*` — color_picker.rs has
-    // `use gpui::*;` at module scope, and gpui exports its own `test`
-    // attribute macro (for async GPUI tests) that shadows std's `#[test]` and
-    // sends the test-attribute expansion into infinite recursion if it's in
-    // scope here. Same reason as `text_editor.rs`'s test module.
+    // Not `super::*`: gpui's `test` macro would recurse with std's `#[test]`.
     use super::{contrast_text, hex_to_hsla, hsla_to_hex, parse_hex, CustomColorPicker};
     use gpui::{point, px, Bounds, Pixels, Size};
 

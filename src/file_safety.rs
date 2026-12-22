@@ -206,9 +206,6 @@ pub fn snapshot_before_save(root: &Path, path: &Path, keep: usize) {
     }
 }
 
-/// `.docx` files directly in `dir` (not recursive) that are not in `seen` and
-/// whose names do not start with `~$` (Word lock files), sorted by name. A
-/// missing or unreadable `dir` gives an empty list.
 pub fn new_docx_files(dir: &Path, seen: &HashSet<PathBuf>) -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return vec![];

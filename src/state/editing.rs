@@ -1,4 +1,6 @@
-use super::vim_motion::{char_right, clamp_to_char_boundary, word_backward};
+use super::vim_motion::{
+    char_left, char_right, clamp_to_char_boundary, line_end, line_start, word_backward,
+};
 use super::*;
 use crate::app::command::AppCommand;
 use crate::app::repository::{SettingsRepository, WorkspaceRepository};
@@ -31,9 +33,7 @@ pub(super) fn clipboard_text(paras: &[Paragraph]) -> (String, String) {
 }
 
 impl AppState {
-    /// Inserts `paragraphs` before paragraph `at` of tab `tab` as one undo
-    /// step there. A blank target is replaced rather than appended to.
-    /// `false` when the tab is gone, `at` is past the end, or nothing to insert.
+    /// One undo step; a blank target line is replaced.
     pub(crate) fn insert_paragraphs_into(
         &mut self,
         tab: TabId,
@@ -173,7 +173,7 @@ impl AppState {
 
     /// Opens the tab bar's one-line prompt for a Quick Card name.
     pub(crate) fn ask_quick_card_name(&mut self) {
-        self.ui.quick_card_prompt = true;
+        self.ui.prompt_kind = PromptKind::QuickCard;
         self.ui.speech_prompt = Some(String::new());
     }
 
@@ -195,6 +195,12 @@ impl AppState {
         let profile = &self.preferences.quick_card_profile;
         let Some(card) = crate::quick_cards::load(&self.quick_cards_root, profile, &word) else {
             return self.info(format!("No Quick Card named {word}"));
+        };
+        if self.refuse_table_in(start, cur) {
+            return;
+        }
+        let Some(tab) = self.workspace.tabs.get(self.workspace.active_tab) else {
+            return;
         };
         let (paras, end) =
             crate::quick_cards::expand_into(tab.document.paragraphs(), start, cur, &card);
@@ -225,7 +231,11 @@ impl AppState {
     /// Inserts the section under `heading` (a paragraph index in that file) at the cursor.
     pub(crate) fn insert_from_file(&mut self, path: &Path, heading: usize) -> bool {
         let section = match self.paragraphs_for_path(path) {
-            Ok(p) => crate::outline_cache::section(&p, heading),
+            Ok(p) => {
+                let mut section = crate::outline_cache::section(&p, heading);
+                crate::document_ops::strip_note_refs(&mut section);
+                section
+            }
             Err(e) => {
                 self.info(format!("Could not read {}: {e}", path.display()));
                 return false;
@@ -238,33 +248,109 @@ impl AppState {
         self.insert_at_cursor(section)
     }
 
-    /// What the scoped palette searches. Reads no files.
-    pub(crate) fn palette_sources(
-        &mut self,
-        query: &str,
-    ) -> crate::command_palette::PaletteSources {
-        // ponytail: tub files parse on the UI thread the first time (then cached); move to the background if a big tub stutters.
-        let mut tub = Vec::new();
-        if crate::command_palette::split_prefix(query).0 == Some('v') {
-            for path in self
-                .preferences
-                .tub_files
-                .clone()
-                .lines()
-                .map(str::trim)
-                .filter(|l| !l.is_empty())
-            {
-                let path = PathBuf::from(path);
-                let name = path
-                    .file_name()
-                    .map_or_else(String::new, |n| n.to_string_lossy().into());
-                if let Ok(p) = self.paragraphs_for_path(&path) {
-                    for (i, _, text) in crate::outline_cache::headings(&p) {
-                        tub.push((format!("{text} \u{2014} {name}"), path.clone(), i));
-                    }
-                }
+    /// The files and folders in the user's block groups.
+    pub(crate) fn block_entries(&self) -> Vec<crate::blocks::Entry> {
+        let home = std::env::home_dir();
+        crate::blocks::parse_entries(&self.preferences.tub_files, home.as_deref())
+    }
+
+    pub(crate) fn block_groups(&self) -> Vec<String> {
+        let mut groups: Vec<String> = Vec::new();
+        for g in self.block_entries().into_iter().filter_map(|e| e.group) {
+            if !groups.contains(&g) {
+                groups.push(g);
             }
         }
+        groups
+    }
+
+    /// Asks which block group `path` should go in.
+    pub(crate) fn ask_block_group(&mut self, path: PathBuf) {
+        self.ui.prompt_kind = PromptKind::BlockGroup(path);
+        self.ui.speech_prompt = Some(String::new());
+    }
+
+    pub(crate) fn ask_block_group_for_open_file(&mut self) {
+        let tab = self.workspace.tabs.get(self.workspace.active_tab);
+        match tab.and_then(|t| t.file_path.clone()) {
+            Some(path) => self.ask_block_group(path),
+            None => self.info("Save this file before adding it to a block group"),
+        }
+    }
+
+    pub(crate) fn add_to_block_group(&mut self, group: &str, path: &Path) {
+        let home = std::env::home_dir();
+        let line = match crate::blocks::entry_line(group, path, home.as_deref()) {
+            Ok(line) => line,
+            Err(e) => return self.info(e),
+        };
+        let old = self.preferences.tub_files.trim_end();
+        let text = format!("{old}\n{line}").trim_start().to_string();
+        let before = self.block_entries().len();
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let group = group.trim();
+        if crate::blocks::parse_entries(&text, home.as_deref()).len() == before {
+            return self.info(format!("{name} is already in {group}"));
+        }
+        self.set_tub_files(&text);
+        self.info(format!("Added {name} to {group}"));
+    }
+
+    /// Inserts one block at the cursor, or the whole file when `heading` is `None`, and leaves the
+    /// cursor after it so the next one follows.
+    pub(crate) fn insert_block(&mut self, path: &Path, heading: Option<&(usize, String)>) -> bool {
+        let paras = match self.paragraphs_for_path(path) {
+            Ok(p) => p,
+            Err(e) => {
+                self.info(format!("Could not read {}: {e}", path.display()));
+                return false;
+            }
+        };
+        let mut section = match heading {
+            None => paras.to_vec(),
+            Some((at, text)) => {
+                // The file may have changed since it was listed, so go by the heading's text.
+                let found = crate::outline_cache::headings(&paras)
+                    .into_iter()
+                    .filter(|(_, _, t)| t == text)
+                    .min_by_key(|(i, _, _)| i.abs_diff(*at));
+                match found {
+                    Some((i, _, _)) => crate::outline_cache::section(&paras, i),
+                    None => Vec::new(),
+                }
+            }
+        };
+        if section.is_empty() {
+            self.info("That block is no longer in the file");
+            return false;
+        }
+        crate::document_ops::strip_note_refs(&mut section);
+        let Some(tab) = self.workspace.tabs.get(self.workspace.active_tab) else {
+            return false;
+        };
+        let blank = crate::document_ops::is_blank_document(tab.document.paragraphs());
+        let at = if blank {
+            0
+        } else {
+            self.cursor_insert_index(tab.id)
+        };
+        let last = at + section.len() - 1;
+        if !self.insert_at_cursor(section) {
+            return false;
+        }
+        let tab = &mut self.workspace.tabs[self.workspace.active_tab];
+        let index = tab.document.plain_text_index();
+        let end = index.paragraph_starts[last + 1];
+        // Past the last paragraph there is no newline to step back over.
+        let newline = usize::from(last + 1 < tab.document.paragraphs().len());
+        tab.cursor = end - newline;
+        tab.selection = None;
+        tab.pending_scroll_to_cursor = true;
+        true
+    }
+
+    /// What the scoped palette searches. Reads no files.
+    pub(crate) fn palette_sources(&self) -> crate::command_palette::PaletteSources {
         crate::command_palette::PaletteSources {
             dropzone: self
                 .ui
@@ -277,7 +363,6 @@ impl AppState {
                 &self.preferences.quick_card_profile,
             ),
             files: crate::outline_cache::flatten_files(&self.workspace.file_tree),
-            tub,
         }
     }
 
@@ -438,6 +523,11 @@ impl AppState {
         }
         self.push_undo_snapshot();
         let doc = &mut self.workspace.tabs[self.workspace.active_tab].document;
+        for (new, old) in paras.iter_mut().zip(doc.paragraphs()) {
+            if old.table.is_some() {
+                *new = old.clone(); // `f` can't reorder, so the rows line up
+            }
+        }
         doc.replace_paragraphs(paras);
         doc.is_modified = true;
     }
@@ -560,7 +650,7 @@ impl AppState {
         }
     }
 
-    /// Repair Paragraph Integrity (D7): breaks the paragraph before `phrase`
+    /// Repair Paragraph Integrity: breaks the paragraph before `phrase`
     /// when it occurs exactly once in the body of card `card`. One undo step.
     pub fn repair_break_at(&mut self, card: usize, phrase: &str) -> bool {
         let Some(tab) = self.workspace.tabs.get(self.workspace.active_tab) else {
@@ -572,6 +662,10 @@ impl AppState {
         };
         let &(para, start, doc) = parts.iter().rev().find(|x| x.1 <= off).unwrap();
         let mut paras = tab.document.paragraphs().to_vec();
+        if paras[para].table.is_some() {
+            self.refuse_table_if(true);
+            return false;
+        }
         if !crate::cutting::split_paragraph_at_offset(&mut paras, para, off - start) {
             return false; // already starts a paragraph
         }
@@ -700,9 +794,7 @@ impl AppState {
             })
     }
 
-    /// The active tab's selection, else the cursor's section, as paragraphs.
-    /// Every caller sends these out of the tab (speech doc, dropzone, Quick
-    /// Card, rich-text copy), so note references are stripped here.
+    /// Selection, else cursor's section; note refs are stripped since it leaves the tab.
     pub(crate) fn copy_source(&self) -> Option<Vec<Paragraph>> {
         let tab = self.workspace.tabs.get(self.workspace.active_tab)?;
         let paras = tab.document.paragraphs();
@@ -718,19 +810,7 @@ impl AppState {
     }
 
     pub fn new() -> Self {
-        /*
-         * Initialises the application with a single empty tab, the sidebar visible,
-         * the settings modal hidden, and the working directory restored from
-         * settings.conf's `working_directory` line (`load_working_directory`),
-         * falling back to `default_working_directory()` (the user's home
-         * directory) when there's no persisted prior working directory. The
-         * file tree is populated by scanning that directory for .docx files,
-         * then persisted nav-pane expansion (`expanded_dirs`) is re-applied
-         * via `workspace::restore_expanded_dirs`. Keybindings and vim mode
-         * are loaded from settings.conf, resolved via `settings_conf_path()`
-         * (next to the running executable, not the process's CWD — see that
-         * function's own doc comment).
-         */
+        // A single empty tab; settings, working directory, tree expansion and keybinds are loaded.
         let settings_path = settings_conf_path();
         let settings_path = settings_path.as_path();
         let preferences = SettingsStore::new(settings_path.to_path_buf())
@@ -748,10 +828,7 @@ impl AppState {
         let keybinds = crate::keybinds::Keybinds::load(settings_path);
         let vim_keybinds = crate::vim_keybinds::VimKeybinds::load(settings_path);
         let vim_enabled = crate::keybinds::load_vim_enabled(settings_path);
-        // Present only if the user has actually imported one — a missing
-        // file is the normal "never imported" state, not an error. Like
-        // `user_dictionary_path()`, always the real global path regardless
-        // of the `settings_path` this constructor was given.
+        // Missing file means no custom theme was imported.
         let custom_theme = std::fs::read_to_string(custom_theme_path())
             .ok()
             .and_then(|s| crate::theme::parse_custom_theme_toml(&s));
@@ -800,9 +877,7 @@ impl AppState {
                 &std::fs::read_to_string(autocorrect_list_path()).unwrap_or_default(),
             ),
             sidebar_mode: SidebarMode::default(),
-            // Recovery scanning happens after the window opens on GPUI's
-            // background executor; startup must not recursively walk the
-            // recovery directory on the UI thread.
+            // Recovery is scanned after the window opens, off the UI thread.
             recovery: RecoveryState {
                 pending_entries: Vec::new(),
             },
@@ -877,13 +952,7 @@ impl AppState {
         self.ui.welcome_visible = false;
     }
 
-    /// Adds a word to the user dictionary and appends it to
-    /// `user_dictionary.txt`, so it survives a restart.
-    ///
-    /// The in-memory insert is what makes the squiggles vanish: the editor
-    /// recomputes misspelled ranges for visible rows every frame, so there is
-    /// nothing to invalidate — the next paint simply doesn't flag it, in this
-    /// document and every other open tab at once.
+    /// Adds to the user dictionary and persists it.
     pub fn add_to_user_dictionary(&mut self, word: &str) {
         // Sibling of whichever settings.conf this state is bound to, so a
         // test's temp settings path carries its dictionary along with it.
@@ -891,10 +960,7 @@ impl AppState {
         self.add_to_user_dictionary_at(word, &path);
     }
 
-    /// `add_to_user_dictionary` with the backing file named explicitly —
-    /// matching the `load_custom_colors`/`save_custom_colors` convention in
-    /// this file, and so that tests can point at a temp path instead of
-    /// appending to the real user's dictionary.
+    /// With an explicit path, for tests.
     pub fn add_to_user_dictionary_at(&mut self, word: &str, path: &Path) {
         let word = word.trim().to_lowercase();
         if word.is_empty() || !Rc::make_mut(&mut self.user_dictionary).insert(word.clone()) {
@@ -916,13 +982,7 @@ impl AppState {
         }
     }
 
-    /// Replaces a misspelled word with a chosen suggestion.
-    ///
-    /// Composed entirely from methods the mouse handlers already use — select
-    /// the word's (line, col) span, then type over it. That's not just brevity:
-    /// `insert_str` already pushes to the undo stack and bumps
-    /// `content_version`, so a spelling fix is undoable and re-snapshotted for
-    /// crash recovery without this method knowing either concept exists.
+    /// Uses the normal selection and insert path, so it is undoable.
     pub fn replace_spell_target(&mut self, target: &SpellTarget, replacement: &str) {
         let original_alignment = self
             .workspace
@@ -976,16 +1036,7 @@ impl AppState {
         }
     }
 
-    /// Word counts for the active tab, for the word-count panel.
-    ///
-    /// A Tag line's words and a highlighted run's words are counted
-    /// separately and summed, so text that is *both* (a highlighted word
-    /// inside a tag line) counts twice — deliberate: it is read once as part
-    /// of the tag, and the double-count is the conservative direction for a
-    /// speech-time estimate. Highlighted words are counted per run rather than
-    /// across run boundaries; adjacent same-format runs are already fused by
-    /// `merge_adjacent_same_format_runs`, so a highlighted phrase is one run
-    /// and counts correctly.
+    /// A highlighted word in a tag counts twice (deliberate, conservative).
     pub fn document_stats(&self) -> DocumentStats {
         self.workspace
             .tabs
@@ -1026,17 +1077,7 @@ impl AppState {
         self.ui.timer_popped_out = popped;
     }
 
-    /// Words in the active tab's selection that get read aloud — highlighted
-    /// runs plus every run marked Tag or Cite. Feeds the timer's WPM readout.
-    ///
-    /// `None` (rather than 0) when there is no selection at all, so the caller
-    /// can tell "nothing selected" from "selected text that nobody reads".
-    ///
-    /// Driven off run style markers, unlike `document_stats`, which predates
-    /// them and still recognises a Tag by `Paragraph.heading`. Markers are what
-    /// every command written since uses, and they survive reformatting; a
-    /// document imported from another editor with no markers at all will
-    /// under-count here.
+    /// Highlighted plus Tag/Cite runs; `None` when nothing is selected.
     pub fn spoken_words_in_selection(&self) -> Option<usize> {
         let tab = self.workspace.tabs.get(self.workspace.active_tab)?;
         let (a, f) = tab.selection?;
@@ -1160,10 +1201,7 @@ impl AppState {
         }
     }
 
-    /// Recognises a Tag paragraph, on the same terms as
-    /// `analytic_paragraph_test`: the run style marker is authoritative when
-    /// present, and the heading level is the fallback for documents written
-    /// before markers existed or by Word itself.
+    /// Run style marker first, heading level as fallback.
     fn tag_paragraph_test() -> impl Fn(&Paragraph) -> bool {
         let tag_heading = CardStyleKind::Tag.heading_level();
         move |para: &Paragraph| {
@@ -1179,31 +1217,10 @@ impl AppState {
         }
     }
 
-    // ── Find / Replace bar (spec 4.6) ───────────────────────────────────────
-
-    /// Opens the find bar, or refocuses the query field if it's already open.
-    ///
-    /// Seeds the query from the current selection when there is one, matching
-    /// what every editor does with Ctrl+F over selected text.
+    /// Opens the find bar, seeded from the selection.
     pub(super) fn push_undo_snapshot(&mut self) {
-        /*
-         * Pushes the active tab's current `content` onto its undo stack
-         * before a mutation, so `undo()` can later restore it. Rapid edits
-         * within UNDO_COALESCE_WINDOW of the previous push are coalesced
-         * into the same undo step (spec 4.5) by skipping the push entirely
-         * — the snapshot already on top of the stack still reflects "before
-         * this whole burst of typing", which is what one undo should revert
-         * to. Any new edit clears the redo stack, since it invalidates the
-         * futures those redo entries pointed to. Capped at UNDO_STACK_CAP,
-         * dropping the oldest snapshot once exceeded.
-         *
-         * This is also this codebase's de facto "a real content mutation is
-         * about to happen" choke point, so `content_version` bumps here
-         * unconditionally, *before* the coalescing check below — a fast
-         * typing burst must still bump it on every keystroke (uniform_list_plan.md
-         * Part 1), even though only the first keystroke of the burst pushes
-         * an actual undo entry.
-         */
+        // Call before mutating content. Coalesces rapid edits, clears redo, and always bumps
+        // `content_version`.
         let Some(tab) = self.workspace.tabs.get_mut(self.workspace.active_tab) else {
             return;
         };
@@ -1231,16 +1248,77 @@ impl AppState {
         tab.document.redo_stack.clear();
     }
 
+    /// Refuses, with a message, an edit of `[start, end)` that would change part of a table.
+    /// Deleting whole rows is allowed.
+    pub(super) fn refuse_table_edit(&mut self, start: usize, end: usize) -> bool {
+        let tab = self.workspace.tabs.get(self.workspace.active_tab);
+        self.refuse_table_if(
+            tab.is_some_and(|t| t.document.edit_hits_table(start.min(end), start.max(end))),
+        )
+    }
+
+    /// Refuses, with a message, anything that rewrites or restyles lines touching a table.
+    pub(super) fn refuse_table_in(&mut self, start: usize, end: usize) -> bool {
+        let tab = self.workspace.tabs.get(self.workspace.active_tab);
+        self.refuse_table_if(
+            tab.is_some_and(|t| t.document.has_table_in(start.min(end), start.max(end))),
+        )
+    }
+
+    /// `refuse_table_in` for the selection, else the cursor's line.
+    fn refuse_table_line(&mut self) -> bool {
+        let tab = self.workspace.tabs.get(self.workspace.active_tab);
+        let (a, b) = tab.map_or((0, 0), |t| t.selection.unwrap_or((t.cursor, t.cursor)));
+        self.refuse_table_in(a, b)
+    }
+
+    fn refuse_table_if(&mut self, hit: bool) -> bool {
+        const MESSAGE: &str = "Tables can't be edited yet";
+        // Held keys shouldn't stack up copies.
+        let shown = self.ui.notifications.iter().any(|n| n.message == MESSAGE);
+        if hit && !shown {
+            self.info(MESSAGE);
+        }
+        hit
+    }
+
+    /// `refuse_table_edit` for text about to replace the selection or go in at the cursor.
+    fn refuse_table_typing(&mut self) -> bool {
+        let tab = self.workspace.tabs.get(self.workspace.active_tab);
+        let (a, b) = tab.map_or((0, 0), |t| t.selection.unwrap_or((t.cursor, t.cursor)));
+        self.refuse_table_edit(a, b)
+    }
+
+    /// Enter at either end of a table row opens a blank line beside it.
+    fn open_line_beside_table(&mut self) -> bool {
+        let Some(tab) = self.workspace.tabs.get(self.workspace.active_tab) else {
+            return false;
+        };
+        let (cursor, content) = (tab.cursor, tab.document.content());
+        let para = tab.document.resolve_position(cursor).0;
+        if tab.selection.is_some() || tab.document.paragraphs()[para].table.is_none() {
+            return false;
+        }
+        let above = cursor == line_start(&content, cursor);
+        if !above && cursor != line_end(&content, cursor) {
+            return false;
+        }
+        self.sync_fold_state();
+        self.push_undo_snapshot();
+        let tab = &mut self.workspace.tabs[self.workspace.active_tab];
+        let at = para + usize::from(!above);
+        tab.document
+            .edit_structure(|p| p.insert(at, plain_blank_paragraph()));
+        tab.cursor += usize::from(!above);
+        tab.document.is_modified = true;
+        tab.folded_headings = remap_folds(&tab.folded_headings, at, true);
+        tab.folded_para_count = tab.document.paragraphs().len();
+        tab.fold_version = tab.fold_version.wrapping_add(1);
+        true
+    }
+
     fn delete_selection_raw(&mut self) {
-        /*
-         * The actual selection-deletion mutation, without pushing an undo
-         * snapshot. Used internally by insert_char/insert_str/backspace,
-         * which already push their own snapshot capturing the true pre-edit
-         * state (selection included) before delegating here — pushing again
-         * here would create a spurious intermediate undo step between "text
-         * with selection" and "text with selection deleted, before the new
-         * character lands".
-         */
+        // Deletes the selection without an undo snapshot; callers push their own.
         if let Some(tab) = self.workspace.tabs.get_mut(self.workspace.active_tab) {
             if let Some((a, f)) = tab.selection.take() {
                 let (start, end) = (a.min(f), a.max(f));
@@ -1252,13 +1330,12 @@ impl AppState {
     }
 
     pub fn insert_char(&mut self, ch: char) {
-        /*
-         * Inserts a character at the cursor position and advances the cursor.
-         * If a selection is active it is deleted first, mirroring the behaviour
-         * a user expects when typing over highlighted text. Pushes an undo
-         * snapshot before either happens, so one undo restores the pre-edit
-         * text (selection included) in a single step.
-         */
+        if ch == '\n' && self.open_line_beside_table() {
+            return;
+        }
+        if self.refuse_table_typing() {
+            return;
+        }
         self.push_undo_snapshot();
         if self
             .workspace
@@ -1298,17 +1375,9 @@ impl AppState {
                 }
             }
         }
-        // A pending format (spec 7: armed with no selection, per
-        // `apply_formatting_to_selection`) applies to every character typed
-        // until the same action is triggered again — not just this one.
         if let Some((start, end)) = inserted_range {
-            let pending = self
-                .workspace
-                .tabs
-                .get(self.workspace.active_tab)
-                .and_then(|t| t.pending_format.clone());
-            if let Some(op) = pending {
-                if let Some(tab) = self.workspace.tabs.get_mut(self.workspace.active_tab) {
+            if let Some(tab) = self.workspace.tabs.get_mut(self.workspace.active_tab) {
+                for op in tab.pending_formats.clone() {
                     apply_formatting(tab.document.paragraphs_mut_slice(), start, end, op);
                 }
             }
@@ -1343,6 +1412,7 @@ impl AppState {
                 tab.document.paragraphs_mut_slice()[line].list = Some(ListItem {
                     kind: ListKind::BulletSolid,
                     level: 0,
+                    marker: None,
                 });
                 tab.document.is_modified = true;
             }
@@ -1450,13 +1520,7 @@ impl AppState {
     }
 
     pub fn backspace(&mut self) {
-        /*
-         * Deletes the character immediately before the cursor. If a selection is
-         * active the whole selection is deleted instead, leaving the cursor at the
-         * start of the deleted range. Pushes an undo snapshot before any actual
-         * mutation — not before the at-document-start no-op check, so a no-op
-         * backspace doesn't create an empty undo step.
-         */
+        // No undo step for a no-op at document start.
         if self
             .workspace
             .tabs
@@ -1489,11 +1553,7 @@ impl AppState {
             }
         }
 
-        // Backspace at the very start of a list paragraph's text un-lists it
-        // (matching Word) instead of falling through to the normal
-        // cross-paragraph merge/delete — a list item's marker isn't a
-        // character in the buffer, so there's nothing else for this
-        // backspace to visibly remove first.
+        // Backspace at the start of a list item removes the list marker.
         if let Some(tab) = self.workspace.tabs.get(self.workspace.active_tab) {
             let (para_idx, run_idx, char_idx) = tab.document.resolve_position(tab.cursor);
             if run_idx == 0
@@ -1530,14 +1590,15 @@ impl AppState {
             }
         }
 
+        let Some(tab) = self.workspace.tabs.get(self.workspace.active_tab) else {
+            return;
+        };
+        let prev = char_left(&tab.document.content(), tab.cursor);
+        if self.refuse_table_edit(prev, tab.cursor) {
+            return;
+        }
         self.push_undo_snapshot();
         if let Some(tab) = self.workspace.tabs.get_mut(self.workspace.active_tab) {
-            // Walk back one char boundary
-            let prev = tab.document.content()[..tab.cursor]
-                .char_indices()
-                .last()
-                .map(|(i, _)| i)
-                .unwrap_or(0);
             buffer_delete_range(&mut tab.document, prev, tab.cursor);
             tab.cursor = prev;
             tab.document.is_modified = true;
@@ -1561,12 +1622,7 @@ impl AppState {
         tab.fold_version = tab.fold_version.wrapping_add(1);
     }
 
-    /// The Delete key: deletes the character immediately *after* the cursor —
-    /// `backspace`'s forward counterpart. If a selection is active the whole
-    /// selection is deleted instead, same as `backspace`. Doesn't touch
-    /// `vim_insertion_recording`: that tracks characters just typed for `.`
-    /// repeat, and this removes a character ahead of the cursor, never one of
-    /// those.
+    /// Not recorded for `.` repeat.
     pub fn delete_forward(&mut self) {
         if self
             .workspace
@@ -1597,23 +1653,22 @@ impl AppState {
                 }
             }
         }
+        let Some(tab) = self.workspace.tabs.get(self.workspace.active_tab) else {
+            return;
+        };
+        let next = char_right(&tab.document.content(), tab.cursor);
+        if self.refuse_table_edit(tab.cursor, next) {
+            return;
+        }
         self.push_undo_snapshot();
         if let Some(tab) = self.workspace.tabs.get_mut(self.workspace.active_tab) {
-            let next = char_right(&tab.document.content(), tab.cursor);
             buffer_delete_range(&mut tab.document, tab.cursor, next);
             tab.document.is_modified = true;
         }
     }
 
     pub fn delete_selection(&mut self) {
-        /*
-         * Public entry point for deleting the active selection as its own
-         * standalone edit (e.g. Cut, or a future Delete key) — pushes an
-         * undo snapshot first (only when there's actually a selection to
-         * delete, so a no-op call doesn't create an empty undo step), then
-         * delegates to the raw deletion. Clears the selection. No-op when
-         * `selection` is `None`.
-         */
+        // Delete the selection as its own undo step.
         if self
             .workspace
             .tabs
@@ -1621,26 +1676,16 @@ impl AppState {
             .map(|t| t.selection.is_some())
             .unwrap_or(false)
         {
+            if self.refuse_table_typing() {
+                return;
+            }
             self.push_undo_snapshot();
         }
         self.delete_selection_raw();
     }
 
     pub fn delete_word_backward(&mut self) {
-        /*
-         * Ctrl+Backspace: deletes the word immediately before the cursor.
-         * Reuses `word_backward` (the same boundary math vim's `b` motion
-         * is built on, see `move_word_backward` above) rather than
-         * reimplementing word-boundary detection — its walk-back-over-
-         * whitespace-then-over-the-word logic is exactly what "delete the
-         * previous word" needs, and it already handles the mid-word-cursor
-         * and start-of-document no-op cases vim's `b` has to.
-         *
-         * If a selection is active, deletes it instead (matching
-         * `backspace`'s convention) rather than word-deleting from one of
-         * its edges, which would be a confusing thing to do to a selection
-         * the user can already see.
-         */
+        // Ctrl+Backspace, using the same boundary as vim's `b`.
         if self
             .workspace
             .tabs
@@ -1659,7 +1704,7 @@ impl AppState {
         else {
             return;
         };
-        if start == cursor {
+        if start == cursor || self.refuse_table_edit(start, cursor) {
             return;
         }
         self.push_undo_snapshot();
@@ -1671,14 +1716,7 @@ impl AppState {
             tab.selection = None;
             tab.document.is_modified = true;
         }
-        // Mirrors `backspace`'s per-char `rec.pop()`, scaled to a whole
-        // word: truncate the recording by the same number of chars actually
-        // removed, so vim's `.`-repeat (`VimChange::Insertion`) doesn't
-        // replay text this deletion already erased. Capped at the
-        // recording's own length — the deleted range can reach back past
-        // where the current insertion segment started, into text that was
-        // never part of this recording (same as `backspace`'s `pop()`
-        // being a no-op once `rec` runs out).
+        // Trim the `.` recording by what was removed.
         if let Some(rec) = self.global_vim.vim_insertion_recording.as_mut() {
             let rec_chars = rec.chars().count();
             let new_len = rec_chars.saturating_sub(deleted_chars);
@@ -1692,15 +1730,10 @@ impl AppState {
     }
 
     pub fn apply_formatting_to_line(&mut self, op: FormatOp) {
-        /*
-         * Applies formatting to the entire line containing the cursor.
-         * Used for card styles (Pocket, Hat, Block) which should format
-         * the entire line, not just selected text.
-         *
-         * When applied to an empty line, also arms pending_format so that
-         * subsequent typing inherits the formatting (mirroring the behavior
-         * of apply_formatting_to_selection with no active selection).
-         */
+        if self.refuse_table_line() {
+            return;
+        }
+        // Formats the whole line; an empty line has its run seeded instead.
         let (line_start, line_end) = {
             let Some(tab) = self.workspace.tabs.get(self.workspace.active_tab) else {
                 return;
@@ -1741,39 +1774,12 @@ impl AppState {
             line_end,
             effective_op.clone(),
         );
-        // Card styles (Pocket/Hat/Block/Tag) mark their line with
-        // `para.heading` and center `para.alignment` (see
-        // `apply_card_style`) — both paragraph-level fields `apply_formatting`
-        // above never touches, since it only mutates run-level fields.
-        // Left alone, a cleared line kept its heading's font-size/bold
-        // override (text_editor.rs applies it at the paragraph-div level,
-        // overriding a run's own now-cleared `size`/`bold`) and stayed
-        // centered even after every run field was reset — the actual root
-        // cause behind found_bugs.md's "Clear... fails to clear pocket,
-        // hat, and block formatting".
+        // Clear must also reset paragraph heading and alignment.
         if let FormatOp::ClearAll { .. } = effective_op {
             reset_card_style_in_range(tab.document.paragraphs_mut_slice(), line_start, line_end);
-            // A prior card-style/formatting op on this same empty line (e.g.
-            // apply_card_style's Bold+FontSize+Box sequence) may have armed
-            // `pending_format`, which otherwise keeps force-applying to
-            // every character typed from here on (insert_char's own doc
-            // comment) — indefinitely, since nothing else was clearing it.
-            // Clear Formatting has to reset this too, or newly typed text
-            // (and, via paragraph-splitting on Enter, every line typed
-            // after it) keeps resurrecting formatting that was supposedly
-            // just cleared.
-            tab.pending_format = None;
+            tab.pending_formats.clear();
         }
-        // apply_formatting no-ops on an empty [line_start, line_end) range
-        // (nothing to split/iterate over), so it never touches the empty
-        // line's own already-existing run(s). Apply directly here instead —
-        // sync_insert_char reuses this exact run object when the user
-        // starts typing, so seeding it now is what makes the very first
-        // typed character(s) carry the formatting. Root cause: relying on
-        // `pending_format` alone doesn't work for a multi-op call like
-        // apply_card_style's Bold+FontSize+Box in sequence, since it's a
-        // single slot — each call overwrote the previous one, so only the
-        // last-applied op ever survived to the first keystroke.
+        // `apply_formatting` ignores empty ranges, so set the empty line's run directly.
         if is_line_empty {
             let (para_idx, _, _) = tab.document.resolve_position(line_start);
             if let Some(para) = tab.document.paragraphs_mut_slice().get_mut(para_idx) {
@@ -1783,39 +1789,12 @@ impl AppState {
             }
         }
         tab.document.is_modified = true;
-        // Deliberately does NOT arm `pending_format` here (unlike
-        // `apply_formatting_to_selection`'s no-selection case, which is a
-        // genuine "stay bold until toggled off again" sticky mode the user
-        // controls one keypress at a time). `apply_formatting_to_line` is
-        // only ever called by `apply_card_style` (Bold+FontSize+Box/etc. in
-        // sequence) and `ClearAll` — the empty-line run-seeding just above
-        // already makes the very next keystroke correct, so arming
-        // `pending_format` here was pure side effect, not a real need. It
-        // used to leak indefinitely: since nothing but an unrelated
-        // matching toggle or Clear Formatting ever cleared it, a single
-        // Pocket line could resurrect its box on every line typed
-        // afterward, including across a paragraph split on Enter (a real
-        // reported bug — see this file's own history for the two
-        // narrower fixes that preceded removing this block entirely).
+        // Don't arm `pending_formats` here: it leaked card formatting onto later lines.
     }
 
     pub fn apply_formatting_to_selection(&mut self, op: FormatOp) {
-        /*
-         * Spec 7.2's entry point for a ribbon button or formatting
-         * shortcut. With an active selection, applies `op` to it directly
-         * (pushing its own undo snapshot, paired content+paragraphs per
-         * Phase 1) — unless the whole selection is already uniformly in
-         * that state, in which case it toggles off instead (bug fix:
-         * Word's toolbar buttons toggle off on re-click; re-applying
-         * `Bold(true)` to already-bold text was previously a no-op).  With
-         * no selection, applies formatting to the character under the cursor
-         * and also arms `pending_format` for subsequent typing, so formatting
-         * applies both retroactively and prospectively.
-         */
-        // "Select similar formatting" (Doc Menu) leaves its matches in
-        // `similar_ranges` and blanks `selection`; when present they stand in
-        // for the caret selection, so one button click restyles every matching
-        // run in the document at once. Both empty = the no-selection path.
+        // Toggles off if already uniformly set; with no selection, also arms `pending_formats`.
+        // `similar_ranges` stand in for the selection.
         let ranges: Option<Vec<(usize, usize)>> = self
             .workspace
             .tabs
@@ -1831,10 +1810,7 @@ impl AppState {
             Some(ranges) => {
                 self.push_undo_snapshot();
                 if let Some(tab) = self.workspace.tabs.get_mut(self.workspace.active_tab) {
-                    // Toggle off only when *every* range is already in that
-                    // state, so one already-bold match can't block bolding all
-                    // the others. Identical to the old single-range rule when
-                    // there is only one range.
+                    // Toggle off only if every range already has it.
                     let effective_op = if ranges
                         .iter()
                         .all(|&(s, e)| is_uniformly_active(tab.document.paragraphs(), s, e, &op))
@@ -1854,14 +1830,7 @@ impl AppState {
                             end,
                             effective_op.clone(),
                         );
-                        // Beta feedback: "when underlining a shrinked word
-                        // with the F9 function, automatically reset word to
-                        // the default font". Shrink marks text as *not read*
-                        // and skips underlined runs for exactly that reason
-                        // (`shrink_text`); underlining is the other half of
-                        // that convention, so it puts a shrunk run back to
-                        // body size. Gated on `effective_op` rather than `op`
-                        // so toggling underline *off* doesn't also resize.
+                        // Underlining a shrunk run restores body size.
                         if matches!(effective_op, FormatOp::Underline(true)) {
                             Self::unshrink_range(
                                 tab.document.paragraphs_mut_slice(),
@@ -1871,19 +1840,10 @@ impl AppState {
                                 normal,
                             );
                         }
-                        // Mirrors apply_formatting_to_line's own ClearAll special
-                        // case (see its comment above `reset_card_style_in_range`):
-                        // apply_formatting above only ever mutates run-level
-                        // fields, never a Pocket/Hat/Block paragraph's own
-                        // `heading`/`alignment` — left alone, Clear Formatting
-                        // through an active selection silently kept a card-styled
-                        // paragraph boxed/centered while only stripping bold/size.
+                        // Clear also resets heading and alignment.
                         if let FormatOp::ClearAll { .. } = effective_op {
                             let (first, _, _) = tab.document.resolve_position(start);
                             let (last, _, _) = tab.document.resolve_position(end);
-                            // A card's heading and alignment apply to its whole
-                            // paragraph, so clearing any part of one clears its
-                            // remaining run-level card formatting too.
                             let card_paragraphs: Vec<_> = (first..=last)
                                 .filter(|&i| tab.document.paragraphs()[i].heading != 0)
                                 .collect();
@@ -1897,7 +1857,7 @@ impl AppState {
                                     apply_format_op(&mut *run, &effective_op);
                                 }
                             }
-                            tab.pending_format = None;
+                            tab.pending_formats.clear();
                         }
                     }
                     tab.document.is_modified = true;
@@ -1911,7 +1871,7 @@ impl AppState {
                 let content_len = tab.document.content().len();
 
                 // Check if pending format matches current op to decide toggle behavior
-                let should_toggle_off = tab.pending_format.as_ref() == Some(&op);
+                let should_toggle_off = tab.pending_formats.contains(&op);
 
                 // Apply to character under cursor if not at end of document
                 if cursor < content_len {
@@ -1951,10 +1911,14 @@ impl AppState {
 
                 // Update pending format (same toggle logic as before)
                 if let Some(tab) = self.workspace.tabs.get_mut(self.workspace.active_tab) {
-                    if should_toggle_off {
-                        tab.pending_format = None;
-                    } else {
-                        tab.pending_format = Some(op);
+                    if matches!(op, FormatOp::ClearAll { .. }) {
+                        tab.pending_formats.clear();
+                    }
+                    let kind = std::mem::discriminant(&op);
+                    tab.pending_formats
+                        .retain(|armed| std::mem::discriminant(armed) != kind);
+                    if !should_toggle_off {
+                        tab.pending_formats.push(op);
                     }
                 }
             }
@@ -1962,17 +1926,7 @@ impl AppState {
     }
 
     pub fn clear_formatting(&mut self) {
-        /*
-         * Clears formatting across the active selection if one exists,
-         * otherwise falls back to the current line (this codebase's
-         * pre-existing behavior for Clear/card-style operations with no
-         * selection). Root cause of the bug this method fixes: both call
-         * sites (ClearFormattingAction's keybind and the ribbon's Clear
-         * button) called `apply_formatting_to_line` unconditionally, which
-         * ignores `tab.selection` and only ever clears the cursor's own
-         * line — a multi-paragraph selection left every other paragraph
-         * still formatted.
-         */
+        // Selection if any, else the current line.
         let default_size = self.preferences.normal_text_size_half_points;
         let has_selection = self
             .workspace
@@ -1987,15 +1941,7 @@ impl AppState {
         }
     }
 
-    /// Inserts clipboard text at the cursor, replacing any selection —
-    /// `insert_str` with the paste command's own condensing rules applied
-    /// first. Called from the ribbon's Paste button and its keybind.
-    ///
-    /// Condensing is now driven by the `paste_condense` setting rather than by
-    /// reading `paragraph_integrity`/`pilcrows` directly. Those two ribbon
-    /// toggles still control it, but through the setting (see
-    /// `toggle_paragraph_integrity`/`toggle_pilcrows`), so the settings modal
-    /// and the ribbon can't disagree about what a paste will do.
+    /// Paste, applying the `paste_condense` setting.
     pub fn paste_text(&mut self, text: &str) {
         if text.is_empty() {
             return;
@@ -2019,26 +1965,14 @@ impl AppState {
         self.standardize_highlights(None);
     }
 
-    /// Card Menu → Standardize highlighting with exception: the same, but
-    /// leaves runs already in `standardize_highlight_exception` untouched.
-    ///
-    /// The use case is a document where one color carries meaning — an
-    /// analytic marked in green, say — that shouldn't be flattened along with
-    /// the ordinary highlighting. With no exception configured this is exactly
-    /// the plain command.
+    /// Leaves runs in `standardize_highlight_exception` alone.
     pub fn standardize_highlighting_with_exception(&mut self) {
         let exception = self.preferences.standardize_highlight_exception.clone();
         let exception = (!exception.is_empty()).then_some(exception);
         self.standardize_highlights(exception.as_deref());
     }
 
-    /// Repaints every highlighted run to the current highlight color, skipping
-    /// any already in `except`.
-    ///
-    /// Whole-file on purpose — the point is that a card assembled from several
-    /// sources ends up consistent, so it acts regardless of selection. Runs
-    /// that are not highlighted are untouched; this only changes *which*
-    /// highlight, never adds or removes one.
+    /// Whole-document; only changes the color of highlighted runs.
     fn standardize_highlights(&mut self, except: Option<&str>) {
         let color = self.preferences.highlight_color.clone();
         let repaints = |run: &Run| {
@@ -2074,47 +2008,23 @@ impl AppState {
                         run.highlight_color = color.clone();
                     }
                 }
-                // Neighbours that differed only by highlight color are now
-                // identical, so fuse them rather than leaving the document
-                // fragmented on a distinction that no longer exists.
                 crate::document_ops::merge_adjacent_same_format_runs(&mut para.runs);
             }
             tab.document.is_modified = true;
         }
     }
 
-    /// Card Menu → "Condense, no pilcrows", and the ribbon's own Condense
-    /// button: collapses the selection's newlines into spaces.
-    ///
-    /// Each collapsed newline actually becomes `CONDENSE_MARKER` — a real
-    /// space (so condensed text still reads exactly like one) plus a
-    /// trailing zero-width space, invisible but real: it's what lets
-    /// `uncondense_selection` find exactly where a newline used to be
-    /// without also matching an ordinary space the user typed.
+    /// Newlines become `CONDENSE_MARKER`.
     pub fn condense_selection(&mut self) {
         self.condense_selection_with(CONDENSE_MARKER);
     }
 
-    /// Card Menu → "Condense, pilcrows": the same, but each collapsed newline
-    /// leaves a `¶` behind so the original paragraph breaks stay visible.
-    ///
-    /// The same marker `paste_text` uses when condensing a paste, and no
-    /// surrounding space — the pilcrow marks the exact point the break was.
+    /// Newlines become `¶`.
     pub fn condense_with_pilcrows(&mut self) {
         self.condense_selection_with("¶");
     }
 
-    /// Replaces every newline in the selection with `replacement`, preserving
-    /// each character's own formatting (bold/highlight/size/etc.) rather than
-    /// flattening the condensed text down to a single unformatted run —
-    /// `runs_in_range` (already used by copy/paste's rich-clipboard path)
-    /// captures the original per-character runs before the delete below
-    /// discards them, and `sync_insert_str_with_runs` (the same rich-paste
-    /// primitive) puts them back instead of `sync_insert_str`'s plain,
-    /// inherit-whatever's-at-the-insertion-point behavior.
-    ///
-    /// Only works on an active selection; no-op without one, and no-op when
-    /// the selection holds no newlines to collapse.
+    /// Replaces newlines in the selection, keeping run formatting.
     fn condense_selection_with(&mut self, replacement: &str) {
         let Some(tab) = self.workspace.tabs.get(self.workspace.active_tab) else {
             return;
@@ -2125,6 +2035,12 @@ impl AppState {
         if start >= end || !content[start..end].contains('\n') {
             return;
         }
+        if self.refuse_table_in(start, end) {
+            return;
+        }
+        let Some(tab) = self.workspace.tabs.get(self.workspace.active_tab) else {
+            return;
+        };
         let skip = crate::cutting::heading_newlines(tab.document.paragraphs(), start, end);
         let ranges = match self.preferences.condense_heading_mode.as_str() {
             "demolish" => vec![(start, end)],
@@ -2176,12 +2092,7 @@ impl AppState {
         true
     }
 
-    /// Card Menu → "Uncondense": undoes condensing by turning each marker it
-    /// left behind back into a real newline — `¶` if the selection was
-    /// condensed with pilcrows, `CONDENSE_MARKER` if it was condensed
-    /// without them. Whichever produced the selected text, this reverses it;
-    /// a no-op if neither marker is present. Same run-preserving mechanics as
-    /// `condense_selection_with`, just inverted.
+    /// Inverse of both condense variants.
     pub fn uncondense_selection(&mut self) {
         let Some(tab) = self.workspace.tabs.get(self.workspace.active_tab) else {
             return;
@@ -2196,9 +2107,12 @@ impl AppState {
         let selected_text = tab.document.content()[start..end].to_string();
         let uncondensed = uncondense_markers(&selected_text);
 
-        if uncondensed == selected_text {
+        if uncondensed == selected_text || self.refuse_table_in(start, end) {
             return;
         }
+        let Some(tab) = self.workspace.tabs.get(self.workspace.active_tab) else {
+            return;
+        };
 
         let uncondensed_runs: Vec<Run> = runs_in_range(tab.document.paragraphs(), start, end)
             .into_iter()
@@ -2218,13 +2132,11 @@ impl AppState {
         }
     }
 
-    /// Applies `kind` to every paragraph the selection spans (or the
-    /// cursor's own paragraph when there's no selection) — setting `list =
-    /// Some(ListItem { kind, level: 0 })`. If every touched paragraph is
-    /// already exactly that style at level 0, clears it instead (Word's own
-    /// toggle-off convention, same as `apply_formatting_to_selection`'s
-    /// `toggled_off` for other formatting).
+    /// Sets the list kind; toggles off if every paragraph already has it.
     pub fn apply_list_style(&mut self, kind: ListKind) {
+        if self.refuse_table_line() {
+            return;
+        }
         let Some(tab) = self.workspace.tabs.get(self.workspace.active_tab) else {
             return;
         };
@@ -2242,7 +2154,11 @@ impl AppState {
 
         let already_this_style = (start_para..=end_para).all(|i| {
             tab.document.paragraphs().get(i).map(|p| p.list)
-                == Some(Some(ListItem { kind, level: 0 }))
+                == Some(Some(ListItem {
+                    kind,
+                    level: 0,
+                    marker: None,
+                }))
         });
 
         self.push_undo_snapshot();
@@ -2252,7 +2168,11 @@ impl AppState {
                     para.list = if already_this_style {
                         None
                     } else {
-                        Some(ListItem { kind, level: 0 })
+                        Some(ListItem {
+                            kind,
+                            level: 0,
+                            marker: None,
+                        })
                     };
                 }
             }
@@ -2260,10 +2180,6 @@ impl AppState {
         }
     }
 
-    /// Clears `list` on every paragraph the selection spans (or the
-    /// cursor's own paragraph). Standalone entry point for the ribbon's
-    /// "remove list" affordance, and what `apply_list_style`'s toggle-off
-    /// branch does internally.
     pub fn remove_list_formatting(&mut self) {
         let Some(tab) = self.workspace.tabs.get(self.workspace.active_tab) else {
             return;
@@ -2302,10 +2218,7 @@ impl AppState {
         }
     }
 
-    /// Tab inside a list paragraph: increments its level, capped at 8
-    /// (Word's own max `w:ilvl`). No-op when the cursor's paragraph isn't a
-    /// list item — the call site (`text_editor.rs`) falls through to
-    /// inserting a literal tab character in that case.
+    /// Max level 8, as Word's `w:ilvl`.
     pub fn indent_list_item(&mut self) {
         let Some(tab) = self.workspace.tabs.get(self.workspace.active_tab) else {
             return;
@@ -2323,6 +2236,7 @@ impl AppState {
             if let Some(para) = tab.document.paragraphs_mut_slice().get_mut(para_idx) {
                 para.list = Some(ListItem {
                     level: item.level + 1,
+                    marker: None,
                     ..item
                 });
             }
@@ -2330,9 +2244,7 @@ impl AppState {
         }
     }
 
-    /// Shift+Tab inside a list paragraph: decrements its level, or clears
-    /// `list` entirely when already at level 0 (matching Word: outdenting a
-    /// top-level list item removes it from the list).
+    /// At level 0, outdent removes the list.
     pub fn outdent_list_item(&mut self) {
         let Some(tab) = self.workspace.tabs.get(self.workspace.active_tab) else {
             return;
@@ -2350,6 +2262,7 @@ impl AppState {
                 } else {
                     Some(ListItem {
                         level: item.level - 1,
+                        marker: None,
                         ..item
                     })
                 };
@@ -2358,24 +2271,12 @@ impl AppState {
         }
     }
 
-    /// The font size (in half-points, `Run.size`'s unit) shared by every run
-    /// the selection touches — or by the run under the cursor when nothing is
-    /// selected — and `None` when the range mixes sizes. A `0` means the run
-    /// carries no explicit override and therefore paints at the configured
-    /// body size (`normal_text_size_half_points`).
-    ///
-    /// Byte offsets accumulate across paragraphs and count the separating
-    /// newline, matching `document_ops::is_uniformly_active`. (The old
-    /// `cycle_font_size` did neither, so on any multi-paragraph document it
-    /// read the size off the wrong runs.)
+    /// Shared size in half-points (0 = body size), `None` if mixed.
     pub fn selection_font_size_half_points(&self) -> Option<u16> {
         self.selection_uniform(|run| run.size)
     }
 
-    /// `selection_font_size_half_points`'s counterpart for `Run.font`: the
-    /// font name shared by the selection (or the run before the caret),
-    /// `Some(None)` when it carries no override (paints in the body font),
-    /// `None` when the range mixes fonts.
+    /// Shared `run.font`: `Some(None)` = body font, `None` = mixed.
     pub fn selection_font(&self) -> Option<Option<String>> {
         self.selection_uniform(|run| run.font.clone())
     }
@@ -2386,14 +2287,7 @@ impl AppState {
         let tab = self.workspace.tabs.get(self.workspace.active_tab)?;
         let (start, end) = match tab.selection {
             Some((a, f)) if a != f => (a.min(f), a.max(f)),
-            // No selection: report what typing here would inherit — the
-            // character *before* the caret, the way Word's size box does —
-            // falling back to the one after it at the very start of the
-            // document. Using the character after would blank the box every
-            // time the caret sat at the end of a line, where nothing follows.
-            //
-            // The range needn't land on a char boundary: runs are matched by
-            // byte *overlap*, so any byte inside the run identifies it.
+            // With no selection, report the run before the caret, like Word.
             _ if tab.cursor > 0 => (tab.cursor - 1, tab.cursor),
             _ => (0, 1),
         };
@@ -2426,50 +2320,6 @@ impl AppState {
         self.apply_formatting_to_selection(FormatOp::FontSize(half_points));
     }
 
-    pub fn cycle_text_color(&mut self) {
-        /*
-         * Cycles through preset text colors: yellow -> red -> blue -> yellow.
-         * Detects current color uniformly applied to selection, then advances.
-         * Applies to selection or sets pending format if no selection.
-         */
-        let tab = self.workspace.tabs.get(self.workspace.active_tab);
-        let selection = tab.and_then(|t| t.selection);
-
-        let current_color = if let Some((a, f)) = selection {
-            let (start, end) = (a.min(f), a.max(f));
-            tab.and_then(|t| {
-                // Check if all runs in range have same color
-                let mut uniform_color: Option<String> = None;
-                for para in t.document.paragraphs() {
-                    let mut pos = 0;
-                    for run in &para.runs {
-                        let run_end = pos + run.text.len();
-                        if run_end > start && pos < end {
-                            if uniform_color.is_none() {
-                                uniform_color = run.color.clone();
-                            } else if uniform_color != run.color {
-                                return None; // not uniform
-                            }
-                        }
-                        pos = run_end;
-                    }
-                }
-                uniform_color
-            })
-        } else {
-            None
-        };
-
-        let next_color = match current_color.as_deref() {
-            Some("ffff00") => "ff0000", // yellow -> red
-            Some("ff0000") => "0000ff", // red -> blue
-            Some("0000ff") => "ffff00", // blue -> yellow
-            _ => "ffff00",              // default to yellow
-        };
-
-        self.apply_formatting_to_selection(FormatOp::Color(Some(next_color.to_string())));
-    }
-
     /// Bounds and step for `AppState.zoom` — 50%-250% in 10% increments,
     /// matching common editors' (VS Code, Word) zoom granularity.
     pub const ZOOM_MIN: f32 = 0.5;
@@ -2489,11 +2339,6 @@ impl AppState {
     }
 
     pub fn toggle_strikethrough(&mut self) {
-        /*
-         * Toggles strikethrough on selected text or sets pending format
-         * for future typing if no selection. Data is stored but rendering
-         * is deferred until GPUI supports text decoration.
-         */
         self.apply_formatting_to_selection(FormatOp::Strikethrough(true));
     }
 
@@ -2507,15 +2352,7 @@ impl AppState {
         self.apply_formatting_to_selection(FormatOp::VertAlign(VertAlign::Sub));
     }
 
-    /// Restores every run fully inside `[start, end)` that is sitting at
-    /// Shrink's `small` size back to `normal`, leaving every other size alone.
-    ///
-    /// The inverse of `shrink_text`, and deliberately as narrow as it is:
-    /// only runs at exactly the configured small size are touched, so
-    /// underlining a Pocket or a Cite cannot yank it down to body size. Uses
-    /// the same containment rule and byte-offset walk as `shrink_text`
-    /// (`+ 1` per paragraph for the newline between them), so the two agree
-    /// about which runs a range covers.
+    /// Restores only runs at exactly the Shrink size.
     fn unshrink_range(
         paragraphs: &mut [Paragraph],
         start: usize,
@@ -2649,9 +2486,6 @@ impl AppState {
     }
 
     pub fn apply_case_to_selection(&mut self, case_type: case_converter::CaseType) {
-        /*
-         * Changes case of selected text. No-op when no selection.
-         */
         let selection = self
             .workspace
             .tabs
@@ -2664,54 +2498,15 @@ impl AppState {
             }
             self.push_undo_snapshot();
             if let Some(tab) = self.workspace.tabs.get_mut(self.workspace.active_tab) {
-                let (start_para, start_run, start_char) = tab.document.resolve_position(start);
-                let (end_para, end_run, end_char) = tab.document.resolve_position(end);
-                // Split at the boundaries first — same pattern as
-                // `apply_formatting` — so a run that only partially
-                // overlaps the selection doesn't get skipped entirely.
-                // End before start so start's already-resolved indices
-                // aren't shifted by a run being inserted ahead of it.
-                crate::document_ops::split_run_at_position(
-                    tab.document.paragraphs_mut_slice(),
-                    end_para,
-                    end_run,
-                    end_char,
-                );
-                crate::document_ops::split_run_at_position(
-                    tab.document.paragraphs_mut_slice(),
-                    start_para,
-                    start_run,
-                    start_char,
-                );
-
-                let mut cumulative = 0usize;
-                for para in tab.document.paragraphs_mut_slice() {
-                    for run in &mut para.runs {
-                        let run_start = cumulative;
-                        let run_end = cumulative + run.text.len();
-                        if run_start >= start && run_end <= end {
-                            run.text = case_converter::apply_case(&run.text, case_type);
-                        }
-                        cumulative = run_end;
-                    }
-                    cumulative += 1;
-                    crate::document_ops::merge_adjacent_same_format_runs(&mut para.runs);
-                }
+                map_text_in_range(tab.document.paragraphs_mut_slice(), start, end, |text| {
+                    case_converter::apply_case(text, case_type)
+                });
                 tab.document.is_modified = true;
-                // Update content to match
             }
         }
     }
 
-    /// Which paragraphs are hidden by the collapsed headings in `folded`.
-    ///
-    /// Level-aware, matching Word: collapsing a heading of level `L` hides
-    /// everything after it until the next heading of level `L` or higher —
-    /// body text *and* the lower-level headings nested under it. Collapsing a
-    /// Pocket therefore takes its Hats, Blocks and Tags with it, not just its
-    /// prose. Lower number = higher in the hierarchy (Pocket 1 .. Tag 4).
-    ///
-    /// One pass, no allocation beyond the result.
+    /// Collapsing level L hides until the next heading of level L or higher.
     pub fn folded_paragraphs(
         paragraphs: &[Paragraph],
         folded: &std::collections::HashSet<usize>,
@@ -2735,9 +2530,6 @@ impl AppState {
                     continue;
                 }
             }
-            // A visible collapsed heading opens a new section. Checked after
-            // the close above so one heading can end a section and start
-            // another in the same step.
             if heading != 0 && folded.contains(&i) {
                 hide_until = Some(heading);
             }
@@ -2793,12 +2585,7 @@ impl AppState {
             })
     }
 
-    /// The Fold button: collapse every heading, or expand everything if
-    /// anything is already collapsed.
-    ///
-    /// Collapse-all-then-expand-what-you-need is the intended flow, so the
-    /// button leads with collapsing and only expands once there is something
-    /// to expand.
+    /// Collapse all, or expand all if anything is collapsed.
     pub fn toggle_fold(&mut self) {
         self.sync_fold_state();
         let expand = self.any_folded();
@@ -2817,53 +2604,30 @@ impl AppState {
         tab.fold_version = tab.fold_version.wrapping_add(1);
     }
 
-    /// Paragraph integrity: keep a paste's paragraph breaks intact.
-    ///
-    /// Turning it on switches condense-on-paste off — the two are opposites,
-    /// and leaving both on meant the ribbon claimed to be preserving
-    /// paragraphs while the paste collapsed them anyway.
-    pub fn wikify_current_tab(&mut self) -> std::io::Result<()> {
-        /*
-         * Exports current tab to markdown file with heading hierarchy.
-         * File is saved as document_name.md in same directory.
-         */
-        let tab = self
-            .workspace
-            .tabs
-            .get(self.workspace.active_tab)
-            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "No active tab"))?;
-
+    /// Exports `name.md` beside the document and says how it went.
+    pub fn wikify_current_tab(&mut self) {
+        let Some(tab) = self.workspace.tabs.get(self.workspace.active_tab) else {
+            return;
+        };
+        let Some(path) = &tab.file_path else {
+            return self.info("Save the document first, then export it to Wikifi");
+        };
         let markdown =
             wikifi_export::export_to_markdown(tab.document.paragraphs(), &tab.document.content());
-
-        if let Some(path) = &tab.file_path {
-            wikifi_export::save_markdown_file(path, &markdown)?;
-        } else {
-            return Err(std::io::Error::other("Tab must be saved first"));
+        match wikifi_export::save_markdown_file(path, &markdown) {
+            Ok(()) => {
+                let name = path.with_extension("md");
+                let name = name.file_name().unwrap_or_default().to_string_lossy();
+                self.info(format!("Exported {name}"));
+            }
+            Err(e) => self.apply_effect(crate::app::command::AppEffect::ShowError(format!(
+                "Couldn't export to Wikifi: {e}"
+            ))),
         }
-        Ok(())
-    }
-
-    pub fn apply_center_alignment(&mut self) {
-        /*
-         * Applies center alignment to all paragraphs overlapping the active
-         * selection (or the paragraph containing the cursor, if no selection).
-         * Phase 4.2: Center-align card styles (Pocket, Hat, Block).
-         */
-        let selection = self
-            .workspace
-            .tabs
-            .get(self.workspace.active_tab)
-            .and_then(|t| t.selection);
-        self.apply_center_alignment_with_selection(selection);
     }
 
     pub fn apply_center_alignment_with_selection(&mut self, selection: Option<(usize, usize)>) {
-        /*
-         * Applies center alignment using an explicitly passed selection instead
-         * of reading from the current state. Used by button handlers that need
-         * to preserve the selection from before other formatting operations.
-         */
+        // Center alignment for an explicit selection.
         let (start, end) = match selection {
             Some((a, f)) => (a.min(f), a.max(f)),
             None => {
@@ -2890,14 +2654,10 @@ impl AppState {
     }
 
     pub fn apply_line_alignment(&mut self, alignment: Alignment) {
-        /*
-         * Sets the alignment of the line containing the cursor (ribbon's
-         * Align Left/Align Center buttons) — line-scoped like
-         * `apply_formatting_to_line`/`apply_card_style`, not selection-
-         * spanning like `apply_center_alignment`. Not a toggle: `Alignment`
-         * is a single-valued paragraph field, so setting one value
-         * inherently supersedes whatever was there before.
-         */
+        if self.refuse_table_line() {
+            return;
+        }
+        // Current line only.
         let Some(tab) = self.workspace.tabs.get(self.workspace.active_tab) else {
             return;
         };
@@ -2923,22 +2683,12 @@ impl AppState {
         }
     }
 
-    /// Applies one of the line-based card styles (Pocket/Hat/Block/Tag) to
-    /// the entire line containing the cursor: bold + the style's font size,
-    /// its special formatting (box/double-underline/underline), and center
-    /// alignment. Extracted from `formatting_ribbon.rs`'s ribbon-button
-    /// handler so both the ribbon and a configurable keybind
-    /// (`src/keybinds.rs`) can trigger identical behavior without
-    /// duplicating this logic.
-    ///
-    /// Cite and Emphasis are deliberately not `CardStyleKind` variants —
-    /// both apply to the current *selection*, not the whole line (Cite per
-    /// an earlier explicit fix; Emphasis was never line-based), so they
-    /// keep going through `apply_formatting_to_selection` at each call site.
+    /// Shared by the ribbon and keybinds. Cite and Emphasis apply to the selection, so aren't card
+    /// styles.
     pub fn apply_card_style(&mut self, kind: CardStyleKind) {
-        // All four read their configured size from settings.conf;
-        // `CardStyleKind::font_size` remains the default those settings fall
-        // back to when the key is absent, not a second live value.
+        if self.refuse_table_line() {
+            return;
+        }
         let size = self.card_size_half_points(kind);
 
         self.apply_formatting_to_line(FormatOp::Bold(true));
@@ -2954,21 +2704,7 @@ impl AppState {
             CardStyleKind::Tag => {}
         }
 
-        // Marks this line as a heading (Nav menu, Wikifi export, and
-        // heading-level font sizing all read this field) — `content` and
-        // `paragraphs` are always kept 1:1, one paragraph per line, so the
-        // number of newlines before the cursor is that paragraph's index.
-        //
-        // Also clears any list marker the line was carrying: a card style
-        // and a list item are mutually exclusive in this codebase already
-        // (`split_paragraph_at` resets a heading line's list continuation on
-        // Enter for the same reason) — but applying a style directly to an
-        // *existing* list item left `.list` untouched, so the paragraph
-        // could carry both. `rebuild_document_xml` writes one `<w:pStyle>`
-        // per source (heading, then list), so that combination round-tripped
-        // as two `<w:pStyle>` children in one `<w:pPr>` — invalid per
-        // CT_PPrBase, and Word dropped the card style's own formatting on
-        // reopen (bug report: "headings... worked in Word, but no longer").
+        // A line can't be both heading and list: two `<w:pStyle>` would be invalid OOXML.
         if let Some(tab) = self.workspace.tabs.get(self.workspace.active_tab) {
             let line_idx = tab.document.content()[..tab.cursor].matches('\n').count();
             if let Some(tab) = self.workspace.tabs.get_mut(self.workspace.active_tab) {
@@ -2996,22 +2732,12 @@ impl AppState {
         }
     }
 
-    /// Applies the Cite style — bold + `cite_size_half_points` — to the
-    /// current selection. Cite isn't a `CardStyleKind` (see the note on
-    /// `apply_card_style`: it targets the selection, not the whole line),
-    /// but shares the same reasoning for living here: the ribbon's Cite
-    /// button and the `f8` keybind (`main_window.rs`) both call this so
-    /// they can't drift apart.
-    /// The Analytic style: Tag's weight and size, in the configured analytic
-    /// color, but deliberately *not* a heading.
-    ///
-    /// Analytics are the debater's own argument rather than a structural
-    /// marker, so they must stay out of the Nav outline, the fold hierarchy,
-    /// and the Wikifi export's heading levels — all three of which key off
-    /// `Paragraph.heading`. Applying this to a line that *was* a card style
-    /// clears that marker rather than leaving a heading that no longer looks
-    /// like one.
+    /// Cite applies to the selection; shared by ribbon and keybind. Analytic is Tag-like but not a
+    /// heading, so it stays out of Nav, folding and export.
     pub fn apply_analytic_style(&mut self) {
+        if self.refuse_table_line() {
+            return;
+        }
         let size = self.preferences.tag_size_half_points;
         let color = self.preferences.analytic_color.clone();
         self.apply_formatting_to_line(FormatOp::Bold(true));
@@ -3032,6 +2758,9 @@ impl AppState {
     /// Undertag (Ctrl+Alt+F8): CardMirror's short note under a tag, in dark
     /// green italic Times New Roman 12pt. Never a heading.
     pub fn apply_undertag_style(&mut self) {
+        if self.refuse_table_line() {
+            return;
+        }
         self.apply_formatting_to_line(FormatOp::Italic(true));
         self.apply_formatting_to_line(FormatOp::FontSize(24));
         self.apply_formatting_to_line(FormatOp::Color(Some("385623".into())));
@@ -3046,17 +2775,7 @@ impl AppState {
         }
     }
 
-    /// A predicate matching paragraphs formatted as analytics.
-    ///
-    /// Shared by every command that acts on analytics, so they cannot disagree
-    /// about what one is. Analytics carry no marker of their own — exactly like
-    /// cites — so they are recognised by what `apply_analytic_style` leaves
-    /// behind: a non-heading paragraph whose runs are bold at the Tag size in
-    /// the configured analytic color. A paragraph hand-formatted to match will
-    /// be treated as one.
-    ///
-    /// Returns a closure so the borrow of `self` ends before callers mutate
-    /// `tabs`.
+    /// Recognises analytics: the run marker, else the formatting signature.
     fn analytic_paragraph_test(&self) -> impl Fn(&Paragraph) -> bool {
         let size = self.preferences.tag_size_half_points;
         let color = self.preferences.analytic_color.clone();
@@ -3068,29 +2787,19 @@ impl AppState {
             }
             let substantive = || para.runs.iter().filter(|r| !r.text.trim().is_empty());
 
-            // The marker is authoritative: it says what the run *is*, so a
-            // reformatted analytic is still one and a coincidentally-matching
-            // line is not.
+            // The marker is authoritative.
             if substantive().any(|r| r.style.is_some()) {
                 return substantive().all(|r| r.style == Some(CardStyle::Analytic));
             }
 
-            // Documents written before markers existed, or by another editor,
-            // carry no marker at all — fall back to the formatting signature
-            // `apply_analytic_style` produces.
+            // No marker (older or foreign files): match what `apply_analytic_style` produces.
             para.heading == 0
                 && substantive()
                     .all(|r| r.bold && r.size == size && r.color.as_deref() == Some(color.as_str()))
         }
     }
 
-    /// Doc Menu → Delete analytics: removes every analytic paragraph from the
-    /// document, line and all.
-    ///
-    /// Whole lines rather than just their text: an analytic *is* its line, and
-    /// blanking them would leave a run of empty paragraphs where the argument
-    /// used to be. `content` is rebuilt from the surviving paragraphs to keep
-    /// the 1:1 line/paragraph invariant the rest of the editor depends on.
+    /// Removes whole analytic lines.
     pub fn delete_analytics(&mut self) {
         let is_analytic = self.analytic_paragraph_test();
         let any = self
@@ -3122,18 +2831,7 @@ impl AppState {
         }
     }
 
-    /// Doc Menu → Convert analytics to tags: promotes every Analytic-formatted
-    /// paragraph in the document to a Tag.
-    ///
-    /// An analytic is recognised by what `apply_analytic_style` leaves behind —
-    /// a non-heading paragraph whose runs are bold at the Tag size in the
-    /// configured analytic color. That is the only signal available: analytics
-    /// carry no marker of their own, exactly like cites. A paragraph the user
-    /// hand-formatted to match will convert too.
-    ///
-    /// Converting drops the analytic color (a Tag is plain-colored) and sets
-    /// the heading marker, which is what puts the line into the Nav outline and
-    /// the fold hierarchy.
+    /// Promotes every analytic to a Tag: drops the color and sets the heading.
     pub fn convert_analytics_to_tags(&mut self) {
         let is_analytic = self.analytic_paragraph_test();
 
@@ -3157,13 +2855,7 @@ impl AppState {
                 }
                 for run in &mut para.runs {
                     run.color = None;
-                    // The marker has to follow the heading. Leaving it at
-                    // `Analytic` produced a line that was a Tag structurally
-                    // (heading 4, so the Nav outline and the fold hierarchy
-                    // treat it as one) but still answered "Analytic" to
-                    // `tag_paragraph_test`, which prefers the marker over the
-                    // heading — so Doc Menu -> Delete tags skipped every line
-                    // this command had just converted.
+                    // Retag the marker too, or `tag_paragraph_test` still calls the line Analytic.
                     run.style = Some(CardStyle::Tag);
                 }
                 para.heading = tag_heading;
@@ -3173,29 +2865,8 @@ impl AppState {
         }
     }
 
-    /// Applies whichever combination of bold/underline/box the Emphasis
-    /// settings currently specify (plus the configured size, when
-    /// `emphasis_change_size` is on), and marks every touched run with the
-    /// `Emphasis`/`EmphasisBox` markers so `remove_emphasis` can find it
-    /// again later.
-    ///
-    /// Deliberately does not go through `apply_formatting_to_selection`:
-    /// that entry point applies `toggled_off(&op)` instead of `op` when the
-    /// whole range is already in that state (Word's re-click-to-toggle-off
-    /// convention). Reusing it here would mean clicking Emphasis on text
-    /// that's already bold — inside a Tag, say — un-bolds it instead of
-    /// emphasizing it. Calling `apply_formatting` directly per attribute
-    /// sidesteps that, and collapses what would otherwise be up to 6 undo
-    /// entries per click (one per `apply_formatting_to_selection` call) into
-    /// one `push_undo_snapshot` for the whole operation.
-    ///
-    /// Also deliberately does not arm `pending_format` for the no-selection
-    /// case — same reasoning `apply_formatting_to_line` already documents
-    /// for its own multi-op card-style sequences: `pending_format` is a
-    /// single slot, so the last of several `apply_formatting_to_selection`
-    /// calls would silently win and the rest would be lost to the next
-    /// keystroke, and a previous version of that exact bug leaked
-    /// indefinitely across lines.
+    /// Sets attributes directly: going through `apply_formatting_to_selection` would toggle off
+    /// already-bold text, add several undo steps, and arm `pending_formats`.
     pub fn apply_emphasis_style(&mut self) {
         let ranges: Option<Vec<(usize, usize)>> = self
             .workspace
@@ -3224,11 +2895,7 @@ impl AppState {
             if underline {
                 apply_formatting(paragraphs, start, end, FormatOp::Underline(true));
             }
-            // Not `FormatOp::Box` — that's Pocket's paragraph-wide box
-            // (`has_box`/`slot_count_for_paragraph` in text_editor.rs both
-            // read `run.box_format`, not `emphasis_boxed`), which would wrap
-            // the whole paragraph and reserve extra row height for what's
-            // meant to be a small inline span.
+            // Not `FormatOp::Box`, which is Pocket's paragraph-wide box.
             if let Some(size) = size {
                 apply_formatting(paragraphs, start, end, FormatOp::FontSize(size));
             }
@@ -3278,17 +2945,7 @@ impl AppState {
     }
 
     pub fn undo(&mut self) {
-        /*
-         * Restores the most recent undo snapshot's `(content, paragraphs)`
-         * pair as the active tab's, pushing the pair being replaced onto
-         * the redo stack so `redo()` can restore it. No-op when there's
-         * nothing to undo.
-         *
-         * The cursor isn't part of the snapshot, so it isn't restored to
-         * its exact pre-edit position — it's clamped into the restored
-         * content's bounds and onto its nearest valid char boundary
-         * instead, since the old byte offset may no longer even be one.
-         */
+        // Cursor isn't snapshotted; clamp it to a valid boundary.
         let Some(tab) = self.workspace.tabs.get_mut(self.workspace.active_tab) else {
             return;
         };
@@ -3299,9 +2956,7 @@ impl AppState {
 
         let current_paragraphs = tab.document.replace_paragraphs(previous);
         tab.document.redo_stack.push(current_paragraphs);
-        // Same size-aware cap as `push_undo_snapshot` — repeatedly undoing
-        // a huge document without any new edit would otherwise let
-        // `redo_stack` grow past what `undo_stack` was ever bounded to.
+        // Same cap as `push_undo_snapshot`.
         let cap = undo_stack_cap_for_snapshot_size(snapshot_byte_estimate(
             &tab.document.content(),
             tab.document.paragraphs(),
@@ -3318,12 +2973,6 @@ impl AppState {
     }
 
     pub fn redo(&mut self) {
-        /*
-         * The undo counterpart: restores the most recently undone
-         * `(content, paragraphs)` pair from the redo stack, pushing the
-         * pair being replaced back onto the undo stack. No-op when
-         * there's nothing to redo. Cursor handling mirrors `undo()`.
-         */
         let Some(tab) = self.workspace.tabs.get_mut(self.workspace.active_tab) else {
             return;
         };
@@ -3348,21 +2997,13 @@ impl AppState {
     }
 
     pub fn copy_selection(&self) -> Option<String> {
-        /*
-         * Returns the selected text as an owned String, or None when there is no
-         * active selection. Does not modify state; safe to call via entity.read(cx).
-         */
         let tab = self.workspace.tabs.get(self.workspace.active_tab)?;
         let (a, f) = tab.selection?;
         let (start, end) = (a.min(f), a.max(f));
         Some(tab.document.content()[start..end].to_string())
     }
 
-    /// Sibling of `copy_selection` that also returns the selection's
-    /// per-run formatting, for `rich_clipboard::encode_with_lengths` to ride
-    /// alongside the plain text on copy/cut. `None` under the same
-    /// conditions `copy_selection` returns `None`.
-    /// Ctrl+C/Ctrl+X clipboard metadata for the selection, tagged with its document.
+    /// Clipboard metadata for the selection, tagged with its document.
     pub fn copy_selection_metadata(&self) -> String {
         crate::rich_clipboard::with_source(
             crate::rich_clipboard::encode_with_lengths(
@@ -3386,18 +3027,25 @@ impl AppState {
         )
     }
 
-    /// Decodes this app's clipboard metadata for a paste into the active tab.
-    /// Note references survive only a paste back into the document they came
-    /// from; elsewhere their runs (and `OBJECT_CHAR`s) are dropped from `text`.
+    /// Note refs and comments survive only a paste back into their own document, and a comment
+    /// only when its text was cut: a copy would stretch it over everything in between.
     pub(crate) fn decode_clipboard(
         &self,
         metadata: &str,
         text: &str,
     ) -> Option<(String, Vec<Run>, Vec<crate::rich_clipboard::ParagraphAttrs>)> {
-        let (runs, attrs) = crate::rich_clipboard::decode(metadata, text)?;
-        if crate::rich_clipboard::source(metadata) == Some(self.clipboard_source().as_str())
-            || runs.iter().all(|r| r.footnote.is_none())
-        {
+        let (mut runs, attrs) = crate::rich_clipboard::decode(metadata, text)?;
+        let same_doc =
+            crate::rich_clipboard::source(metadata) == Some(self.clipboard_source().as_str());
+        if runs.iter().any(|r| !r.comments.is_empty()) {
+            let tab = self.workspace.tabs.get(self.workspace.active_tab)?;
+            let doc = tab.document.paragraphs().iter().flat_map(|p| &p.runs);
+            let in_use: std::collections::HashSet<_> = doc.flat_map(|r| &r.comments).collect();
+            for run in &mut runs {
+                run.comments.retain(|id| same_doc && !in_use.contains(id));
+            }
+        }
+        if same_doc || runs.iter().all(|r| r.footnote.is_none()) {
             return Some((text.to_string(), runs, attrs));
         }
         let mut p = [Paragraph {
@@ -3420,17 +3068,7 @@ impl AppState {
         ))
     }
 
-    /// The `(heading, alignment)` of every paragraph the selection touches, in
-    /// document order — the paragraph-level half of a copy.
-    ///
-    /// Separate from `copy_selection_runs` because runs cannot express a card
-    /// style on their own: Pocket/Hat/Block/Tag are run-level bold/size/box
-    /// *plus* these two paragraph fields (`apply_card_style`). Copying only the
-    /// runs is what made a pasted card come back correctly sized but
-    /// structurally plain.
-    ///
-    /// Shares `document_ops::paragraph_attrs_in_range` with vim's yank
-    /// registers, so the two can't drift on what a range's paragraphs are.
+    /// Heading and alignment per selected paragraph; runs can't express card styles.
     pub fn copy_selection_paragraph_attrs(
         &self,
     ) -> Option<Vec<crate::rich_clipboard::ParagraphAttrs>> {
@@ -3445,12 +3083,6 @@ impl AppState {
     }
 
     pub fn cut_selection(&mut self) -> Option<String> {
-        /*
-         * Extracts the selected text, deletes it, and returns the text so the
-         * caller can write it to the clipboard. Returns None when there is no
-         * selection. Delegates deletion to delete_selection so cursor/is_modified
-         * logic stays in one place.
-         */
         let tab = self.workspace.tabs.get(self.workspace.active_tab)?;
         let (a, f) = tab.selection?;
         let (start, end) = (a.min(f), a.max(f));
@@ -3460,24 +3092,10 @@ impl AppState {
     }
 
     pub fn insert_str(&mut self, text: &str) {
-        /*
-         * Inserts a string at the current cursor position, replacing any active
-         * selection first. Advances the cursor past the inserted text.
-         * Mirrors insert_char but handles the multi-char payloads that clipboard
-         * paste produces. An empty string is a true no-op (returns before
-         * pushing an undo snapshot) — otherwise pasting empty clipboard
-         * content would create an undo step that changes nothing.
-         *
-         * Typing-shaped, deliberately: a `'\n'` in `text` splits the
-         * paragraph exactly as pressing Enter does, new line reverting to
-         * body style and all. That is what `.`-repeating an insert session
-         * (`VimChange::Insertion`) needs, and what a same-line replacement
-         * (find/replace, a spelling fix) is indifferent to. A *paste* wants
-         * the opposite — the line it lands in keeps its own card style — so
-         * paste goes through `insert_str_with_runs` even when it has no
-         * formatting to restore.
-         */
-        if text.is_empty() {
+        // Typing-like insert: `
+        // ` splits like Enter. Paste uses `insert_str_with_runs` so the destination line keeps its
+        // style. Empty is a no-op.
+        if text.is_empty() || self.refuse_table_typing() {
             return;
         }
         self.push_undo_snapshot();
@@ -3501,39 +3119,20 @@ impl AppState {
         }
     }
 
-    /// Like `insert_str`, but also stitches `runs` (already boundary-aligned
-    /// to `text`, per `rich_clipboard::decode`'s own guarantee) into
-    /// `tab.document.paragraphs()` at the insertion point instead of leaving the
-    /// inserted text as one unstyled run — restores formatting on an in-app
-    /// paste. `document_ops::sync_insert_str_with_runs` falls back to plain,
-    /// inheriting behavior itself when `runs` is empty, so this mirrors
-    /// `insert_str` exactly otherwise.
+    /// `insert_str` that keeps the pasted runs' formatting.
     pub fn insert_str_with_runs(&mut self, text: &str, runs: &[Run]) {
         self.insert_str_with_runs_and_paragraphs(text, runs, &[]);
     }
 
-    /// `insert_str_with_runs` that also restores the copied paragraphs'
-    /// `heading`/`alignment`.
-    ///
-    /// The paragraph pass is needed because the insertion itself goes through
-    /// `split_paragraph_at`, which is written for pressing Enter: it
-    /// deliberately gives the new paragraph `heading: 0` and default
-    /// alignment, matching how Word reverts to body style after Enter inside a
-    /// heading. Correct for typing, wrong for paste — it silently flattened
-    /// every card style in a multi-line paste. Rather than teach that
-    /// primitive about paste (it is shared with the typing path), the copied
-    /// attributes are re-applied over the affected paragraphs afterwards.
-    ///
-    /// An empty `paragraph_attrs` leaves paragraphs exactly as the split left
-    /// them — the plain-paste path, and clipboard metadata from a build that
-    /// predates paragraph attributes.
+    /// Re-applies paragraph attributes afterwards, since `split_paragraph_at` resets them (right
+    /// for Enter, wrong for paste).
     pub fn insert_str_with_runs_and_paragraphs(
         &mut self,
         text: &str,
         runs: &[Run],
         paragraph_attrs: &[crate::rich_clipboard::ParagraphAttrs],
     ) {
-        if text.is_empty() {
+        if text.is_empty() || self.refuse_table_typing() {
             return;
         }
         self.push_undo_snapshot();
@@ -3548,10 +3147,7 @@ impl AppState {
         }
         if let Some(tab) = self.workspace.tabs.get_mut(self.workspace.active_tab) {
             tab.cursor = clamp_to_char_boundary(&tab.document.content(), tab.cursor);
-            // Which paragraph the paste starts in, and what that paragraph's
-            // own attributes are — both resolved *before* the insert, which
-            // moves every offset and clears the attributes off the tail it
-            // splits away.
+            // Resolve before the insert moves offsets.
             let first_para = tab.document.resolve_position(tab.cursor).0;
             let dest_attrs = tab
                 .document
@@ -3575,9 +3171,7 @@ impl AppState {
         }
     }
 
-    /// Paste from the system clipboard: Vimbatim's own metadata wins (HTML is
-    /// ignored, so nothing is formatted twice), then HTML from Word, Google
-    /// Docs or a browser, then plain text.
+    /// Own metadata wins, then HTML, then plain text.
     pub fn paste_clipboard(&mut self, text: &str, metadata: Option<&str>, html: Option<&str>) {
         if let Some((text, runs, paras)) = metadata.and_then(|m| self.decode_clipboard(m, text)) {
             return self.insert_str_with_runs_and_paragraphs(&text, &runs, &paras);
@@ -3603,9 +3197,7 @@ impl AppState {
         ))
     }
 
-    /// Inserts a PNG or JPEG at the cursor as one undo step, its width capped
-    /// to the page's text width. The bytes ride on the run (`NewMedia`) until
-    /// a save writes them into the file.
+    /// Width capped to the page; bytes stay on the run until save.
     pub fn insert_picture(&mut self, bytes: Vec<u8>) -> Result<(), String> {
         use crate::document::{Drawing, NewMedia, OBJECT_CHAR};
         const REFUSED: &str = "Only PNG and JPEG pictures can be inserted";
@@ -3623,7 +3215,7 @@ impl AppState {
             .paragraphs()
             .iter()
             .flat_map(|p| {
-                p.unsupported_xml.iter().map(|x| x.as_str()).chain(
+                crate::docx_parser::raw_xml(p).into_iter().chain(
                     p.runs
                         .iter()
                         .filter_map(|r| Some(&*r.drawing.as_ref()?.xml)),
@@ -3830,9 +3422,6 @@ impl AppState {
         }
     }
 
-    /// Runs a translated Vim command through the application boundary. The
-    /// boolean retains the editor-view fallthrough contract for visual-row
-    /// navigation; all platform work is returned as effects.
     pub fn execute_vim_command(
         &mut self,
         command: AppCommand,

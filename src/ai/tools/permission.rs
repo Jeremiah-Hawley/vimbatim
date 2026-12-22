@@ -1,10 +1,5 @@
-//! Lets the user answer the CLI's own permission prompts in the sidebar.
-//!
-//! Headless `claude -p` has no terminal to ask in, so a tool that isn't
-//! pre-allowed (an MCP server inherited from the user's Claude config, such
-//! as a web search connector) was simply refused. Passing this tool as
-//! `--permission-prompt-tool` makes the CLI call it instead; it always shows
-//! an approval card and answers with the CLI's allow/deny JSON.
+//! `--permission-prompt-tool` target: headless `claude -p` would otherwise refuse tools that aren't
+//! pre-allowed.
 use super::{str_arg, AiTool, EditPreview};
 use crate::state::AppState;
 use serde_json::{json, Value};

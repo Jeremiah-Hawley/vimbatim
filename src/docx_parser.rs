@@ -11,52 +11,28 @@ use zip::ZipWriter;
 use crate::document::NewMedia;
 pub use crate::document::{
     Alignment, CardStyle, DocDefaults, Drawing, FootnoteRef, ListItem, ListKind, NewDocStyle,
-    NoteKind, Paragraph, Run, VertAlign, OBJECT_CHAR,
+    NoteKind, Paragraph, Run, TableRow, TableShell, VertAlign, OBJECT_CHAR,
 };
 
-/// Elements that represent real content `Paragraph`/`Run` can't model, so a
-/// paragraph containing one has its full inner XML captured verbatim into
-/// `unsupported_xml` instead of being silently destroyed on the next save.
-/// Deliberately narrow — see `Paragraph::unsupported_xml`'s doc comment for
-/// why this must NOT be "anything not explicitly handled" (that would also
-/// catch harmless, common elements like bookmarks and proofing marks).
+/// Unmodelled inline content; such paragraphs are kept as raw XML. Keep narrow: harmless elements
+/// like bookmarks must not match.
 pub(crate) const UNSUPPORTED_INLINE_TAGS: &[&[u8]] =
     &[b"w:hyperlink", b"w:drawing", b"w:fldSimple", b"w:instrText"];
 
-/// The save-time constants needed to reconstruct a real .docx file around
-/// whatever a tab's live `paragraphs` currently holds. `raw_zip` is the
-/// original file's bytes, used as the template when saving — all ZIP
-/// entries except `word/document.xml` are copied verbatim, preserving
-/// images, styles, and embedded fonts. `preamble` and `sect_pr` are the
-/// fragments of `word/document.xml` that surround the body content.
-///
-/// Deliberately holds nothing that changes during editing (unlike the old
-/// `DocxDocument`, which bundled `paragraphs` in here too) — a tab's
-/// `paragraphs` needs to mutate on every keystroke once the rich-text
-/// formatting plan's Phase 1 lands (span-sync across edits), which an
-/// `Arc`-wrapped, non-`Clone` bundle can't support. `DocxOrigin` itself
-/// stays immutable for the tab's lifetime, so it's still cheap to share via
-/// `Arc` exactly as before.
+/// What save needs besides the paragraphs: the original ZIP (template) and XML around the body.
+/// Immutable, shared via `Arc`.
 #[derive(Debug)]
 pub struct DocxOrigin {
     pub(crate) raw_zip: Vec<u8>,
     pub(crate) preamble: String,
     pub(crate) sect_pr: String,
-    /// True when the source document's `word/document.xml` contains a
-    /// `<w:tbl` (table) anywhere in the body. Tables are block-level
-    /// structures — not a single line of the plain-text buffer the way a
-    /// paragraph is — so they're never parsed into the editable model at
-    /// all; this flag exists purely so the app can warn instead of
-    /// silently discarding them on the next save (see
-    /// `Tab.has_unsupported_blocks`).
-    pub(crate) has_unsupported_blocks: bool,
-    /// This document's own `<w:docDefaults>`, so a file written in Word or
-    /// Verbatim renders with the body font and size *it* declares rather than
-    /// this app's settings. Empty for a document that declares none.
+    /// The document's own `<w:docDefaults>`.
     pub doc_defaults: DocDefaults,
     /// Footnote and endnote text by kind and id, shown read-only. The notes
     /// parts themselves are copied verbatim on save.
     pub notes: HashMap<(NoteKind, String), String>,
+    /// `Author: text` of each Word comment by id, shown read-only.
+    pub comments: HashMap<String, String>,
 }
 
 impl DocxOrigin {
@@ -70,11 +46,7 @@ impl DocxOrigin {
         self.save_with_compression(paragraphs, path, zip::CompressionMethod::Deflated)
     }
 
-    /// `save` for a crash-recovery snapshot. Identical today; it exists as a
-    /// separate entry point so the snapshot's compression can be changed
-    /// (to `Stored`, skipping deflate) without touching any real-save path.
-    /// See the recovery spec's Performance section — do not change this to
-    /// `Stored` until Task 10's measurement justifies it.
+    /// `save` for a crash-recovery snapshot.
     pub fn save_snapshot(
         &self,
         paragraphs: &[Paragraph],
@@ -83,10 +55,7 @@ impl DocxOrigin {
         self.save_with_compression(paragraphs, path, zip::CompressionMethod::Deflated)
     }
 
-    /// This origin with `word/styles.xml` replaced by `styles_xml` (added,
-    /// with its relationship and content type, when the package has none).
-    /// Every other entry is copied byte for byte, so any save of the result
-    /// writes the new styles with no flag to carry.
+    /// This origin with `word/styles.xml` replaced (or added with its rel and content type).
     pub fn with_styles_replaced(
         &self,
         styles_xml: &str,
@@ -129,9 +98,9 @@ impl DocxOrigin {
             raw_zip: writer.finish()?.into_inner(),
             preamble: self.preamble.clone(),
             sect_pr: self.sect_pr.clone(),
-            has_unsupported_blocks: self.has_unsupported_blocks,
             doc_defaults: parse_doc_defaults(styles_xml),
             notes: self.notes.clone(),
+            comments: self.comments.clone(),
         })
     }
 
@@ -141,24 +110,24 @@ impl DocxOrigin {
         path: &Path,
         method: zip::CompressionMethod,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        /*
-         * Generate the new XML from the given paragraph model, then hand the
-         * bytes off to `write_docx`, which handles the ZIP round-trip. Shared
-         * by `save` and `save_snapshot` so the two differ only in the
-         * compression they ask for.
-         */
         let media = plan_media_in_zip(&self.raw_zip, paragraphs)?;
         let header = plan_header_in_zip(&self.raw_zip, &self.preamble, &self.sect_pr);
         let sect_pr = header
             .as_ref()
             .map_or(self.sect_pr.as_str(), |h| h.sect_pr.as_str());
-        let new_xml = rebuild_document_xml_with(&self.preamble, sect_pr, paragraphs, &media);
-        let numbering_xml = build_numbering_xml(paragraphs);
+        let numbering = plan_numbering_in_zip(&self.raw_zip, paragraphs);
+        let new_xml = rebuild_document_xml_with(
+            &self.preamble,
+            sect_pr,
+            paragraphs,
+            &media,
+            numbering.num_base,
+        );
         write_docx(
             &self.raw_zip,
             paragraphs,
             &new_xml,
-            numbering_xml.as_deref(),
+            numbering.xml.as_deref(),
             &media,
             header.as_ref().map(|h| h.xml.as_str()),
             path,
@@ -171,11 +140,6 @@ impl DocxOrigin {
 /// content loaded into `tab.document.content()` so the text editor can display it.
 #[cfg(test)]
 pub fn paragraphs_to_plain_text(paragraphs: &[Paragraph]) -> String {
-    /*
-     * Each paragraph becomes one line.  Runs within a paragraph are
-     * concatenated without separators — the run boundary carries no
-     * semantic meaning in plain text.
-     */
     paragraphs
         .iter()
         .map(|p| p.runs.iter().map(|r| r.text.as_str()).collect::<String>())
@@ -183,22 +147,7 @@ pub fn paragraphs_to_plain_text(paragraphs: &[Paragraph]) -> String {
         .join("\n")
 }
 
-/// Reads the .docx file at `path`, decompresses the ZIP, parses
-/// `word/document.xml`, and returns the parsed paragraphs plus the
-/// save-time `DocxOrigin` needed to write them back out.
-///
-/// The raw ZIP bytes are retained in memory so that all non-document entries
-/// (styles, images, fonts, etc.) can be reproduced exactly on save without
-/// reprocessing.
 pub fn parse_docx(path: &Path) -> Result<(Vec<Paragraph>, DocxOrigin), Box<dyn std::error::Error>> {
-    /*
-     * 1. Read the raw file bytes.
-     * 2. Open the ZIP and extract word/document.xml as a string.
-     * 3. Parse the XML into a Vec<Paragraph>.
-     * 4. Pull the preamble and sectPr out of the raw XML for later serialisation.
-     * 5. Return the parsed paragraphs and the assembled DocxOrigin, handing
-     *    ownership of raw_zip so no extra copy is needed.
-     */
     let raw_zip = std::fs::read(path)?;
     let cursor = std::io::Cursor::new(&raw_zip);
     let mut archive = ZipArchive::new(cursor)?;
@@ -210,9 +159,6 @@ pub fn parse_docx(path: &Path) -> Result<(Vec<Paragraph>, DocxOrigin), Box<dyn s
         xml
     };
 
-    // word/styles.xml doesn't exist for every .docx (e.g. ones this app
-    // itself writes via create_new_docx) — treat that as "no named styles",
-    // not a parse failure.
     let (styles, doc_defaults) = match archive.by_name("word/styles.xml") {
         Ok(mut file) => {
             let mut xml = String::new();
@@ -254,11 +200,18 @@ pub fn parse_docx(path: &Path) -> Result<(Vec<Paragraph>, DocxOrigin), Box<dyn s
         }
     }
 
+    let mut comments = HashMap::new();
+    if let Ok(mut file) = archive.by_name("word/comments.xml") {
+        let mut xml = String::new();
+        if file.read_to_string(&mut xml).is_ok() {
+            comments = parse_note_bodies(&xml, b"w:comment");
+        }
+    }
+
     // Extract the fragments we need for round-trip serialisation at parse
     // time so we can discard the full XML string afterwards.
     let preamble = extract_preamble(&document_xml).unwrap_or_else(fallback_preamble);
     let sect_pr = extract_sect_pr(&document_xml).unwrap_or("").to_string();
-    let has_unsupported_blocks = document_xml.contains("<w:tbl");
 
     Ok((
         paragraphs,
@@ -266,9 +219,9 @@ pub fn parse_docx(path: &Path) -> Result<(Vec<Paragraph>, DocxOrigin), Box<dyn s
             raw_zip,
             preamble,
             sect_pr,
-            has_unsupported_blocks,
             doc_defaults,
             notes,
+            comments,
         },
     ))
 }
@@ -282,15 +235,8 @@ struct NewPart {
     name: String,
 }
 
-/// Ids and part names for every inserted picture the document still holds,
-/// chosen against the package's own relationships (`rels`) and entries
-/// (`names`), so nothing existing is overwritten. Picked fresh from the same
-/// template at every save, so saving again writes the same ids, never a
-/// second copy. A picture shared by two runs gets one part. One in a
-/// paragraph kept as raw XML is not written, so it gets nothing.
-///
-/// Errors, before anything is written, when `rels` or `content_types` have
-/// no place to add an entry.
+/// Picks ids/part names for inserted pictures, fresh each save so resaving never duplicates. Errors
+/// before writing anything.
 fn plan_media(
     paragraphs: &[Paragraph],
     rels: &str,
@@ -387,31 +333,9 @@ fn write_media<W: Write + std::io::Seek>(
     Ok(())
 }
 
-/// Writes `new_xml` into the .docx at `path`, replacing `word/document.xml`
-/// and copying all other ZIP entries verbatim from `raw_zip`.
-///
-/// An atomic temp-file rename (`path + ".tmp"`) prevents partial writes from
-/// corrupting the original if the process is interrupted.
-///
-///  - `document_compression` applies only to word/document.xml. Real saves
-///    pass Deflated; recovery snapshots may pass Stored to skip the deflate
-///    cost on a transient file (see the recovery spec's Performance section).
-///
-/// Temp path for the atomic write that ends in a rename onto `path`.
-///
-/// Unique per call, because two writers really can target one destination at
-/// the same moment: the panic hook snapshots every dirty tab on the panicking
-/// thread while the background snapshot task may already be mid-write on the
-/// same tab. With one shared `.docx.tmp` name both `File::create` it, both
-/// interleave their zip output into it, and whichever renames last publishes
-/// a corrupt archive — with a perfectly valid `.meta` beside it, so recovery
-/// offers the entry and then silently drops the document when it won't parse.
-///
-/// The pid disambiguates two processes saving the same user file; the counter
-/// disambiguates threads within one process. `.tmp` stays the final extension
-/// so `recovery::scan_recovery_dir` can still recognise abandoned leftovers,
-/// and the pid stays the first `-`-separated segment of the file stem so that
-/// sweep can tell whether the owning process is still alive.
+/// Writes the package via a temp file and rename. Temp name is unique per call (panic hook and
+/// snapshot task can race); recovery's sweep relies on the pid being first in the stem and the
+/// `.tmp` extension.
 fn tmp_write_path(path: &Path) -> PathBuf {
     static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -428,28 +352,8 @@ fn write_docx(
     path: &Path,
     document_compression: zip::CompressionMethod,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    /*
-     * Open the original ZIP from the in-memory byte slice, then stream each
-     * entry into a new ZIP writer:
-     *  - For word/document.xml: write the freshly generated XML using
-     *    `document_compression` (the caller decides Deflated vs. Stored).
-     *  - For word/numbering.xml: write the freshly generated numbering (or
-     *    omit it) rather than copying the source's own — same "regenerate,
-     *    don't preserve" policy as word/document.xml, safe because a real
-     *    Verbatim-authored file's own numbering.xml is confirmed inert
-     *    boilerplate when unused (see the design doc's "Ground truth"
-     *    section).
-     *  - For [Content_Types].xml / word/_rels/document.xml.rels: patch in
-     *    the numbering override/relationship if the current document needs
-     *    one and the source doesn't already declare it, and the type and
-     *    relationship of each newly inserted picture (`media`, whose parts
-     *    are written after the loop).
-     *  - For everything else: raw_copy_file copies the compressed bytes without
-     *    decompressing, preserving the original compression level and metadata.
-     *
-     * The new file is written to a .tmp path first and renamed atomically at
-     * the end to avoid leaving a corrupt file if an error occurs mid-write.
-     */
+    // Regenerates document.xml and numbering.xml, patches rels/content types; other entries are
+    // raw-copied.
     let cursor = std::io::Cursor::new(raw_zip);
     let mut archive = ZipArchive::new(cursor)?;
 
@@ -481,17 +385,12 @@ fn write_docx(
                     writer.write_all(xml.as_bytes())?;
                     wrote_numbering = true;
                 }
-                // Source had one but the current document has no list at
-                // all: omit it (dropped, not copied) — matches
-                // `create_new_docx`'s "no list -> no numbering.xml" policy.
+                // No list left: drop the source's numbering.xml.
             }
             "[Content_Types].xml"
                 if numbering_xml.is_some() || !media.is_empty() || header.is_some() =>
             {
-                // `by_index_raw`'s `file` handle (bound above) yields the
-                // still-compressed bytes, meant for `raw_copy_file`, not
-                // text reading — re-open this same entry through the
-                // decompressing `by_index` to actually read its content.
+                // `by_index_raw` yields compressed bytes; re-open to read the text.
                 drop(file);
                 let mut content = String::new();
                 std::io::Read::read_to_string(&mut archive.by_index(i)?, &mut content)?;
@@ -572,24 +471,7 @@ fn write_docx(
     Ok(())
 }
 
-/// The formatting a named paragraph style (`word/styles.xml`) resolves to,
-/// for the narrow set of properties `Paragraph`/`Run` already model. Real
-/// Word documents commonly carry a paragraph's visual formatting entirely on
-/// the *style* it references (`<w:pStyle>`) rather than inline on the
-/// paragraph itself — a document authored with named styles for "Pocket"/
-/// "Hat"/"Block"/"Tag" (e.g. Word's own Heading 1-4, aliased accordingly)
-/// puts the box/center/bold/size/underline on the style definition, not on
-/// each paragraph. Resolved once per referenced style, applied as each such
-/// paragraph/run's *default* — any direct/inline formatting the paragraph or
-/// run also carries is applied afterward by the normal parse path and wins,
-/// matching Word's own direct-formatting-beats-style cascade.
-///
-/// Deliberately resolves only the *directly*-referenced style, not a
-/// `w:basedOn` chain — every style this app's own card conventions produce
-/// (and every one observed in a real "Verbatim"-authored test file) is based
-/// on `Normal`, which carries nothing relevant (font/size/spacing only, no
-/// alignment/border/bold/underline); walking a full inheritance chain would
-/// be solving a problem that doesn't exist here.
+/// Formatting from a referenced style, applied as defaults under direct formatting.
 #[derive(Debug, Default, Clone)]
 struct StyleDefaults {
     alignment: Option<Alignment>,
@@ -601,17 +483,7 @@ struct StyleDefaults {
     emphasis_boxed: bool,
 }
 
-/// Parses `word/styles.xml` into a `styleId -> StyleDefaults` map. Missing or
-/// unparseable `w:pPr`/`w:rPr` content on a given style just leaves that
-/// style's `StyleDefaults` at its all-`false`/`None` default — same
-/// "leave it alone" fallback `apply_para_alignment`/`apply_run_prop` already
-/// use for a single paragraph's own properties.
-/// `<w:docDefaults><w:rPrDefault><w:rPr>`'s font and size, if the document
-/// declares any. A separate streaming pass rather than a branch inside
-/// `parse_styles_xml`: that function is a per-`<w:style>` state machine, and
-/// `docDefaults` sits outside every `<w:style>`, so folding it in would mean
-/// threading an "am I inside docDefaults" flag through all of it to answer one
-/// question asked once per file.
+/// Font and size from `<w:docDefaults>`; separate pass because it sits outside every `<w:style>`.
 pub fn parse_doc_defaults(xml: &str) -> DocDefaults {
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(true);
@@ -624,13 +496,7 @@ pub fn parse_doc_defaults(xml: &str) -> DocDefaults {
             Ok(Event::End(ref e)) if e.name().as_ref() == b"w:rPrDefault" => break,
             Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) if in_defaults => {
                 match e.name().as_ref() {
-                    b"w:rFonts" => {
-                        for attr in e.attributes().flatten() {
-                            if attr.key.as_ref() == b"w:ascii" {
-                                out.font = Some(attr_value(&attr));
-                            }
-                        }
-                    }
+                    b"w:rFonts" => out.font = rfonts_name(e),
                     b"w:sz" => {
                         for attr in e.attributes().flatten() {
                             if attr.key.as_ref() == b"w:val" {
@@ -649,14 +515,29 @@ pub fn parse_doc_defaults(xml: &str) -> DocDefaults {
     out
 }
 
+/// One `<w:style>` as written, before its `basedOn` parents are applied.
+#[derive(Default)]
+struct RawStyle {
+    based_on: Option<String>,
+    is_default: bool,
+    alignment: Option<Alignment>,
+    box_format: bool,
+    run_props: Vec<BytesStart<'static>>,
+}
+
+fn attr_named(e: &BytesStart, name: &[u8]) -> Option<String> {
+    e.attributes()
+        .flatten()
+        .find(|a| a.key.as_ref() == name)
+        .map(|a| attr_value(&a))
+}
+
 fn parse_styles_xml(xml: &str) -> HashMap<String, StyleDefaults> {
-    let mut styles = HashMap::new();
+    let mut raw: HashMap<String, RawStyle> = HashMap::new();
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(false);
 
-    let mut current_id: Option<String> = None;
-    let mut current: StyleDefaults = StyleDefaults::default();
-    let mut scratch_run = Run::default();
+    let mut current: Option<(String, RawStyle)> = None;
     let mut in_ppr = false;
     let mut in_rpr = false;
 
@@ -665,168 +546,40 @@ fn parse_styles_xml(xml: &str) -> HashMap<String, StyleDefaults> {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) => match e.name().as_ref() {
                 b"w:style" => {
-                    current_id = e.attributes().flatten().find_map(|attr| {
-                        (attr.key.as_ref() == b"w:styleId")
-                            .then(|| String::from_utf8_lossy(&attr.value).into_owned())
-                    });
-                    current = StyleDefaults::default();
-                    scratch_run = Run::default();
-                }
-                b"w:pPr" => {
-                    in_ppr = true;
-                }
-                b"w:rPr" => {
-                    in_rpr = true;
-                }
-                b"w:jc" if in_ppr => {
-                    let mut para = Paragraph {
-                        list: None,
-                        runs: Vec::new(),
-                        heading: 0,
-                        alignment: Alignment::default(),
-                        unsupported_xml: None,
-                    };
-                    apply_para_alignment(e, &mut para);
-                    current.alignment = Some(para.alignment);
-                }
-                b"w:pBdr" if in_ppr => {
-                    current.box_format = true;
-                }
-                _ if in_rpr => {
-                    apply_run_prop(e, &mut scratch_run);
-                }
-                _ => {}
-            },
-            Ok(Event::End(ref e)) => match e.name().as_ref() {
-                b"w:pPr" => {
-                    in_ppr = false;
-                }
-                b"w:rPr" => {
-                    in_rpr = false;
-                }
-                b"w:style" => {
-                    current.bold = scratch_run.bold;
-                    current.size = scratch_run.size;
-                    current.underline = scratch_run.underline;
-                    current.double_underline = scratch_run.double_underline;
-                    current.emphasis_boxed = scratch_run.emphasis_boxed;
-                    if let Some(id) = current_id.take() {
-                        styles.insert(id, current.clone());
-                    }
-                }
-                _ => {}
-            },
-            Ok(Event::Eof) => break,
-            Err(_) => break,
-            _ => {}
-        }
-        buf.clear();
-    }
-
-    styles
-}
-
-/// Parses `word/numbering.xml` into a `numId -> (numFmt, lvlText, font)` map
-/// for level 0 only (Phase 1 — Phase 2 extends this to every level once
-/// multi-level indent lands). Resolves the `w:num -> w:abstractNumId ->
-/// w:lvl[ilvl=0]` indirection in one pass: `abstractNum` definitions are
-/// collected first, then `w:num` entries are resolved against them as each
-/// is encountered (`word/numbering.xml` always defines every `abstractNum`
-/// before any `w:num` that references it, per every real Word file
-/// inspected for this feature).
-fn parse_numbering_xml(xml: &str) -> HashMap<u32, (String, String, Option<String>)> {
-    let mut abstract_defs: HashMap<u32, (String, String, Option<String>)> = HashMap::new();
-    let mut num_to_abstract: HashMap<u32, u32> = HashMap::new();
-
-    let mut reader = Reader::from_str(xml);
-    reader.config_mut().trim_text(false);
-
-    let mut current_abstract_id: Option<u32> = None;
-    let mut current_num_id: Option<u32> = None;
-    let mut in_lvl0 = false;
-    let mut current_numfmt = String::new();
-    let mut current_lvltext = String::new();
-    let mut current_font: Option<String> = None;
-
-    let mut buf = Vec::new();
-    loop {
-        match reader.read_event_into(&mut buf) {
-            Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) => match e.name().as_ref() {
-                b"w:abstractNum" => {
-                    current_abstract_id = e.attributes().flatten().find_map(|attr| {
-                        (attr.key.as_ref() == b"w:abstractNumId")
-                            .then(|| std::str::from_utf8(&attr.value).ok()?.parse().ok())
-                            .flatten()
+                    current = attr_named(e, b"w:styleId").map(|id| {
+                        let is_default = matches!(
+                            attr_named(e, b"w:default").as_deref(),
+                            Some("1" | "true" | "on")
+                        );
+                        let style = RawStyle {
+                            is_default,
+                            ..RawStyle::default()
+                        };
+                        (id, style)
                     });
                 }
-                b"w:lvl" => {
-                    in_lvl0 = e
-                        .attributes()
-                        .flatten()
-                        .any(|attr| attr.key.as_ref() == b"w:ilvl" && attr.value.as_ref() == b"0");
-                    current_numfmt.clear();
-                    current_lvltext.clear();
-                    current_font = None;
-                }
-                b"w:numFmt" if in_lvl0 => {
-                    if let Some(v) = e.attributes().flatten().find_map(|a| {
-                        (a.key.as_ref() == b"w:val")
-                            .then(|| String::from_utf8_lossy(&a.value).into_owned())
-                    }) {
-                        current_numfmt = v;
-                    }
-                }
-                b"w:lvlText" if in_lvl0 => {
-                    if let Some(v) = e.attributes().flatten().find_map(|a| {
-                        (a.key.as_ref() == b"w:val")
-                            .then(|| String::from_utf8_lossy(&a.value).into_owned())
-                    }) {
-                        current_lvltext = v;
-                    }
-                }
-                b"w:rFonts" if in_lvl0 => {
-                    current_font = e.attributes().flatten().find_map(|a| {
-                        (a.key.as_ref() == b"w:ascii")
-                            .then(|| String::from_utf8_lossy(&a.value).into_owned())
-                    });
-                }
-                b"w:num" => {
-                    current_num_id = e.attributes().flatten().find_map(|attr| {
-                        (attr.key.as_ref() == b"w:numId")
-                            .then(|| std::str::from_utf8(&attr.value).ok()?.parse().ok())
-                            .flatten()
-                    });
-                }
-                b"w:abstractNumId" => {
-                    if let Some(num_id) = current_num_id {
-                        if let Some(abs_id) = e.attributes().flatten().find_map(|attr| {
-                            (attr.key.as_ref() == b"w:val")
-                                .then(|| std::str::from_utf8(&attr.value).ok()?.parse().ok())
-                                .flatten()
-                        }) {
-                            num_to_abstract.insert(num_id, abs_id);
+                b"w:pPr" => in_ppr = true,
+                b"w:rPr" => in_rpr = true,
+                name => {
+                    if let Some((_, style)) = current.as_mut() {
+                        match name {
+                            b"w:basedOn" => style.based_on = attr_named(e, b"w:val"),
+                            b"w:jc" if in_ppr => {
+                                let mut para = Paragraph::default();
+                                apply_para_alignment(e, &mut para);
+                                style.alignment = Some(para.alignment);
+                            }
+                            b"w:pBdr" if in_ppr => style.box_format = true,
+                            _ if in_rpr => style.run_props.push(e.to_owned()),
+                            _ => {}
                         }
                     }
                 }
-                _ => {}
             },
             Ok(Event::End(ref e)) => match e.name().as_ref() {
-                b"w:lvl" if in_lvl0 => {
-                    if let Some(id) = current_abstract_id {
-                        abstract_defs.insert(
-                            id,
-                            (
-                                current_numfmt.clone(),
-                                current_lvltext.clone(),
-                                current_font.clone(),
-                            ),
-                        );
-                    }
-                    in_lvl0 = false;
-                }
-                b"w:num" => {
-                    current_num_id = None;
-                }
+                b"w:pPr" => in_ppr = false,
+                b"w:rPr" => in_rpr = false,
+                b"w:style" => raw.extend(current.take()),
                 _ => {}
             },
             Ok(Event::Eof) => break,
@@ -836,23 +589,122 @@ fn parse_numbering_xml(xml: &str) -> HashMap<u32, (String, String, Option<String
         buf.clear();
     }
 
-    num_to_abstract
-        .into_iter()
-        .filter_map(|(num_id, abs_id)| abstract_defs.get(&abs_id).cloned().map(|def| (num_id, def)))
+    raw.keys()
+        .map(|id| (id.clone(), resolve_style(id, &raw)))
         .collect()
 }
 
-/// Parses the XML string from `word/document.xml` into a flat `Vec<Paragraph>`.
-///
-/// Uses quick-xml's streaming event API (no DOM tree is built) to keep memory
-/// use proportional to the longest run of text, not the full document size.
-/// Boolean flags (`in_ppr`, `in_rpr`, `in_text`) track the parser's position
-/// in the nesting hierarchy so attribute-reading only fires in the right context.
-/// The bytes of the picture relationship `embed` names (`Drawing::embed`),
-/// read from the original file: `word/_rels/document.xml.rels` maps the id
-/// to a part, relative to `word/` or package-absolute. `None` for a linked
-/// (`TargetMode="External"`) picture, an unknown id, or a missing part —
-/// nothing is ever fetched from outside the file.
+/// Applies a style's `basedOn` chain from the root down, so a child can also switch a parent's
+/// formatting off. The chain stops at the default style (Normal): unstyled paragraphs don't take
+/// its formatting either, so inheriting it would make styled text look different from its neighbours.
+fn resolve_style(id: &str, raw: &HashMap<String, RawStyle>) -> StyleDefaults {
+    let mut chain: Vec<(&str, &RawStyle)> = Vec::new();
+    let mut next = raw.get_key_value(id);
+    while let Some((name, style)) = next {
+        let seen = chain.iter().any(|(n, _)| n == name); // a cycle, in a broken file
+        if seen || (style.is_default && !chain.is_empty()) {
+            break;
+        }
+        chain.push((name, style));
+        next = style.based_on.as_ref().and_then(|p| raw.get_key_value(p));
+    }
+    let mut out = StyleDefaults::default();
+    let mut run = Run::default();
+    for (_, style) in chain.iter().rev() {
+        out.alignment = style.alignment.or(out.alignment);
+        out.box_format |= style.box_format;
+        for prop in &style.run_props {
+            apply_run_prop(prop, &mut run);
+        }
+    }
+    out.bold = run.bold;
+    out.size = run.size;
+    out.underline = run.underline;
+    out.double_underline = run.double_underline;
+    out.emphasis_boxed = run.emphasis_boxed;
+    out
+}
+
+/// `(numId, level) -> (numFmt, lvlText, font)`, with the level's own number written `%1`.
+type Numbering = HashMap<(u32, u8), (String, String, Option<String>)>;
+
+fn parse_numbering_xml(xml: &str) -> Numbering {
+    let mut abstract_defs = Numbering::new();
+    let mut overrides = Numbering::new();
+    let mut num_to_abstract: Vec<(u32, u32)> = Vec::new();
+
+    let mut reader = Reader::from_str(xml);
+    let num = |e: &BytesStart, name: &[u8]| attr_named(e, name).and_then(|v| v.parse::<u32>().ok());
+    let mut abstract_id = None;
+    let mut num_id = None;
+    let mut level = 0u8;
+    let mut def = (String::new(), String::new(), None);
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) => match e.name().as_ref() {
+                b"w:abstractNum" => abstract_id = num(e, b"w:abstractNumId"),
+                b"w:num" => num_id = num(e, b"w:numId"),
+                b"w:abstractNumId" => {
+                    num_to_abstract.extend(num_id.zip(num(e, b"w:val")));
+                }
+                b"w:lvl" => {
+                    level = num(e, b"w:ilvl").unwrap_or(0).min(8) as u8;
+                    def = Default::default();
+                }
+                b"w:numFmt" => def.0 = attr_named(e, b"w:val").unwrap_or_default(),
+                b"w:lvlText" => {
+                    let text = attr_named(e, b"w:val").unwrap_or_default();
+                    def.1 = text.replace(&format!("%{}", level + 1), "%1");
+                }
+                b"w:rFonts" => def.2 = rfonts_name(e),
+                _ => {}
+            },
+            Ok(Event::End(ref e)) => match e.name().as_ref() {
+                // Inside `<w:num>` it is a `<w:lvlOverride>`.
+                b"w:lvl" => match (num_id, abstract_id) {
+                    (Some(id), _) => drop(overrides.insert((id, level), def.clone())),
+                    (_, Some(id)) => drop(abstract_defs.insert((id, level), def.clone())),
+                    _ => {}
+                },
+                b"w:abstractNum" => abstract_id = None,
+                b"w:num" => num_id = None,
+                _ => {}
+            },
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+    }
+
+    let mut out = Numbering::new();
+    for (num_id, abs_id) in num_to_abstract {
+        for level in 0..=8 {
+            if let Some(def) = abstract_defs.get(&(abs_id, level)) {
+                out.insert((num_id, level), def.clone());
+            }
+        }
+    }
+    out.extend(overrides);
+    out
+}
+
+/// The list item for a paragraph's `<w:numPr>`; `None` when the list isn't defined.
+fn list_item(numbering: &Numbering, num_id: u32, level: u8) -> Option<ListItem> {
+    let classify = |level| {
+        let (fmt, text, font) = numbering.get(&(num_id, level))?;
+        Some(ListKind::classify(fmt, text, font.as_deref()))
+    };
+    let own = classify(level);
+    let kind = classify(0).or(own)?;
+    Some(ListItem {
+        kind,
+        level,
+        marker: own.filter(|own| *own != kind.at_level(level)),
+    })
+}
+
+/// Bytes of the picture `embed` names, from the original package. `None` for external links;
+/// nothing is fetched.
 pub fn image_bytes(raw_zip: &[u8], embed: &str) -> Option<Vec<u8>> {
     use std::io::Read;
     let mut archive = ZipArchive::new(std::io::Cursor::new(raw_zip)).ok()?;
@@ -895,12 +747,16 @@ pub fn image_bytes(raw_zip: &[u8], embed: &str) -> Option<Vec<u8>> {
 
 /// Note bodies by id, from `word/footnotes.xml` or `word/endnotes.xml`. Each
 /// note's `<w:t>` text, paragraphs joined by a space. Separator notes are skipped.
-// ponytail: character references (&#NN;) in note text are dropped
 pub fn parse_notes_xml(xml: &str, kind: NoteKind) -> HashMap<String, String> {
     let note_tag: &[u8] = match kind {
         NoteKind::Footnote => b"w:footnote",
         NoteKind::Endnote => b"w:endnote",
     };
+    parse_note_bodies(xml, note_tag)
+}
+
+/// Also reads comments, whose text gets the author in front.
+fn parse_note_bodies(xml: &str, note_tag: &[u8]) -> HashMap<String, String> {
     let mut out = HashMap::new();
     let mut reader = Reader::from_str(xml);
     let mut current: Option<(String, String)> = None; // (id, text) of the open note
@@ -919,7 +775,8 @@ pub fn parse_notes_xml(xml: &str, kind: NoteKind) -> HashMap<String, String> {
                     Some("separator" | "continuationSeparator")
                 );
                 if !skip {
-                    current = Some((attr(b"w:id").unwrap_or_default(), String::new()));
+                    let author = attr(b"w:author").map_or(String::new(), |a| format!("{a}: "));
+                    current = Some((attr(b"w:id").unwrap_or_default(), author));
                 }
             }
             Ok(Event::Start(ref e)) if e.name().as_ref() == b"w:t" => in_t = true,
@@ -940,9 +797,13 @@ pub fn parse_notes_xml(xml: &str, kind: NoteKind) -> HashMap<String, String> {
                 }
             }
             Ok(Event::GeneralRef(ref e)) if in_t => {
-                if let (Some((_, text)), Ok(name)) = (current.as_mut(), e.decode()) {
-                    if let Some(v) = quick_xml::escape::resolve_xml_entity(&name) {
-                        text.push_str(v);
+                if let Some((_, text)) = current.as_mut() {
+                    if let Ok(Some(ch)) = e.resolve_char_ref() {
+                        text.push(ch);
+                    } else if let Ok(name) = e.decode() {
+                        if let Some(v) = quick_xml::escape::resolve_xml_entity(&name) {
+                            text.push_str(v);
+                        }
                     }
                 }
             }
@@ -953,9 +814,7 @@ pub fn parse_notes_xml(xml: &str, kind: NoteKind) -> HashMap<String, String> {
     out
 }
 
-/// The XML for a run that holds a note reference. `props` is the run's own
-/// `<w:rPr>` content (its `vertAlign` included); the note's character style
-/// leads it unless the run names a character style of its own.
+/// XML for a note-reference run; the note's character style applies unless the run has its own.
 pub fn note_reference_xml(r: &FootnoteRef, props: &str) -> String {
     let (style, tag) = match r.kind {
         NoteKind::Footnote => ("FootnoteReference", "footnoteReference"),
@@ -992,10 +851,7 @@ fn read_drawing_attrs(e: &BytesStart, drawing: &mut Drawing) {
     }
 }
 
-/// Adds a picture or note reference to `para` as its own run: one
-/// `OBJECT_CHAR` with `run`'s formatting, then `set` fills in what it holds.
-/// Any text `run` already collected comes first, so a run holding text and
-/// then an object keeps that order.
+/// Adds a picture/note reference as its own `OBJECT_CHAR` run, after any text already collected.
 fn push_object_run(para: &mut Paragraph, run: &mut Run, set: impl FnOnce(&mut Run)) {
     if !run.text.is_empty() {
         para.runs.push(run.clone());
@@ -1009,9 +865,7 @@ fn push_object_run(para: &mut Paragraph, run: &mut Run, set: impl FnOnce(&mut Ru
     para.runs.push(object);
 }
 
-/// A `<w:footnoteReference>`/`<w:endnoteReference>` as a `FootnoteRef`.
-/// `None` for one with a custom mark (`w:customMarkFollows`), whose mark text
-/// follows in the run: that paragraph stays raw XML, as before.
+/// `None` for a custom mark: that paragraph stays raw XML.
 fn note_ref(e: &BytesStart) -> Option<FootnoteRef> {
     let kind = match e.name().as_ref() {
         b"w:footnoteReference" => NoteKind::Footnote,
@@ -1029,35 +883,175 @@ fn note_ref(e: &BytesStart) -> Option<FootnoteRef> {
     Some(FootnoteRef { kind, id: id? })
 }
 
+/// A `<w:tbl>` being read. Its paragraphs collect as usual and are joined into one per row at the
+/// end. Rows are cut at the table's direct children, so each piece is well-formed XML by itself.
+struct OpenTable {
+    start: usize,
+    first_para: usize,
+    depth: usize,
+    /// Where the direct child being read starts.
+    child_start: usize,
+    child_has_row: bool,
+    /// (XML range, one past its last paragraph) of each row.
+    rows: Vec<(std::ops::Range<usize>, usize)>,
+    /// Paragraph counts at each cell end.
+    cell_ends: Vec<usize>,
+}
+
+impl OpenTable {
+    fn new(start: usize, first_para: usize) -> Self {
+        OpenTable {
+            start,
+            first_para,
+            depth: 0,
+            child_start: 0,
+            child_has_row: false,
+            rows: Vec::new(),
+            cell_ends: Vec::new(),
+        }
+    }
+
+    /// Follows an event inside the table, `at` being its range in the XML. True at `</w:tbl>`.
+    fn read(&mut self, event: &Event, at: std::ops::Range<usize>, paragraphs: usize) -> bool {
+        match event {
+            Event::Start(e) => {
+                if self.depth == 0 {
+                    self.child_start = at.start;
+                    self.child_has_row = false;
+                }
+                self.depth += 1;
+                self.child_has_row |= e.name().as_ref() == b"w:tr";
+            }
+            Event::End(_) if self.depth == 0 => return true,
+            Event::End(e) => {
+                self.depth -= 1;
+                if e.name().as_ref() == b"w:tc" {
+                    self.cell_ends.push(paragraphs);
+                }
+                if self.depth == 0 && self.child_has_row {
+                    let from = self.rows.last().map_or(self.child_start, |(r, _)| r.end);
+                    self.rows.push((from..at.end, paragraphs));
+                }
+            }
+            _ => {}
+        }
+        false
+    }
+
+    /// Replaces the table's paragraphs with one per row: cells split by tabs, their paragraphs by
+    /// spaces.
+    fn finish(self, xml: &str, end: usize, paragraphs: &mut Vec<Paragraph>) {
+        let mut cells = paragraphs.split_off(self.first_para).into_iter();
+        let mut at = self.first_para;
+        let (first, last) = match (self.rows.first(), self.rows.last()) {
+            (Some((first, _)), Some((last, _))) => (first.start, last.end),
+            _ => (end, end),
+        };
+        let shell = std::sync::Arc::new(TableShell {
+            open: xml[self.start..first].to_string(),
+            close: xml[last..end].to_string(),
+        });
+        let rows = if self.rows.is_empty() {
+            vec![(end..end, at)]
+        } else {
+            self.rows
+        };
+        for (range, para_end) in rows {
+            let mut runs: Vec<Run> = Vec::new();
+            for para in cells.by_ref().take(para_end - at) {
+                if !runs.is_empty() {
+                    let cell_done = self.cell_ends.contains(&at);
+                    runs.push(Run {
+                        text: if cell_done { "\t" } else { " " }.to_string(),
+                        ..Run::default()
+                    });
+                }
+                at += 1;
+                runs.extend(para.runs.into_iter().map(|run| Run {
+                    box_format: false,
+                    ..run
+                }));
+            }
+            crate::document::normalize::merge_adjacent_same_format_runs(&mut runs);
+            if runs.is_empty() {
+                runs.push(Run::default());
+            }
+            paragraphs.push(Paragraph {
+                runs,
+                table: Some(TableRow {
+                    table: shell.clone(),
+                    xml: xml[range].into(),
+                }),
+                ..Paragraph::default()
+            });
+        }
+    }
+}
+
+/// Which comments cover the text being read.
+#[derive(Default)]
+struct CommentReader {
+    open: Vec<String>,
+    /// Comments that already have text of their own.
+    placed: std::collections::HashSet<String>,
+    /// Comments with no text, waiting for the paragraph's first run.
+    points: Vec<String>,
+}
+
+impl CommentReader {
+    fn read(&mut self, e: &BytesStart, para: Option<&mut Paragraph>) {
+        let name = e.name();
+        if !name.as_ref().starts_with(b"w:comment") {
+            return;
+        }
+        let Some(id) = attr_named(e, b"w:id") else {
+            return;
+        };
+        match name.as_ref() {
+            b"w:commentRangeStart" => self.open.push(id),
+            b"w:commentRangeEnd" => self.open.retain(|open| *open != id),
+            b"w:commentReference" => {
+                self.open.retain(|open| *open != id);
+                if self.placed.insert(id.clone()) {
+                    // Nothing was selected: hang it on the character before.
+                    let runs = para.map(|p| &mut p.runs);
+                    match runs.filter(|r| r.iter().any(|r| !r.text.is_empty())) {
+                        Some(runs) => mark_last_char(runs, id),
+                        None => self.points.push(id),
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn placed_on(&mut self, run: &Run) {
+        if !run.text.is_empty() {
+            self.placed.extend(run.comments.iter().cloned());
+        }
+    }
+}
+
+fn mark_last_char(runs: &mut Vec<Run>, id: String) {
+    runs.retain(|r| !r.text.is_empty());
+    let Some(run) = runs.last_mut() else { return };
+    let at = run.text.char_indices().last().map_or(0, |(i, _)| i);
+    if at == 0 {
+        run.comments.push(id);
+        return;
+    }
+    let mut last = run.clone();
+    last.text = run.text.split_off(at);
+    last.comments.push(id);
+    runs.push(last);
+}
+
 fn parse_document_xml(
     xml: &str,
     styles: &HashMap<String, StyleDefaults>,
-    numbering: &HashMap<u32, (String, String, Option<String>)>,
+    numbering: &Numbering,
 ) -> Result<Vec<Paragraph>, Box<dyn std::error::Error>> {
-    /*
-     * Relevant element hierarchy in Word XML:
-     *
-     *   <w:p>                ← paragraph  → Paragraph
-     *     <w:pPr>            ← para props (heading style lives here)
-     *       <w:pStyle/>
-     *     </w:pPr>
-     *     <w:r>              ← run        → Run
-     *       <w:rPr>          ← run props (bold, underline, etc.)
-     *         <w:b/>
-     *         <w:u/>
-     *         <w:highlight/>
-     *         <w:sz/>
-     *       </w:rPr>
-     *       <w:t>text</w:t>  ← actual characters
-     *     </w:r>
-     *   </w:p>
-     *
-     * The `buf` Vec is reused across events to avoid repeated allocation.
-     * Word sometimes uses self-closing tags (Event::Empty) for properties like
-     * `<w:b/>`, so both Start and Empty events are handled for every property
-     * element via the shared helper functions `apply_run_prop` and
-     * `apply_para_style`.
-     */
+    // `buf` is reused. Properties arrive as Start or Empty events.
     let mut reader = Reader::from_str(xml);
     // Do not trim whitespace — leading/trailing spaces in <w:t> are significant.
     reader.config_mut().trim_text(false);
@@ -1069,42 +1063,26 @@ fn parse_document_xml(
     let mut in_ppr = false; // inside <w:pPr>
     let mut in_rpr = false; // inside <w:rPr>
     let mut in_text = false; // inside <w:t>
-                             // Set when the current paragraph's <w:pPr> contains a <w:pBdr> (any
-                             // border side implies a full box, matching how apply_card_style's
-                             // Pocket always sets all four sides uniformly) — applied to each run
-                             // as it's created, since <w:pPr> always precedes every <w:r> in a
-                             // well-formed <w:p>.
+                             // Any paragraph border means a full box; `<w:pPr>` precedes every run.
     let mut para_has_box_border = false;
-    // Set while inside the current paragraph's <w:pPr><w:numPr> — gates the
-    // <w:ilvl>/<w:numId> handlers below the same way `in_ppr`/`in_rpr` gate
-    // their own children.
     let mut in_numpr = false;
     // The current paragraph's <w:numPr><w:numId>/<w:ilvl>, if any — resolved
     // against `numbering` into `Paragraph.list` when the paragraph ends.
     let mut current_para_num_id: Option<u32> = None;
     let mut current_para_ilvl: u8 = 0;
-    // The current paragraph's resolved named-style defaults (if its
-    // <w:pStyle> references one `styles` has an entry for) — seeds each new
-    // <w:r> this paragraph creates, mirroring how `para_has_box_border`
-    // seeds `box_format`. `None` for a paragraph with no style, or one whose
-    // style has no entry in `styles` (e.g. a plain "heading1" that isn't
-    // also a named style with its own formatting).
+    // Seeds each run of this paragraph from its named style.
     let mut current_style_defaults: Option<StyleDefaults> = None;
     // The card style a `<w:pStyle>` of `Undertag` or `Analytic` (CardMirror's
     // paragraph ids) gives every run of the paragraph with no marker of its own.
     let mut para_style: Option<CardStyle> = None;
-    // Byte offset (into the original `xml: &str`) right after the current
-    // paragraph's opening `<w:p...>` tag - captured the moment Event::Start
-    // for "w:p" fires, since reader.buffer_position() at that instant is
-    // exactly the start of the paragraph's inner content.
+    // Position right after `<w:p...>`, the start of the inner content.
     let mut para_start_pos: usize = 0;
-    // Set true the moment any UNSUPPORTED_INLINE_TAGS element is seen while
-    // inside the current paragraph (checked in both Event::Start and
-    // Event::Empty, since e.g. <w:drawing> commonly appears self-closing).
     let mut para_has_unsupported_content = false;
     // The `<w:drawing>` being read, if any: where its opening tag starts in
     // `xml`, and what's been read from inside it so far.
     let mut open_drawing: Option<(usize, Drawing)> = None;
+    let mut open_table: Option<OpenTable> = None;
+    let mut comments = CommentReader::default();
 
     let mut buf = Vec::new();
 
@@ -1113,11 +1091,22 @@ fn parse_document_xml(
         // position, so the whole element can be sliced out verbatim.
         let event_start = reader.buffer_position() as usize;
         let event = reader.read_event_into(&mut buf)?;
+        let event_end = reader.buffer_position() as usize;
 
-        // Inside a picture, nothing is document content: only its size and
-        // image id are read, and the rest is kept as raw XML. This also keeps
-        // a text box's own `<w:p>`s (`<w:txbxContent>`) from being parsed as
-        // paragraphs of the document.
+        if let Some(table) = open_table.as_mut() {
+            if table.read(&event, event_start..event_end, paragraphs.len()) {
+                let table = open_table.take().expect("checked above");
+                table.finish(xml, event_end, &mut paragraphs);
+                buf.clear();
+                continue;
+            }
+        } else if let (Event::Start(e), None) = (&event, &open_drawing) {
+            if e.name().as_ref() == b"w:tbl" {
+                open_table = Some(OpenTable::new(event_start, paragraphs.len()));
+            }
+        }
+
+        // Inside a drawing nothing is document content (text boxes contain their own `<w:p>`).
         if open_drawing.is_some() {
             match &event {
                 Event::Start(e) | Event::Empty(e) => {
@@ -1130,6 +1119,7 @@ fn parse_document_xml(
                     drawing.xml = xml[start..reader.buffer_position() as usize].into();
                     if let (Some(run), Some(para)) = (current_run.as_mut(), current_para.as_mut()) {
                         push_object_run(para, run, |r| r.drawing = Some(drawing));
+                        comments.placed.extend(run.comments.iter().cloned());
                     }
                 }
                 Event::Eof => break,
@@ -1156,6 +1146,10 @@ fn parse_document_xml(
             }
         }
 
+        if let Event::Start(e) | Event::Empty(e) = &event {
+            comments.read(e, current_para.as_mut());
+        }
+
         match event {
             Event::Start(ref e) => {
                 match e.name().as_ref() {
@@ -1165,7 +1159,7 @@ fn parse_document_xml(
                             runs: Vec::new(),
                             heading: 0,
                             alignment: Alignment::default(),
-                            unsupported_xml: None,
+                            ..Default::default()
                         });
                         para_has_box_border = false;
                         para_style = None;
@@ -1203,6 +1197,7 @@ fn parse_document_xml(
                     b"w:r" => {
                         let mut run = Run {
                             box_format: para_has_box_border,
+                            comments: comments.open.clone(),
                             ..Run::default()
                         };
                         if let Some(defaults) = &current_style_defaults {
@@ -1229,16 +1224,10 @@ fn parse_document_xml(
                             }
                         }
                     }
-                    // A character style (`word/styles.xml`) referenced
-                    // directly on this run — see `apply_run_character_style`.
-                    // Checked ahead of the generic in_rpr catch-all so it
-                    // doesn't fall through to `apply_run_prop`'s "unknown
-                    // tag" no-op.
+                    // Must be matched before the generic in_rpr arm.
                     b"w:rStyle" if in_rpr => {
                         if let Some(run) = current_run.as_mut() {
-                            // This app's own marker is read straight off the
-                            // id — it is deliberately absent from styles.xml,
-                            // so resolving it there would find nothing.
+                            // Our marker ids aren't in styles.xml, so read them off the id.
                             apply_run_style_marker(e, run);
                             apply_run_character_style(e, run, styles);
                         }
@@ -1269,20 +1258,15 @@ fn parse_document_xml(
                 // Self-closing property tags — same logic as the Start arm for
                 // pStyle and run properties; no end event follows.
                 match e.name().as_ref() {
-                    // `<w:p/>` — how Word writes a blank line that carries no
-                    // paragraph properties and no runs. There is no `End` event
-                    // to close it, so without this arm the paragraph was never
-                    // pushed at all and every blank line in a Word- or
-                    // Verbatim-authored document silently vanished on open —
-                    // and, since saving rewrites `document.xml` from this list,
-                    // vanished from their file too on the next save.
+                    // `<w:p/>` (bare blank line) has no End event; without this arm blank lines are
+                    // lost.
                     b"w:p" => {
                         paragraphs.push(Paragraph {
                             list: None,
                             runs: vec![Run::default()],
                             heading: 0,
                             alignment: Alignment::default(),
-                            unsupported_xml: None,
+                            ..Default::default()
                         });
                     }
                     b"w:pStyle" if in_ppr => {
@@ -1329,9 +1313,7 @@ fn parse_document_xml(
                     }
                     b"w:rStyle" if in_rpr => {
                         if let Some(run) = current_run.as_mut() {
-                            // This app's own marker is read straight off the
-                            // id — it is deliberately absent from styles.xml,
-                            // so resolving it there would find nothing.
+                            // Our marker ids aren't in styles.xml, so read them off the id.
                             apply_run_style_marker(e, run);
                             apply_run_character_style(e, run, styles);
                         }
@@ -1386,84 +1368,35 @@ fn parse_document_xml(
                     b"w:p" => {
                         if let Some(mut para) = current_para.take() {
                             if para_has_unsupported_content {
-                                // buffer_position() here is immediately after
-                                // "</w:p>"'s closing '>' - subtract the
-                                // literal tag's own byte length (6) to get
-                                // just the inner content, excluding the
-                                // closing tag itself.
+                                // Exclude the 6 bytes of `</w:p>`.
                                 let para_end_pos = reader.buffer_position() as usize - 6;
                                 para.unsupported_xml =
                                     Some(xml[para_start_pos..para_end_pos].to_string());
                             }
-                            // Word fragments runs heavily (spell-check,
-                            // revision-tracking remnants) even when adjacent
-                            // runs share identical formatting, which made
-                            // every per-keystroke edit on a loaded document
-                            // walk far more runs than an equivalent
-                            // freshly-typed one (`resolve_position` and the
-                            // sync_*/apply_formatting helpers are all
-                            // O(runs)). Collapsing them once here, at parse
-                            // time, is free — it doesn't change what gets
-                            // saved (`unsupported_xml`, when set, is
-                            // re-emitted verbatim and ignores `runs`
-                            // entirely) but keeps every later edit as cheap
-                            // as it already is for a new document.
-                            // A document written elsewhere carries Word's
-                            // heading styles but none of this app's markers.
-                            // Deriving the marker from the heading level here
-                            // is what lets every command that identifies card
-                            // styles read one field instead of re-guessing
-                            // from bold + font size — the accuracy win the
-                            // marker exists for. Runs that already carry a
-                            // marker (a document this app saved) keep it.
+                            // Merge fragmented runs once at parse (keeps edits cheap), and derive
+                            // card markers from heading levels for foreign documents.
                             if let Some(style) =
                                 CardStyle::from_heading(para.heading).or(para_style)
                             {
                                 for run in &mut para.runs {
-                                    // Every run in the line, whitespace
-                                    // included — `apply_card_style` marks the
-                                    // whole line via `apply_formatting_to_line`,
-                                    // so this has to reproduce that exactly.
-                                    // Skipping blank runs left a whitespace run
-                                    // between two marked ones unmarked, which
-                                    // `format_key` counts as different
-                                    // formatting: the merge below then couldn't
-                                    // fuse the line back together, and "Select
-                                    // similar formatting" treated the space as
-                                    // unlike its own neighbours. The paragraph
-                                    // tests that read this
-                                    // (`tag_paragraph_test`,
-                                    // `analytic_paragraph_test`) filter to runs
-                                    // with real text anyway, so a blank line
-                                    // still isn't a Tag however its runs are
-                                    // marked.
+                                    // Mark whitespace runs too, or the line can't merge back into
+                                    // one run.
                                     if run.style.is_none() {
                                         run.style = Some(style);
                                     }
                                 }
                             }
                             if let Some(num_id) = current_para_num_id {
-                                if let Some((fmt, text, font)) = numbering.get(&num_id) {
-                                    para.list = Some(ListItem {
-                                        kind: ListKind::classify(fmt, text, font.as_deref()),
-                                        level: current_para_ilvl,
-                                    });
-                                }
+                                para.list = list_item(numbering, num_id, current_para_ilvl);
                             }
                             crate::document::normalize::merge_adjacent_same_format_runs(
                                 &mut para.runs,
                             );
-                            // A blank line that *does* carry paragraph
-                            // properties — `<w:p><w:pPr><w:jc .../></w:pPr></w:p>`,
-                            // which Word writes constantly — closes with no runs
-                            // at all. Every rich-text-aware function in this
-                            // codebase assumes a paragraph holds at least one
-                            // run (`default_paragraphs`), so leaving it empty
-                            // panicked `sync_insert_char` on the first keystroke
-                            // rather than misrendering.
+                            // Every paragraph needs at least one run.
                             if para.runs.is_empty() {
                                 para.runs.push(Run::default());
                             }
+                            para.runs[0].comments.append(&mut comments.points);
                             paragraphs.push(para);
                         }
                         in_ppr = false;
@@ -1478,6 +1411,7 @@ fn parse_document_xml(
                         // Flush the completed run into the current paragraph.
                         if let (Some(run), Some(para)) = (current_run.take(), current_para.as_mut())
                         {
+                            comments.placed_on(&run);
                             para.runs.push(run);
                         }
                         in_rpr = false;
@@ -1498,30 +1432,21 @@ fn parse_document_xml(
         buf.clear();
     }
 
-    // Same invariant one level up: a body with no `<w:p>` this parser
-    // recognised must still yield the one empty paragraph every caller
-    // assumes, not an empty document that indexes out of bounds the moment
-    // it is edited.
+    // A document needs at least one paragraph.
     if paragraphs.is_empty() {
         paragraphs.push(Paragraph {
             list: None,
             runs: vec![Run::default()],
             heading: 0,
             alignment: Alignment::default(),
-            unsupported_xml: None,
+            ..Default::default()
         });
     }
 
     Ok(paragraphs)
 }
 
-/// Looks up `<w:pStyle>`'s `w:val` (the raw style ID, e.g. `"Heading1"` —
-/// same string `word/styles.xml`'s `w:styleId` uses) in `styles`, applies
-/// its resolved alignment/box to `para`/`para_has_box_border` as *defaults*
-/// (any direct `<w:jc>`/`<w:pBdr>` on this same paragraph, processed later
-/// in the same streaming pass, overwrites these afterward), and returns the
-/// resolved `StyleDefaults` so the caller can seed each new `<w:r>` this
-/// paragraph creates with its run-level defaults (bold/size/underline).
+/// Style alignment/box/run properties are defaults; direct formatting overrides them.
 fn apply_paragraph_style_defaults(
     e: &BytesStart,
     para: &mut Paragraph,
@@ -1541,15 +1466,9 @@ fn apply_paragraph_style_defaults(
     Some(defaults)
 }
 
-/// Applies a `<w:pStyle>` element's attributes to `para`, setting
-/// `para.heading` when the style name starts with "heading". Returns the card
-/// style CardMirror's `Undertag` / `Analytic` paragraph ids stand for.
+/// Sets `heading` from the style name; returns the card style for `Undertag`/`Analytic`.
 fn apply_para_style(e: &BytesStart, para: &mut Paragraph) -> Option<CardStyle> {
-    /*
-     * Word uses the `w:val` attribute to carry the style name (e.g.,
-     * "Heading1", "heading2").  We lower-case before matching because
-     * the casing is not guaranteed to be consistent across documents.
-     */
+    // Casing of style names varies.
     for attr in e.attributes().flatten() {
         if attr.key.as_ref() == b"w:val" {
             let val = String::from_utf8_lossy(&attr.value).to_lowercase();
@@ -1569,9 +1488,7 @@ fn apply_para_style(e: &BytesStart, para: &mut Paragraph) -> Option<CardStyle> {
     None
 }
 
-/// Applies a `<w:jc>` element's `w:val` attribute to `para.alignment`. Word's
-/// own OOXML value for full justification is `"both"`, not `"justify"`. Any
-/// other/absent value leaves `para.alignment` at `Alignment::Left`.
+/// OOXML spells justify as `"both"`.
 fn apply_para_alignment(e: &BytesStart, para: &mut Paragraph) {
     for attr in e.attributes().flatten() {
         if attr.key.as_ref() == b"w:val" {
@@ -1585,27 +1502,13 @@ fn apply_para_alignment(e: &BytesStart, para: &mut Paragraph) {
     }
 }
 
-/// OOXML boolean-toggle semantics: the element being present with no
-/// `w:val` (or `w:val="1"`/`"true"`) means on; `w:val="0"`/`"false"`/
-/// (for `<w:u>` specifically) `"none"` means explicitly off. Real
-/// documents' character-style definitions rely on this to turn an
-/// inherited property back off (e.g. debate-community docx files'
-/// "Style13ptBold" character style sets `<w:u w:val="none"/>` precisely so
-/// referencing it doesn't also underline the text).
+/// OOXML toggle: absent `w:val` means on; "0"/"false"/"none" turn an inherited property off.
 fn on_off_attr_is_true(e: &BytesStart) -> bool {
     !e.attributes().flatten().any(|attr| {
         attr.key.as_ref() == b"w:val" && matches!(attr.value.as_ref(), b"0" | b"false" | b"none")
     })
 }
 
-/// Records this app's own `<w:rStyle>` marker on the run, if that is what the
-/// reference is.
-///
-/// Deliberately separate from `apply_run_character_style`: the Vimbatim ids are
-/// not defined in `styles.xml` (the document's own style table is preserved
-/// verbatim on save, so there is nowhere to add them), which means style
-/// resolution finds nothing for them. Reading the id directly is what makes the
-/// marker survive a save/reload, while staying invisible to Word.
 fn apply_run_style_marker(e: &BytesStart, run: &mut Run) {
     for attr in e.attributes().flatten() {
         if attr.key.as_ref() == b"w:val" {
@@ -1618,23 +1521,8 @@ fn apply_run_style_marker(e: &BytesStart, run: &mut Run) {
     }
 }
 
-/// Resolves a `<w:rStyle w:val="...">` — a *character* style referenced
-/// directly on a run's `<w:rPr>`, distinct from a paragraph's `<w:pStyle>`.
-/// Debate-community docx files commonly underline/bold the emphasized
-/// "read" portion of a card this way (e.g. a "StyleUnderline" character
-/// style) rather than with direct `<w:u>`/`<w:b>` — left unhandled, that
-/// text silently lost its formatting. Real Verbatim encodes its own
-/// "Emphasis" card type the same way: the run carries only the `<w:rStyle>`
-/// reference, and bold/underline/size/box all live on the named character
-/// style in `word/styles.xml`.
-///
-/// Applies as this run's baseline the same way a paragraph style's
-/// defaults already do (see `apply_paragraph_style_defaults`): any direct
-/// `<w:b>`/`<w:u>`/etc. appearing later in this same `<w:rPr>` is processed
-/// afterward by `apply_run_prop` and still wins, matching Word's own
-/// direct-formatting-beats-style cascade. `box_format` is OR'd rather than
-/// overwritten so this can't clear a box this run already has from its
-/// paragraph's own border.
+/// Character-style formatting as the run's baseline; later direct properties win. `box_format` is
+/// OR'd to keep a paragraph border.
 fn apply_run_character_style(
     e: &BytesStart,
     run: &mut Run,
@@ -1657,21 +1545,14 @@ fn apply_run_character_style(
         run.emphasis_boxed = true;
         run.emphasis = true;
     }
-    // Verbatim names its Emphasis card type with this exact style id, and so
-    // does this app now. Read off the id rather than inferred from the style's
-    // `<w:bdr>` (which is all `emphasis_boxed` above can see), because whether
-    // Emphasis draws a box is a per-user setting here — an unboxed Emphasis is
-    // still an Emphasis.
+    // Read off the id: an unboxed Emphasis is still Emphasis.
     if style_id == "Emphasis" {
         run.emphasis = true;
     }
 }
 
-/// Applies a run-property element to `run` based on the element's tag name.
-/// The only values Word accepts for `<w:highlight w:val="…">` (ECMA-376
-/// ST_HighlightColor). Anything else has to be written as shading instead —
-/// see `run_props_xml`. `text_editor::highlight_color_hex` maps these same
-/// names to their on-screen color, and a test there asserts the two agree.
+/// The only `w:highlight` values Word accepts (ST_HighlightColor); others are written as shading.
+/// Must match `highlight_color_hex`.
 pub(crate) const WORD_HIGHLIGHT_NAMES: [&str; 16] = [
     "yellow",
     "green",
@@ -1695,14 +1576,8 @@ pub(crate) const WORD_HIGHLIGHT_NAMES: [&str; 16] = [
 /// highlight-vs-shading branch below can be tested directly.
 fn run_props_xml(run: &Run) -> String {
     let mut out = String::new();
-    // `<w:rStyle>` must lead `<w:rPr>` per the OOXML schema, so it is written
-    // before any direct formatting.
-    // `<w:rStyle>` is not repeatable in CT_RPr — a run gets exactly one
-    // character style — so a run that is both a Cite/Analytic *and* emphasized
-    // can only name one. The card marker wins: it is the structural identity,
-    // and Emphasis's appearance is fully carried by the direct `<w:b>`/`<w:u>`/
-    // `<w:bdr>` written below either way. `<w:vimbatimEmphasis/>` still records
-    // the flag for this app's own round trip in that case.
+    // A run gets one `<w:rStyle>`, first in `<w:rPr>`; a card marker beats Emphasis, whose look is
+    // in the direct properties.
     let rstyle = run
         .style
         .and_then(|s| s.docx_rstyle_id())
@@ -1725,18 +1600,12 @@ fn run_props_xml(run: &Run) -> String {
         out.push_str("<w:u w:val=\"single\"/>");
     }
     if run.emphasis_boxed {
-        // Real OOXML run border, matching real Verbatim's own "Emphasis"
-        // character style's <w:bdr> exactly (found by diffing
-        // Verbatim_Formatting_To_Compare_To.docx's word/styles.xml).
-        // Emitted before highlight/shd: <w:bdr> after <w:shd> in a run's
-        // <w:rPr> violates CT_RPr's element order and Word has been
-        // observed to silently drop it on reopen.
+        // `<w:bdr>` must precede `<w:shd>` (CT_RPr order) or Word drops it. Values match Verbatim's
+        // Emphasis.
         out.push_str("<w:bdr w:val=\"single\" w:sz=\"12\" w:space=\"0\" w:color=\"auto\"/>");
     }
     if run.highlight {
-        // `w:highlight` only accepts the 16 names above — Word silently drops
-        // anything else. A custom hex color goes out as shading, which Word
-        // does honor.
+        // Other colors go out as shading; `w:highlight` would be dropped.
         if WORD_HIGHLIGHT_NAMES.contains(&run.highlight_color.as_str()) {
             out.push_str(&format!(
                 "<w:highlight w:val=\"{}\"/>",
@@ -1757,20 +1626,16 @@ fn run_props_xml(run: &Run) -> String {
         out.push_str(&format!("<w:vertAlign w:val=\"{v}\"/>"));
     }
     if let Some(font) = &run.font {
+        // Both, or Word leaves accented letters and curly quotes in the default font.
+        let font = escape_xml_attr(font);
         out.push_str(&format!(
-            "<w:rFonts w:ascii=\"{}\"/>",
-            escape_xml_attr(font)
+            "<w:rFonts w:ascii=\"{font}\" w:hAnsi=\"{font}\"/>"
         ));
     }
     if let Some(color) = &run.color {
         out.push_str(&format!("<w:color w:val=\"{}\"/>", escape_xml_attr(color)));
     }
-    // Custom markers, namespaced like `CardStyle::style_id` so they're
-    // harmless to any other editor (Word ignores elements it doesn't know).
-    // Kept alongside the `Emphasis` rStyle above: these two carry the flags
-    // through this app's own round trip even when the rStyle slot was taken by
-    // a card marker, and they distinguish "emphasized" from "emphasized and
-    // boxed", which one character style cannot.
+    // Custom markers (ignored by Word) keep emphasis flags when the rStyle slot is taken.
     if run.emphasis {
         out.push_str("<w:vimbatimEmphasis/>");
     }
@@ -1780,37 +1645,22 @@ fn run_props_xml(run: &Run) -> String {
     out
 }
 
-/// Handles `w:b` (bold), `w:u` (underline), `w:highlight` (highlight colour),
-/// `w:shd` (custom hex highlight, written as shading), `w:sz` (font size in
-/// half-points), and `w:bdr` (border, i.e. the Emphasis box).  Unknown tags
-/// are silently ignored.
-/// One attribute's value, with XML entities resolved.
-///
-/// quick-xml hands back the *raw* source text between the quotes, so
-/// `w:ascii="Foo &amp; Bar"` arrives as the literal seven-character string
-/// `&amp;` embedded in the name. Every value that gets written straight back
-/// into an attribute by `run_props_xml` has to come through here, because
-/// that side now escapes what it emits: leaving the raw form in place would
-/// re-escape it to `&amp;amp;` and grow the corruption by one round trip per
-/// save. Decoding on the way in and encoding on the way out is the only
-/// pairing that round-trips — and it is also what makes such a font name
-/// display correctly in the picker instead of showing its own entity.
-///
-/// Falls back to the raw bytes when the value isn't decodable (a malformed
-/// entity), which is what the parser did for every value before this.
+/// Attribute value with entities resolved; the writer escapes, so raw text would double-escape on
+/// every save.
 fn attr_value(attr: &quick_xml::events::attributes::Attribute) -> String {
     attr.normalized_value(quick_xml::XmlVersion::Implicit1_0)
         .map(|v| v.into_owned())
         .unwrap_or_else(|_| String::from_utf8_lossy(&attr.value).into_owned())
 }
 
+/// The font for Latin text: `w:ascii`, or `w:hAnsi` when that is all the file gives.
+/// ponytail: theme fonts (`w:asciiTheme`) read as "no font"; resolve them through theme1.xml if the
+/// app's own body font shouldn't win in those documents.
+fn rfonts_name(e: &BytesStart) -> Option<String> {
+    attr_named(e, b"w:ascii").or_else(|| attr_named(e, b"w:hAnsi"))
+}
+
 fn apply_run_prop(e: &BytesStart, run: &mut Run) {
-    /*
-     * This function is called for both `Event::Start` and `Event::Empty`
-     * variants of each property element, avoiding duplicated match arms in the
-     * main parser loop.  The element name is re-read from `e` rather than
-     * passed as a parameter to keep the call site clean.
-     */
     match e.name().as_ref() {
         b"w:b" => {
             run.bold = on_off_attr_is_true(e);
@@ -1830,11 +1680,8 @@ fn apply_run_prop(e: &BytesStart, run: &mut Run) {
                     .attributes()
                     .flatten()
                     .any(|attr| attr.key.as_ref() == b"w:val" && attr.value.as_ref() == b"double");
-                if is_double {
-                    run.double_underline = true;
-                } else {
-                    run.underline = true;
-                }
+                run.double_underline = is_double;
+                run.underline = !is_double;
             }
         }
         b"w:highlight" => {
@@ -1845,10 +1692,7 @@ fn apply_run_prop(e: &BytesStart, run: &mut Run) {
                 }
             }
         }
-        // Word writes arbitrary background colors as shading, not highlight.
-        // `w:fill="auto"` means "no fill", and anything that isn't 6 hex digits
-        // isn't a color we can render — both are ignored so ordinary Word
-        // documents don't gain phantom highlights.
+        // Shading as highlight; `auto` and non-hex fills are ignored.
         b"w:shd" => {
             for attr in e.attributes().flatten() {
                 if attr.key.as_ref() == b"w:fill" {
@@ -1869,16 +1713,7 @@ fn apply_run_prop(e: &BytesStart, run: &mut Run) {
                 }
             }
         }
-        // Only `w:ascii` is read — East Asian/complex-script font overrides
-        // (`w:eastAsia`/`w:cs`) are out of scope (rich-text formatting plan,
-        // Phase 1).
-        b"w:rFonts" => {
-            for attr in e.attributes().flatten() {
-                if attr.key.as_ref() == b"w:ascii" {
-                    run.font = Some(attr_value(&attr));
-                }
-            }
-        }
+        b"w:rFonts" => run.font = rfonts_name(e).or(run.font.take()),
         // `w:val="auto"` means "inherit the default" — treated the same as
         // the attribute being absent, so `color` stays `None`.
         b"w:color" => {
@@ -1931,10 +1766,8 @@ fn apply_run_prop(e: &BytesStart, run: &mut Run) {
     }
 }
 
-/// `(ListKind, numFmt, level-0 lvlText, level-0 font)` in the exact order
-/// `abstractNumId`s 0-12 are assigned — stable across saves, matching
-/// `docs/superpowers/specs/2026-08-11-lists-design.md`'s ground-truth table
-/// (values read directly from `Lists.docx`).
+/// (kind, numFmt, lvlText, font) in `abstractNumId` order 0-12; order must stay stable across
+/// saves.
 const LIST_KIND_TABLE: [(ListKind, &str, &str, Option<&str>); 13] = [
     (ListKind::BulletSolid, "bullet", "\u{f0b7}", Some("Symbol")),
     (ListKind::BulletHollow, "bullet", "o", Some("Courier New")),
@@ -1978,10 +1811,7 @@ fn abstract_num_id_for(kind: ListKind) -> u32 {
         .unwrap() as u32
 }
 
-/// One `<w:lvl>` element. `ind_left`/`ind_hanging` are in twips (1/20 pt),
-/// matching Word's own defaults confirmed from `Lists.docx`: `left`
-/// increases 720 per level, `hanging` is 360 (180 at level 2 for the
-/// numbered cascade specifically — see `cascade_level_xml`).
+/// `ind_left`/`ind_hanging` are twips (1/20 pt).
 fn build_lvl_xml(
     ilvl: u8,
     num_fmt: &str,
@@ -2002,29 +1832,9 @@ fn build_lvl_xml(
     )
 }
 
-/// The one fixed cascade every one of the 13 styles' levels 1-8 use,
-/// independent of the level-0 style — confirmed by dumping the *complete*
-/// ilvl 0-8 range (not just 0-2, an earlier gap in this function that
-/// shipped a wrong 2-value cascade — see the fix history below) across
-/// `Lists.docx`'s `BulletSolid` and `NumberDecimalDot`/`NumberUpperRoman`
-/// abstractNums:
-/// - Bullets: `o`/Courier New (level 1) -> `\u{f0a7}`/Wingdings (level 2) ->
-///   `\u{f0b7}`/Symbol (level 3) -> repeats every 3 levels. `hanging` is 360
-///   at every level.
-/// - Numbers: `lowerLetter "%N."` (level 1) -> `lowerRoman "%N."` (level 2)
-///   -> `decimal "%N."` (level 3) -> repeats every 3 levels, **independent
-///   of the level-0 format** (confirmed against `NumberUpperRoman`'s own
-///   abstractNum: its level 3 is `decimal`, not `upperRoman` again).
-///   `hanging` is 360 except 180 at the `lowerRoman` position (level 2, 5, 8).
-///
-/// Fix history: the version that shipped with this function's own Task 3
-/// only verified ilvl 0/1/2 and collapsed cascade positions 1 and 2 into
-/// one `_ =>` match arm — silently correct for 2 of every 3 wrapped levels
-/// and wrong on the third (bullets showed `\u{f0a7}` where real Word shows
-/// `\u{f0b7}`; numbers showed `lowerRoman` where real Word shows `decimal`).
-/// Caught by `test_list_marker_text_for_level_bullet_cascade_values`
-/// (`text_editor.rs`, this fix's rendering-side counterpart) failing at
-/// level 3 once that test was extended past level 2.
+/// Levels 1-8 of every list style (from Word's own files): bullets cycle `o`, U+F0A7, U+F0B7;
+/// numbers cycle lowerLetter, lowerRoman, decimal, regardless of level 0. Hanging is 360, but 180
+/// at lowerRoman.
 fn cascade_level_xml(ilvl: u8, is_bullet: bool) -> String {
     let ind_left = 720 * (ilvl as u32 + 1);
     let cascade_pos = (ilvl - 1) % 3; // ilvl 1,4,7 -> 0; 2,5,8 -> 1; 3,6 -> 2
@@ -2068,27 +1878,8 @@ fn build_abstract_num_xml(
     out
 }
 
-/// Assigns a `numId` to every list paragraph's index, one fresh id per
-/// contiguous run of list paragraphs *of the same `ListKind`* — a run ends
-/// at the next paragraph with `list: None`, the next paragraph whose
-/// `ListKind` differs from this run's, or the end of the document.
-///
-/// Confirmed against `Lists.docx` itself, not assumed: its six-different-
-/// bullet-styles example (`Solid Bullet`, `Hollow Bullet`, ...) and its
-/// seven-different-number-styles example are each six/seven *immediately
-/// consecutive* paragraphs, and real Word still gives every single one its
-/// own `numId` — a style change starts a new list even with no non-list
-/// paragraph between them. Breaking only on `list.is_some()` becoming
-/// false (an earlier version of this function) silently collapsed all six
-/// bullet styles onto one shared `numId`, so only one of the six could
-/// ever be looked up as that run's `ListKind` — caught by
-/// `test_real_lists_docx_survives_save_and_reload` resolving a saved
-/// `Checkmark` paragraph back as `BulletArrow` after a round trip.
-///
-/// Shared by `build_numbering_xml` (which needs the same numId->abstractNum
-/// `<w:num>` entries) and `rebuild_document_xml` (which writes the numId
-/// onto each paragraph's own `<w:numPr>`) so the two can never disagree
-/// about which paragraph got which id.
+/// One `numId` per contiguous run of the same `ListKind`, as Word does; a shared id would collapse
+/// different styles. Used by both numbering.xml and document.xml.
 fn assign_list_num_ids(paragraphs: &[Paragraph]) -> HashMap<usize, u32> {
     let mut assignment = HashMap::new();
     let mut next_num_id = 1u32;
@@ -2109,32 +1900,11 @@ fn assign_list_num_ids(paragraphs: &[Paragraph]) -> HashMap<usize, u32> {
     assignment
 }
 
-/// Builds `word/styles.xml` for a brand-new (`create_new_docx`) file:
-/// `Normal`/`DefaultParagraphFont` (the base every other style needs to
-/// exist, per spec and per every real Word file) plus `Heading1`-`Heading4`
-/// carrying the `Pocket`/`Hat`/`Block`/`Tag` aliases Verbatim itself uses,
-/// each with the exact `sz`/`b`/`u`/`pBdr`/`jc` values `AppState::apply_card_
-/// style`'s current defaults already write directly onto a card-style
-/// paragraph's own runs (`CardStyleKind::font_size`, `is_centered`) —
-/// confirmed against `tests/fixtures/verbatim_emphasis_reference.docx`'s own
-/// `word/styles.xml`, with the theme-font references (`*Theme` attrs,
-/// `w:themeColor`), `w:rsid`, `w:link` (points at character styles this
-/// minimal file never defines), and `w:pageBreakBefore` (a real behavior
-/// change Verbatim's own reference file happens to carry, not something
-/// `apply_card_style` does) stripped — none of those affect whether Word
-/// resolves the style, and a dangling theme reference with no `theme1.xml`
-/// A document's own `<w:docDefaults>` — the body font and size it declares
+/// styles.xml for a new file: Normal plus Heading1-4 aliased Pocket/Hat/Block/Tag, modelled on
+/// Verbatim's, without theme references a minimal package can't resolve.
 impl NewDocStyle {
-    /// `<w:docDefaults>` built from the user's own settings, not Verbatim's
-    /// numbers. Verbatim hardcodes 11pt with 1.15 line spacing and 8pt
-    /// paragraph spacing; copying that would make Word render spacing the
-    /// Vimbatim editor never shows, and would ignore anyone who changed either
-    /// setting. Deliberately carries no `<w:rFonts>`: this app has no
-    /// default-font setting, so it has no opinion to record and Word's own
-    /// default font is the honest answer.
-    ///
-    /// `w:line` is in 240ths (Word's "auto" line rule), `w:after="0"` because
-    /// this app has no paragraph-spacing concept to express.
+    /// Built from user settings, not Verbatim's numbers. No rFonts: the app has no default font.
+    /// `w:line` is in 240ths.
     fn doc_defaults_xml(&self) -> String {
         let line = (self.line_spacing * 240.0).round().max(1.0) as u32;
         format!(
@@ -2147,25 +1917,10 @@ impl NewDocStyle {
     }
 }
 
-/// part is itself the kind of thing that triggers a repair prompt.
-///
-/// Bug report: applying a card style to a paragraph in a file created fresh
-/// in Vimbatim showed all the right direct formatting in Word but was
-/// missing its actual heading level (Navigation pane / Styles dropdown) —
-/// `create_new_docx` referenced `<w:pStyle w:val="Heading1"/>` but the
-/// package never had a `word/styles.xml` for that id to resolve against, so
-/// Word fell back to Normal for the *style association* while still
-/// painting the paragraph's own direct bold/size/box/underline. Always
-/// emitted (not conditional on whether a card style is used yet): the
-/// resave path (`write_docx`) has no equivalent of `build_numbering_xml`'s
-/// "wrote_numbering" on-demand fallback, so a style applied *after* file
-/// creation would have nowhere to ever gain this part otherwise.
+/// Always written: the resave path can't add styles.xml later, and without it Word ignores the
+/// heading styles.
 fn build_new_doc_styles_xml(style: NewDocStyle) -> String {
-    // `<w:docDefaults>` leads `<w:styles>` per CT_Styles' declared sequence
-    // (docDefaults, latentStyles, style*). `Normal` itself stays bare — this
-    // app has no default-font setting to put in it, and the document-wide
-    // defaults above already carry the size and spacing it would otherwise
-    // duplicate.
+    // `<w:docDefaults>` must lead `<w:styles>`.
     let mut out = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
 <w:styles xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\">\
@@ -2175,16 +1930,8 @@ fn build_new_doc_styles_xml(style: NewDocStyle) -> String {
 <w:name w:val=\"Default Paragraph Font\"/><w:semiHidden/><w:unhideWhenUsed/></w:style>",
         doc_defaults = style.doc_defaults_xml(),
     );
-    // (alias, heading level, font size half-points, centered, underline).
-    // The sizes come from the caller's settings rather than being restated
-    // here: they used to be hardcoded copies of `CardStyleKind::font_size`
-    // while `apply_card_style` applied the configurable values, so the style
-    // definition and the runs it described could disagree.
-    //
-    // `page_break` mirrors Verbatim exactly: Pocket, Hat and Block each start a
-    // new page in Word, Tag does not. Vimbatim's own editor is continuous and
-    // never reads `<w:pageBreakBefore/>`, so this changes nothing here and
-    // makes a card file paginate in Word the way a Verbatim-authored one does.
+    // (alias, level, size in half-points, centered, underline, page break). Page breaks mirror
+    // Verbatim.
     let kinds: [(&str, u8, u16, bool, Option<&str>, bool, u16); 4] = [
         ("Pocket", 1, style.pocket_size, true, None, true, 240),
         ("Hat", 2, style.hat_size, true, Some("double"), true, 40),
@@ -2198,12 +1945,7 @@ fn build_new_doc_styles_xml(style: NewDocStyle) -> String {
         }
         if alias == "Pocket" {
             ppr.push_str(
-                // CT_PBdr's declared sequence is top, left, bottom, right,
-                // between, bar — not the top/bottom/left/right this used to
-                // emit. Word has already been observed in this codebase to
-                // silently drop an out-of-order border child (see
-                // `run_props_xml`'s `<w:bdr>` note), and real Verbatim writes
-                // the schema order, so there is nothing to gain by deviating.
+                // CT_PBdr order is top, left, bottom, right; Word drops out-of-order borders.
                 "<w:pBdr>\
                 <w:top w:val=\"single\" w:sz=\"24\" w:space=\"1\" w:color=\"auto\"/>\
                 <w:left w:val=\"single\" w:sz=\"24\" w:space=\"4\" w:color=\"auto\"/>\
@@ -2227,12 +1969,7 @@ fn build_new_doc_styles_xml(style: NewDocStyle) -> String {
             rpr.push_str(&format!("<w:u w:val=\"{u}\"/>"));
         }
 
-        // `<w:link>` pairs the paragraph style with a character style of the
-        // same formatting, which is how Word's Styles pane offers a card style
-        // for a run selection rather than a whole paragraph. It has to name a
-        // style that exists — a dangling `<w:link>` is the same defect as the
-        // dangling `<w:rStyle>` markers this app used to write — so each
-        // `HeadingNChar` is emitted right alongside.
+        // `<w:link>` must name an existing style, so each `HeadingNChar` is emitted too.
         out.push_str(&format!(
             "<w:style w:type=\"paragraph\" w:styleId=\"Heading{level}\">\
             <w:name w:val=\"heading {level}\"/><w:aliases w:val=\"{alias}\"/>\
@@ -2246,9 +1983,7 @@ fn build_new_doc_styles_xml(style: NewDocStyle) -> String {
         ));
     }
 
-    // Cite — Verbatim's own id and alias. `<w:u w:val="none"/>` matches
-    // Verbatim's definition: a Cite is bold at its size and explicitly *not*
-    // underlined, so it does not inherit an underline from anything around it.
+    // Verbatim's Cite id; explicitly not underlined.
     out.push_str(&format!(
         "<w:style w:type=\"character\" w:styleId=\"Style13ptBold\">\
         <w:name w:val=\"Style 13 pt Bold\"/><w:aliases w:val=\"Cite\"/>\
@@ -2257,11 +1992,7 @@ fn build_new_doc_styles_xml(style: NewDocStyle) -> String {
         cite = style.cite_size,
     ));
 
-    // Emphasis — Verbatim's id, but defined from *this* app's Emphasis
-    // settings rather than copying Verbatim's fixed bold+underline+box. What
-    // Emphasis means is a user preference here (Settings -> Text Settings), and
-    // a style that disagreed with the direct formatting on the run would show
-    // one thing in Word's Styles pane and another on the page.
+    // Verbatim's Emphasis id, defined from this app's Emphasis settings.
     let mut emphasis_rpr = String::new();
     if style.emphasis_bold {
         emphasis_rpr.push_str("<w:b/>");
@@ -2284,11 +2015,7 @@ fn build_new_doc_styles_xml(style: NewDocStyle) -> String {
         <w:rPr>{emphasis_rpr}</w:rPr></w:style>",
     ));
 
-    // Analytic has no Verbatim equivalent, so it keeps this app's own id — and
-    // therefore has to be defined here, or it is the one remaining `<w:rStyle>`
-    // pointing at nothing. Colour is left to the direct formatting on the run:
-    // it is a per-document choice (`analytic_color`), not part of what the
-    // style *is*.
+    // App-specific id, so it must be defined here. Colour stays in direct formatting.
     out.push_str(&format!(
         "<w:style w:type=\"character\" w:styleId=\"VimbatimAnalytic\">\
         <w:name w:val=\"Analytic\"/><w:basedOn w:val=\"DefaultParagraphFont\"/><w:qFormat/>\
@@ -2300,54 +2027,205 @@ fn build_new_doc_styles_xml(style: NewDocStyle) -> String {
     out
 }
 
-/// Builds `word/numbering.xml`, or `None` if `paragraphs` has no list at
-/// all (in which case the caller — the package-plumbing write path — omits
-/// the part entirely, unchanged from a non-list document today).
+/// `None` when there is no list, and the part is then omitted.
+#[cfg(test)]
 fn build_numbering_xml(paragraphs: &[Paragraph]) -> Option<String> {
-    if !paragraphs.iter().any(|p| p.list.is_some()) {
-        return None;
-    }
-
-    let mut out = String::from(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><w:numbering xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\">",
-    );
-    for (id, (kind, num_fmt, lvl_text, font)) in LIST_KIND_TABLE.iter().enumerate() {
-        out.push_str(&build_abstract_num_xml(
-            id as u32, *kind, num_fmt, lvl_text, *font,
-        ));
-    }
-
-    let num_ids = assign_list_num_ids(paragraphs);
-    // One <w:num> per distinct numId, ordered by id; each looks up its
-    // abstractNum via the *first* paragraph index that carries that id —
-    // every paragraph in one run shares the same ListKind by construction
-    // (apply_list_style only ever sets one kind per selection).
-    let mut seen: Vec<u32> = num_ids.values().copied().collect();
-    seen.sort_unstable();
-    seen.dedup();
-    for num_id in seen {
-        let para_idx = num_ids
-            .iter()
-            .find(|(_, id)| **id == num_id)
-            .map(|(idx, _)| *idx)
-            .unwrap();
-        let kind = paragraphs[para_idx].list.unwrap().kind;
-        out.push_str(&format!(
-            "<w:num w:numId=\"{num_id}\"><w:abstractNumId w:val=\"{}\"/></w:num>",
-            abstract_num_id_for(kind),
-        ));
-    }
-
-    out.push_str("</w:numbering>");
-    Some(out)
+    plan_numbering(paragraphs, None).xml
 }
 
-/// Serialises `paragraphs` back to a `word/document.xml` string, using
-/// `preamble` (everything before `<w:body>`) and `sect_pr` (the `<w:sectPr>`
-/// block) extracted from the original file to preserve document-level settings.
+/// numbering.xml for a save, and the id the document's own lists count up from.
+#[derive(Default)]
+struct NumberingPlan {
+    xml: Option<String>,
+    num_base: u32,
+}
+
+/// XML written back verbatim, whose list ids point into the source's numbering.xml.
+pub(crate) fn raw_xml(para: &Paragraph) -> Option<&str> {
+    let row = para.table.as_ref().map(|row| &*row.xml);
+    row.or(para.unsupported_xml.as_deref())
+}
+
+/// Where each comment's range starts and ends: its first and last (paragraph, run).
+struct CommentWriter<'p> {
+    spans: HashMap<&'p str, ((usize, usize), (usize, usize))>,
+    /// Preserved XML that carries comment elements of its own.
+    raw: Vec<&'p str>,
+    /// Comments whose last text is in a table; closed in the next paragraph.
+    unclosed: Vec<&'p str>,
+}
+
+impl<'p> CommentWriter<'p> {
+    fn new(paragraphs: &'p [Paragraph]) -> Self {
+        let mut spans = HashMap::new();
+        for (p, para) in paragraphs.iter().enumerate() {
+            for (r, run) in para.runs.iter().enumerate() {
+                for id in &run.comments {
+                    spans
+                        .entry(id.as_str())
+                        .and_modify(|(_, last)| *last = (p, r))
+                        .or_insert(((p, r), (p, r)));
+                }
+            }
+        }
+        let raw = paragraphs.iter().filter_map(raw_xml);
+        CommentWriter {
+            spans,
+            raw: raw.filter(|xml| xml.contains("<w:comment")).collect(),
+            unclosed: Vec::new(),
+        }
+    }
+
+    fn in_raw(&self, tag: &str, id: &str) -> bool {
+        let element = format!("<w:{tag} w:id=\"{}\"", escape_xml_attr(id));
+        self.raw.iter().any(|xml| xml.contains(&element))
+    }
+
+    fn start(&self, out: &mut String, run: &Run, at: (usize, usize)) {
+        for id in &run.comments {
+            if self.spans[id.as_str()].0 == at && !self.in_raw("commentRangeStart", id) {
+                let id = escape_xml_attr(id);
+                out.push_str(&format!("<w:commentRangeStart w:id=\"{id}\"/>"));
+            }
+        }
+    }
+
+    fn close(&self, out: &mut String, id: &str) {
+        let attr = escape_xml_attr(id);
+        if !self.in_raw("commentRangeEnd", id) {
+            out.push_str(&format!("<w:commentRangeEnd w:id=\"{attr}\"/>"));
+        }
+        if !self.in_raw("commentReference", id) {
+            out.push_str(&format!(
+                "<w:r><w:rPr><w:rStyle w:val=\"CommentReference\"/></w:rPr><w:commentReference w:id=\"{attr}\"/></w:r>"
+            ));
+        }
+    }
+
+    fn end(&self, out: &mut String, run: &Run, at: (usize, usize)) {
+        for id in &run.comments {
+            if self.spans[id.as_str()].1 == at {
+                self.close(out, id);
+            }
+        }
+    }
+
+    fn close_leftover(&mut self, out: &mut String) {
+        for id in std::mem::take(&mut self.unclosed) {
+            self.close(out, id);
+        }
+    }
+}
+
+fn plan_numbering_in_zip(raw_zip: &[u8], paragraphs: &[Paragraph]) -> NumberingPlan {
+    let raw_lists = paragraphs
+        .iter()
+        .filter_map(raw_xml)
+        .any(|xml| xml.contains("<w:numId "));
+    let source = raw_lists
+        .then(|| {
+            let mut archive = ZipArchive::new(std::io::Cursor::new(raw_zip)).ok()?;
+            let mut xml = String::new();
+            let mut part = archive.by_name("word/numbering.xml").ok()?;
+            part.read_to_string(&mut xml).ok()?;
+            Some(xml)
+        })
+        .flatten();
+    plan_numbering(paragraphs, source.as_deref())
+}
+
+/// `source` is the original numbering.xml, kept (with ours appended under fresh ids) when raw XML
+/// still refers to it.
+/// ponytail: each open-and-save of such a file adds the used lists again; prune unreferenced
+/// `<w:num>`s if that ever adds up.
+fn plan_numbering(paragraphs: &[Paragraph], source: Option<&str>) -> NumberingPlan {
+    let source = source.filter(|xml| xml.contains("</w:numbering>"));
+    let has_lists = paragraphs.iter().any(|p| p.list.is_some());
+    if !has_lists {
+        return NumberingPlan {
+            xml: source.map(str::to_string),
+            num_base: 0,
+        };
+    }
+    let next_free = |attr: &str| {
+        let ids = source.into_iter().flat_map(|xml| xml.split(attr).skip(1));
+        ids.filter_map(|rest| rest.split('"').next()?.parse::<u32>().ok())
+            .max()
+            .map_or(0, |id| id + 1)
+    };
+    let abstract_base = next_free("w:abstractNumId=\"");
+    // Ours start at base + 1.
+    let num_base = next_free("w:numId=\"").saturating_sub(1);
+
+    // Each numId's kind, plus the first differing marker seen at each level.
+    // ponytail: two lists that touch and differ only below level 0 share the first one's markers.
+    let mut nums: std::collections::BTreeMap<u32, (ListKind, [Option<ListKind>; 9])> =
+        Default::default();
+    let assigned = assign_list_num_ids(paragraphs);
+    for (i, item) in paragraphs
+        .iter()
+        .enumerate()
+        .filter_map(|(i, p)| Some((i, p.list?)))
+    {
+        let (_, markers) = nums.entry(assigned[&i]).or_insert((item.kind, [None; 9]));
+        let slot = &mut markers[usize::from(item.level.min(8))];
+        *slot = slot.or(item.marker);
+    }
+
+    let mut abstracts = String::new();
+    for (id, (kind, num_fmt, lvl_text, font)) in LIST_KIND_TABLE.iter().enumerate() {
+        if source.is_none() || nums.values().any(|(k, _)| k == kind) {
+            let id = abstract_base + id as u32;
+            abstracts.push_str(&build_abstract_num_xml(id, *kind, num_fmt, lvl_text, *font));
+        }
+    }
+    let mut num_xml = String::new();
+    for (id, (kind, markers)) in nums {
+        num_xml.push_str(&format!(
+            "<w:num w:numId=\"{}\"><w:abstractNumId w:val=\"{}\"/>",
+            num_base + id,
+            abstract_base + abstract_num_id_for(kind),
+        ));
+        for (level, marker) in markers.into_iter().enumerate() {
+            let Some(marker) = marker else { continue };
+            let (_, num_fmt, lvl_text, font) =
+                LIST_KIND_TABLE[abstract_num_id_for(marker) as usize];
+            let text = lvl_text.replace("%1", &format!("%{}", level + 1));
+            let left = 720 * (level as u32 + 1);
+            num_xml.push_str(&format!(
+                "<w:lvlOverride w:ilvl=\"{level}\">{}</w:lvlOverride>",
+                build_lvl_xml(level as u8, num_fmt, &text, font, left, 360),
+            ));
+        }
+        num_xml.push_str("</w:num>");
+    }
+
+    let xml = match source {
+        None => format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><w:numbering xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\">{abstracts}{num_xml}</w:numbering>",
+        ),
+        Some(source) => {
+            // The schema wants every abstractNum before the first num.
+            let end = source.rfind("</w:numbering>").expect("filtered above");
+            let nums_end = source.find("<w:numIdMacAtCleanup").unwrap_or(end);
+            let first_num = source.find("<w:num ").unwrap_or(nums_end);
+            format!(
+                "{}{abstracts}{}{num_xml}{}",
+                &source[..first_num],
+                &source[first_num..nums_end],
+                &source[nums_end..],
+            )
+        }
+    };
+    NumberingPlan {
+        xml: Some(xml),
+        num_base,
+    }
+}
+
 #[cfg(test)]
 fn rebuild_document_xml(preamble: &str, sect_pr: &str, paragraphs: &[Paragraph]) -> String {
-    rebuild_document_xml_with(preamble, sect_pr, paragraphs, &[])
+    rebuild_document_xml_with(preamble, sect_pr, paragraphs, &[], 0)
 }
 
 /// `rebuild_document_xml`, with each inserted picture pointing at the
@@ -2357,38 +2235,55 @@ fn rebuild_document_xml_with(
     sect_pr: &str,
     paragraphs: &[Paragraph],
     media: &[NewPart],
+    num_base: u32,
 ) -> String {
-    /*
-     * Structure of the emitted XML:
-     *
-     *   {preamble}<w:body>
-     *     <w:p><w:r><w:rPr>...</w:rPr><w:t>...</w:t></w:r></w:p>
-     *     ...
-     *     {sect_pr}
-     *   </w:body></w:document>
-     *
-     * The capacity hint avoids reallocations for typical document sizes.
-     */
     let mut out = String::with_capacity(preamble.len() + sect_pr.len() + paragraphs.len() * 200);
     out.push_str(preamble);
     out.push_str("<w:body>");
 
     let list_num_ids = assign_list_num_ids(paragraphs);
+    let mut comments = CommentWriter::new(paragraphs);
+    let mut open_table: Option<&std::sync::Arc<TableShell>> = None;
     for (para_index, para) in paragraphs.iter().enumerate() {
-        out.push_str("<w:p>");
-        if let Some(raw) = &para.unsupported_xml {
+        let table = para.table.as_ref().map(|row| &row.table);
+        let same_table = match (open_table, table) {
+            (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        if !same_table {
+            out.push_str(open_table.map_or("", |t| &t.close));
+            out.push_str(table.map_or("", |t| &t.open));
+            open_table = table;
+        }
+        if let Some(raw) = raw_xml(para) {
+            for (r, run) in para.runs.iter().enumerate() {
+                comments.start(&mut out, run, (para_index, r));
+            }
+            if table.is_some() {
+                out.push_str(raw);
+                for (r, run) in para.runs.iter().enumerate() {
+                    for id in &run.comments {
+                        if comments.spans[id.as_str()].1 == (para_index, r) {
+                            comments.unclosed.push(id);
+                        }
+                    }
+                }
+                continue;
+            }
+            out.push_str("<w:p>");
             out.push_str(raw);
+            comments.close_leftover(&mut out);
+            for (r, run) in para.runs.iter().enumerate() {
+                comments.end(&mut out, run, (para_index, r));
+            }
             out.push_str("</w:p>");
             continue;
         }
+        out.push_str("<w:p>");
         let mut ppr = String::new();
         if para.heading != 0 {
-            // Capitalized to match Word's own built-in styleId ("Heading1"
-            // .."Heading9" in word/styles.xml) — OOXML styleId references
-            // are matched case-sensitively, so a lowercase "heading1" points
-            // at a styleId that doesn't exist and Word silently falls back
-            // to Normal, dropping the heading's formatting and its entry in
-            // the Navigation pane.
+            // styleId matching is case-sensitive: "heading1" silently falls back to Normal.
             ppr.push_str(&format!("<w:pStyle w:val=\"Heading{}\"/>", para.heading));
         }
         // ponytail: a list item keeps its ListParagraph pStyle (only one is
@@ -2403,23 +2298,8 @@ fn rebuild_document_xml_with(
             Alignment::Left => {}
         }
         if para.runs.iter().any(|r| r.box_format) {
-            // sz is eighths of a point (OOXML spec). 24 = 3pt, matching the
-            // real Verbatim Word add-in's own "Pocket" style (its Heading1
-            // alias's <w:pBdr>, found by diffing a file saved from Verbatim
-            // against one saved from vimbatim) — vimbatim was previously
-            // writing 4 (0.5pt), a visibly thinner box once reopened in Word
-            // even though both apps' in-app rendering looked fine.
-            //
-            // w:space (the gap between border and text) also has to match
-            // per side: Verbatim's own style uses 1 on top/bottom but 4 on
-            // left/right — a uniform 1 on all four sides (the previous
-            // value here) rendered a visibly narrower box on the left/right
-            // than Verbatim's native one, even with sz already matching.
-            //
-            // Children in CT_PBdr's declared order (top, left, bottom, right)
-            // and `w:color="auto"` rather than a hard `000000`: `auto` follows
-            // the text colour the way Verbatim's own style does, so the box
-            // stays visible against a dark document theme or coloured text.
+            // Matches Verbatim's Pocket box: sz in eighths of a point (24 = 3pt), space 1
+            // top/bottom and 4 left/right, CT_PBdr child order, `auto` color.
             ppr.push_str(
                 "<w:pBdr>\
                 <w:top w:val=\"single\" w:sz=\"24\" w:space=\"1\" w:color=\"auto\"/>\
@@ -2429,13 +2309,7 @@ fn rebuild_document_xml_with(
                 </w:pBdr>",
             );
         }
-        // `para.heading != 0` guard: defense in depth against a paragraph
-        // that (through some path other than `AppState::apply_card_style`,
-        // which now clears `.list` itself) still carries both a heading and
-        // a list — `<w:pStyle>` isn't repeatable per CT_PPrBase, and the
-        // heading one above already went out, so a second here would make
-        // this `<w:pPr>` invalid OOXML. Heading wins: a card-style line was
-        // never conceptually still a list item.
+        // `<w:pStyle>` isn't repeatable, so a heading wins over a list.
         if para.heading == 0 {
             if let Some(item) = para.list {
                 if let Some(num_id) = list_num_ids.get(&para_index) {
@@ -2444,7 +2318,8 @@ fn rebuild_document_xml_with(
                     ppr.push_str("<w:pStyle w:val=\"ListParagraph\"/>");
                     ppr.push_str(&format!(
                         "<w:numPr><w:ilvl w:val=\"{}\"/><w:numId w:val=\"{}\"/></w:numPr>",
-                        item.level, num_id,
+                        item.level,
+                        num_base + num_id,
                     ));
                 }
             }
@@ -2454,16 +2329,14 @@ fn rebuild_document_xml_with(
             out.push_str(&ppr);
             out.push_str("</w:pPr>");
         }
-        for run in &para.runs {
+        comments.close_leftover(&mut out);
+        for (run_index, run) in para.runs.iter().enumerate() {
+            comments.start(&mut out, run, (para_index, run_index));
             let has_props = run.bold || run.italic || run.underline || run.double_underline
                 || run.strikethrough || run.highlight || run.size > 0 || run.font.is_some()
                 || run.color.is_some()
                 || run.vert_align != VertAlign::Baseline
-                // A style marker alone is enough to need a `<w:rPr>` — an
-                // Analytic that happens to carry no direct formatting still
-                // has to say what it is. Only the markers that actually emit
-                // an `<w:rStyle>` count, or a Pocket run with no direct
-                // formatting would open an empty `<w:rPr>` for nothing.
+                // A style marker alone needs `<w:rPr>` only if it emits an rStyle.
                 || run.style.and_then(|s| s.docx_rstyle_id()).is_some()
                 || run.emphasis || run.emphasis_boxed;
             let props = if has_props {
@@ -2476,9 +2349,7 @@ fn rebuild_document_xml_with(
             } else {
                 String::new()
             };
-            // A note reference is written as its own whole run, keeping its
-            // own formatting plus Word's `FootnoteReference` style. Text typed
-            // into its run goes out as plain runs on either side of it.
+            // A note reference is its own run; text typed into it goes in plain runs around it.
             if let Some(note) = &run.footnote {
                 for (i, piece) in run.text.split(OBJECT_CHAR).enumerate() {
                     if i > 0 {
@@ -2491,6 +2362,7 @@ fn rebuild_document_xml_with(
                         out.push_str("</w:r>");
                     }
                 }
+                comments.end(&mut out, run, (para_index, run_index));
                 continue;
             }
             out.push_str("<w:r>");
@@ -2529,7 +2401,15 @@ fn rebuild_document_xml_with(
                 None => push_run_text(&mut out, &run.text),
             }
             out.push_str("</w:r>");
+            comments.end(&mut out, run, (para_index, run_index));
         }
+        out.push_str("</w:p>");
+    }
+    // Word wants a paragraph after a table.
+    if let Some(table) = open_table {
+        out.push_str(&table.close);
+        out.push_str("<w:p>");
+        comments.close_leftover(&mut out);
         out.push_str("</w:p>");
     }
 
@@ -2540,13 +2420,8 @@ fn rebuild_document_xml_with(
     out
 }
 
-/// Writes `text` as a `<w:t>`, with `xml:space="preserve"` whenever it has
-/// leading/trailing whitespace — derived from the text itself rather than
-/// trusting `run.whitespace_preserve` (a stale parse-time flag that a later
-/// split/edit, e.g. carving a highlighted word out of a longer run, never
-/// recomputes for the new boundary). Without this, Word silently trims an
-/// edge space that Vimbatim's own renderer — which reads `run.text`
-/// directly — still showed.
+/// `xml:space` is derived from the text, not the parse-time `whitespace_preserve` flag, which edits
+/// don't update.
 fn push_run_text(out: &mut String, text: &str) {
     let needs_preserve =
         text.starts_with(char::is_whitespace) || text.ends_with(char::is_whitespace);
@@ -2559,64 +2434,47 @@ fn push_run_text(out: &mut String, text: &str) {
     out.push_str("</w:t>");
 }
 
-/// Returns everything in `xml` before the `<w:body` opening tag.
-/// Used at parse time to capture namespace declarations and document-level
-/// settings so they can be re-emitted unchanged on save.
 fn extract_preamble(xml: &str) -> Option<String> {
     let pos = xml.find("<w:body")?;
     Some(xml[..pos].to_string())
 }
 
-/// Returns the `<w:sectPr>…</w:sectPr>` block from `xml`, if present.
-/// Word stores page margins, orientation, and similar layout settings here;
-/// preserving it prevents the document layout from changing on round-trip.
 fn extract_sect_pr(xml: &str) -> Option<&str> {
-    /*
-     * `rfind` is used because `sectPr` always appears at the end of `<w:body>`,
-     * after all paragraphs.  If multiple `sectPr` elements existed (unlikely in
-     * practice), this picks the last one which is the document-level one.
-     */
+    // `rfind`: the document-level sectPr is last.
     let start = xml.rfind("<w:sectPr")?;
     let end_tag = "</w:sectPr>";
     let end = xml[start..].find(end_tag)? + start + end_tag.len();
     Some(&xml[start..end])
 }
 
-/// Returns a minimal `<w:document>` preamble used when the original file did
-/// not contain a parseable one.  Only the core `w:` namespace is declared;
-/// documents produced this way will lack the full namespace set that
-/// Microsoft Office expects, so this fallback is a last resort.
+/// Last resort: declares only `w:`.
 fn fallback_preamble() -> String {
     "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
 <w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\">"
         .to_string()
 }
 
-/// Creates a brand-new minimal .docx file at `path` whose body contains
-/// `paragraphs`. Unlike `DocxOrigin::save`, this does not require an
-/// existing file to use as a ZIP template — it builds the required ZIP
-/// entries from scratch.
-///
-/// Word requires at minimum four entries in the ZIP:
-///   `[Content_Types].xml`, `_rels/.rels`,
-///   `word/document.xml`, `word/_rels/document.xml.rels`
+/// New .docx with no template ZIP.
 pub fn create_new_docx(
     paragraphs: &[Paragraph],
     path: &Path,
     style: NewDocStyle,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    /*
-     * Build a minimal but fully spec-compliant .docx:
-     *  1. Encode `paragraphs` (with whatever formatting they carry — rich-
-     *     text formatting plan, Phase 1) in `word/document.xml`.
-     *  2. Write the required Open Packaging Convention manifest files.
-     *  3. Use an atomic temp-file rename so an interrupted save does not leave
-     *     a corrupt file at `path`.
-     */
+    // Tables and comments point into the package they came from.
+    let foreign =
+        |p: &Paragraph| p.table.is_some() || p.runs.iter().any(|r| !r.comments.is_empty());
+    let mut stripped = Vec::new();
+    let paragraphs = if paragraphs.iter().any(foreign) {
+        stripped.extend_from_slice(paragraphs);
+        crate::document_ops::strip_source_refs(&mut stripped);
+        &stripped
+    } else {
+        paragraphs
+    };
     let preamble = fallback_preamble();
     // rId2 is reserved for numbering (below, when present) — styles always
     // gets rId3 regardless, so the two can never collide.
-    let numbering_xml = build_numbering_xml(paragraphs);
+    let numbering_xml = plan_numbering(paragraphs, None).xml;
     let rels_numbering = if numbering_xml.is_some() {
         "<Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/numbering\" Target=\"numbering.xml\"/>"
     } else {
@@ -2636,12 +2494,8 @@ pub fn create_new_docx(
         None => rels,
     };
     let sect_pr = header.as_ref().map_or("", |h| h.sect_pr.as_str());
-    let document_xml = rebuild_document_xml_with(&preamble, sect_pr, paragraphs, &media);
-    // Always built, unlike numbering_xml: `write_docx` (the resave path)
-    // has no on-demand fallback for a missing word/styles.xml the way it
-    // does for numbering (`wrote_numbering`), so a style applied *after*
-    // creation would have no part to ever land in if this were conditional
-    // — see `build_new_doc_styles_xml`'s own doc comment.
+    let document_xml = rebuild_document_xml_with(&preamble, sect_pr, paragraphs, &media, 0);
+    // Always built: the resave path can't add it later.
     let styles_xml = ensure_styles(&build_new_doc_styles_xml(style), &UNDERTAG_STYLE_DEFS);
 
     let tmp_path = tmp_write_path(path);
@@ -2696,17 +2550,7 @@ Target=\"docProps/app.xml\"/>\
     writer.write_all(rels_with_media(&rels, &media).as_bytes())?;
     write_media(&mut writer, &media)?;
 
-    // The optional parts Word supplies defaults for, but which every real
-    // document carries — a Vimbatim file used to have five parts where a
-    // Verbatim one has eighteen. `settings.xml` gives Word an explicit
-    // `defaultTabStop` instead of an implied one; `docProps` is where a title
-    // and timestamps live, and without it every tool that reads document
-    // metadata showed blanks.
-    //
-    // Deliberately still absent: `fontTable.xml`, `webSettings.xml`,
-    // `theme1.xml`, `footnotes.xml`, `endnotes.xml`. Nothing here references
-    // them (no style uses a theme colour or font), so they would be parts that
-    // exist only to look complete.
+    // Optional parts real documents carry. No theme/fontTable/notes parts: nothing references them.
     writer.start_file("word/settings.xml", opts)?;
     writer.write_all(
         b"<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
@@ -2807,18 +2651,8 @@ pub fn is_undertag(p: &Paragraph) -> bool {
     texted.peek().is_some() && texted.all(|r| r.style == Some(CardStyle::Undertag))
 }
 
-/// Escapes the three XML-significant characters in text content:
-/// `&` → `&amp;`, `<` → `&lt;`, `>` → `&gt;`.
-/// The attribute-value counterpart to `escape_xml_text`.
-///
-/// Text nodes only have to hide `&`, `<` and `>`; an attribute value sits
-/// inside quotes and must hide those too, or the attribute simply ends early.
-/// Without this, a font family carrying a `"` — `font_import` takes the name
-/// verbatim from the TTF `name` table, and a hand-edited `settings.conf`
-/// colour reaches `w:color` the same way — produced
-/// `<w:rFonts w:ascii="Ev"il"/>`, a document Word refuses to open. Paired
-/// with `attr_value` on the read side; see the note there for why neither
-/// half works alone.
+/// Also escapes quotes; a font name with `"` would make the file unopenable. Pairs with
+/// `attr_value`.
 fn escape_xml_attr(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
@@ -2841,9 +2675,7 @@ fn escape_xml_text(s: &str) -> String {
 #[cfg(not(test))]
 pub static PRINT_HEADER: std::sync::Mutex<Option<(String, String)>> = std::sync::Mutex::new(None);
 
-/// Tests run in parallel and many save files, so in tests each thread sees
-/// its own `PRINT_HEADER`: a header test can't leak a header into another
-/// test's package.
+/// Per-thread in tests so parallel saves don't see each other's header.
 #[cfg(test)]
 pub static PRINT_HEADER: PerThreadHeader = PerThreadHeader;
 
@@ -2876,12 +2708,7 @@ struct HeaderPlan {
     sect_pr: String,
 }
 
-/// What a save adds for the print header, if anything. Nothing when the
-/// header is off or blank, or when the file already has a default header, a
-/// `word/header1.xml` or an `rIdHdr1` of its own (theirs is never touched),
-/// or when its rels or content types have no place for the new entries.
-/// Because the plan only ever adds, saving twice from one template adds
-/// once, and a file saved with the header has a default one next time.
+/// Adds only when the header is set and the file has none of its own, so resaving never duplicates.
 fn plan_header(
     rels: &str,
     content_types: &str,
@@ -2933,9 +2760,7 @@ fn plan_header_in_zip(raw_zip: &[u8], preamble: &str, sect_pr: &str) -> Option<H
     plan_header(&rels, &content_types, &names, preamble, sect_pr)
 }
 
-/// Writes a copy of each `.docx` directly in `dir` into `dir/cleaned/`, with
-/// its styles reset to the new-document set. Returns how many were written
-/// and one error line per file that wasn't. Never writes outside `cleaned/`.
+/// Copies each `.docx` in `dir` into `dir/cleaned/` with styles reset; never writes outside it.
 pub fn clean_folder(dir: &Path, style: NewDocStyle) -> (usize, Vec<String>) {
     let styles = ensure_styles(&build_new_doc_styles_xml(style), &UNDERTAG_STYLE_DEFS);
     let mut errors = Vec::new();
@@ -2983,9 +2808,7 @@ pub fn header_xml(name: &str, school: &str) -> String {
     )
 }
 
-/// `sect_pr` with a default header reference to `rel_id` right after its
-/// opening tag, unless it already has a default one. An empty `sect_pr`
-/// becomes a bare `<w:sectPr>`.
+/// Adds a default header reference unless `sect_pr` already has one.
 pub fn sect_pr_with_header(sect_pr: &str, rel_id: &str) -> String {
     let header_ref = format!(
         "<w:headerReference w:type=\"default\" r:id=\"{}\"/>",

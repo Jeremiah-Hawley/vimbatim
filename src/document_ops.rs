@@ -4,34 +4,38 @@ use crate::docx_parser::UNSUPPORTED_INLINE_TAGS;
 use std::cmp::Ordering;
 use std::collections::HashSet;
 
-/// Removes note-reference runs (their `OBJECT_CHAR` included): a note id only
-/// means something inside its source package, so paragraphs leaving their tab drop them.
-pub fn strip_note_refs(paragraphs: &mut [Paragraph]) {
+/// Drops comment marks and turns table rows into plain lines, as `strip_note_refs` does for notes.
+pub fn strip_source_refs(paragraphs: &mut [Paragraph]) {
     for p in paragraphs {
-        p.runs.retain(|r| r.footnote.is_none());
+        p.table = None;
+        for r in &mut p.runs {
+            r.comments.clear();
+        }
+    }
+}
+
+/// For paragraphs leaving their tab: drops what only means something inside its source package.
+/// That is note references, pictures read from its media folder, and raw XML holding relationship
+/// ids (a linked cite keeps its text but not the link).
+pub fn strip_note_refs(paragraphs: &mut [Paragraph]) {
+    strip_source_refs(paragraphs);
+    for p in paragraphs {
+        let own_picture = |r: &Run| r.drawing.as_ref().is_none_or(|d| d.new_media.is_some());
+        p.runs.retain(|r| r.footnote.is_none() && own_picture(r));
+        if p.unsupported_xml
+            .as_ref()
+            .is_some_and(|x| x.contains(" r:"))
+        {
+            p.unsupported_xml = None;
+        }
         if p.runs.is_empty() {
             p.runs.push(Run::default());
         }
     }
 }
 
-/// Resolves a byte offset into `content` (the flat string vim-mode and the
-/// rest of the editor operate on) into a `(paragraph_index, run_index,
-/// char_offset_within_run)` triple against the live `paragraphs` model —
-/// the core primitive the rich-text formatting plan's Phase 1 (keeping
-/// formatting in sync across edits) and Phase 2 (`apply_formatting`) both
-/// build on.
-///
-/// Paragraph boundaries are exactly line boundaries: `docx_parser`'s
-/// `paragraphs_to_plain_text` joins paragraphs with `'\n'` and never emits
-/// one *within* a paragraph, so a byte offset landing exactly on that
-/// separator is unambiguous.
-///
-/// A `byte_offset` landing exactly at a paragraph or run boundary resolves
-/// to the *end of the earlier* paragraph/run (its last run, at
-/// `text.len()`) rather than the start of the next one — matching how
-/// typing at that position naturally continues the preceding run/paragraph's
-/// formatting rather than adopting the next one's.
+/// Byte offset in the flat text -> (paragraph, run, offset). A boundary resolves to the end of the
+/// earlier run, so typing continues its formatting.
 pub fn resolve_position(paragraphs: &[Paragraph], byte_offset: usize) -> (usize, usize, usize) {
     let mut cumulative = 0usize;
     for (para_idx, para) in paragraphs.iter().enumerate() {
@@ -50,9 +54,6 @@ pub fn resolve_position(paragraphs: &[Paragraph], byte_offset: usize) -> (usize,
         }
         cumulative = para_end + 1; // +1 skips the separating '\n'
     }
-    // byte_offset beyond the whole document — shouldn't happen for a valid
-    // cursor, but clamp to the very end of the last paragraph rather than
-    // panicking.
     let last_idx = paragraphs.len().saturating_sub(1);
     match paragraphs
         .get(last_idx)
@@ -92,11 +93,7 @@ pub fn buffer_delete_range(buffer: &mut DocumentBuffer, start: usize, end: usize
     buffer.edit_structure(|paragraphs| sync_delete_range(paragraphs, start, end));
 }
 
-/// One past the last paragraph of `heading`'s section: everything up to the
-/// next heading of equal *or higher* rank (Pocket 1 … Tag 4), or the end of
-/// the document — the same "children run to the next equal-or-shallower
-/// heading" rule the Nav tree nests by. `None` when `heading` isn't a
-/// Pocket/Hat/Block/Tag line.
+/// One past `heading`'s section (up to the next equal-or-higher heading); `None` if not a heading.
 pub fn section_end(paragraphs: &[Paragraph], heading: usize) -> Option<usize> {
     let level = paragraphs.get(heading)?.heading;
     if !(1..=4).contains(&level) {
@@ -137,9 +134,7 @@ pub struct SectionMove {
 }
 
 impl SectionMove {
-    /// Where the paragraph at `old` before the move is now — for remapping
-    /// view state keyed by paragraph index (folds, Nav collapse), which would
-    /// otherwise point at whatever paragraph slid into the old slot.
+    /// Post-move index of paragraph `old`, for remapping folds and Nav collapse.
     pub fn new_index(&self, old: usize) -> usize {
         let Self { from, len, to } = *self;
         if (from..from + len).contains(&old) {
@@ -156,23 +151,13 @@ impl SectionMove {
     }
 }
 
-/// Whether `move_section(paragraphs, heading, before)` would change anything
-/// — checked before an edit is recorded, so a pointless drop leaves no empty
-/// undo step.
+/// Checked before recording an edit, so a no-op drop leaves no empty undo step.
 pub fn can_move_section(paragraphs: &[Paragraph], heading: usize, before: usize) -> bool {
     section_end(paragraphs, heading)
         .is_some_and(|end| before <= paragraphs.len() && !(heading..=end).contains(&before))
 }
 
-/// Nav drag: moves `heading`'s whole section (`section_end`) to sit directly
-/// above paragraph `before` — or, with `before == paragraphs.len()`, at the
-/// end of the document. Moves whole paragraphs, so formatting, lists,
-/// pictures and preserved raw XML all travel untouched.
-///
-/// `None`, changing nothing, when `heading` isn't a heading, `before` is out
-/// of range, or `before` is inside the section or the paragraph right after
-/// it — dropping a section into itself, or where it already is (including
-/// "to the end" for a section that already ends the document).
+/// Moves `heading`'s section above paragraph `before` (`len` = end). `None` if it wouldn't move.
 pub fn move_section(
     paragraphs: &mut Vec<Paragraph>,
     heading: usize,
@@ -197,10 +182,7 @@ pub fn move_section(
     })
 }
 
-/// Nav Ctrl-drag: copies `heading`'s section (`section_end`) so it sits
-/// directly above paragraph `before`. Returns the copy's range. `None` when
-/// `heading` isn't a heading, `before` is out of range, or `before` is strictly
-/// inside the section. `before == heading` copies above the original.
+/// Copies `heading`'s section above paragraph `before`; returns the copy's range.
 pub fn copy_section(
     p: &mut Vec<Paragraph>,
     heading: usize,
@@ -216,14 +198,6 @@ pub fn copy_section(
     Some(before..before + len)
 }
 
-/// Keeps `paragraphs` in sync with inserting `ch` at `byte_offset` into the
-/// equivalent `content` string (rich-text formatting plan, Phase 1) — the
-/// choke-point primitive `insert_char` and (via `sync_insert_str` below)
-/// `insert_str`/`replace_vim_range` all build on.
-///
-/// A plain character inherits whatever run it lands inside — typing inside
-/// a bold run produces more bold text, matching real rich-text editors.
-/// `'\n'` is structural: it splits the paragraph at this position into two.
 pub fn sync_insert_char(paragraphs: &mut Vec<Paragraph>, byte_offset: usize, ch: char) -> bool {
     let (para_idx, run_idx, char_offset) = resolve_position(paragraphs, byte_offset);
     if ch == '\n' {
@@ -237,20 +211,12 @@ pub fn sync_insert_char(paragraphs: &mut Vec<Paragraph>, byte_offset: usize, ch:
     true
 }
 
-/// Keeps `paragraphs` in sync with inserting `text` at `byte_offset`: each
-/// line of `text` joins the run it lands inside (inheriting its formatting,
-/// exactly as typing it would), and each `'\n'` splits the paragraph via the
-/// same `split_paragraph_at` pressing Enter uses.
 pub fn sync_insert_str(paragraphs: &mut Vec<Paragraph>, byte_offset: usize, text: &str) {
     sync_insert_str_impl(paragraphs, byte_offset, text, None);
 }
 
-/// Rich-paste sibling of `sync_insert_str`: instead of every inserted
-/// character inheriting whatever run it lands inside, each `runs[i]` keeps
-/// its own formatting as a run of its own. `runs`' concatenated text must
-/// equal `text` (the contract `rich_clipboard::decode` already guarantees);
-/// an empty `runs` falls back to `sync_insert_str`'s plain, inheriting
-/// behavior rather than silently dropping `text`.
+/// Like `sync_insert_str` but each run keeps its own formatting. `runs` must concatenate to `text`;
+/// empty falls back to plain.
 pub fn sync_insert_str_with_runs(
     paragraphs: &mut Vec<Paragraph>,
     byte_offset: usize,
@@ -270,28 +236,8 @@ fn sync_insert_str_impl(
     text: &str,
     runs: Option<&[Run]>,
 ) {
-    /*
-     * Resolves the insertion point once and then *carries* it forward as
-     * text goes in, a line at a time. This used to insert one character at a
-     * time and re-resolve every character's position with
-     * `resolve_position`, which scans from the top of the document — so a
-     * paste cost (pasted chars × document size): seconds for one card near
-     * the end of a long file, minutes for a big one.
-     *
-     * The carried position is exactly what that per-character re-resolve
-     * produced: text inserted into run `r` at `off` leaves the caret at
-     * `(p, r, off + len)`, and a split leaves it at the start of the new
-     * paragraph, `(p + 1, 0, 0)`. The one exception is a split that doesn't
-     * happen (`split_paragraph_at` returning false — Enter on an empty list
-     * item outdents instead); the position is re-resolved there, as before.
-     *
-     * Each `'\n'` still goes through `split_paragraph_at`, the primitive
-     * Enter uses, so the "no run's text contains '\n'" invariant the rest of
-     * this module relies on holds. With `runs`, each incoming run keeps its
-     * own formatting as a run of its own; this branch fires on the app's own
-     * clipboard data too, because `runs_in_range` emits a dedicated `"\n"`
-     * run for every paragraph boundary a copied selection crosses.
-     */
+    // Resolve once and carry the position forward: re-resolving per character made big pastes
+    // quadratic.
     let mut offset = byte_offset;
     let mut pos = resolve_position(paragraphs, offset);
     let plain = [Run {
@@ -335,10 +281,6 @@ fn sync_insert_str_impl(
     }
 }
 
-/// Inserts `piece` (no `'\n'`) as its own run carrying `style`'s formatting —
-/// not the formatting of the run it lands inside — at `pos`, splitting that
-/// run first when `pos` falls in the middle of it. Returns the position just
-/// after the inserted text.
 fn insert_styled_piece(
     paragraphs: &mut [Paragraph],
     (para_idx, run_idx, char_offset): (usize, usize, usize),
@@ -368,20 +310,15 @@ fn split_paragraph_at(
     run_idx: usize,
     char_offset: usize,
 ) -> bool {
-    /*
-     * Splits paragraph `para_idx` into two at (run_idx, char_offset): the
-     * run being split becomes a "head" run ending the first paragraph, and
-     * a "tail" run starting the second, followed by whatever runs came
-     * after it. Card styling follows text moved to the new paragraph when
-     * Enter splits the middle of a styled line. Enter at the true end still
-     * starts a plain body paragraph, matching normal editor behavior.
-     */
+    // Enter mid-way through a styled line keeps the style on both halves; at the end it starts
+    // plain body.
     let para = &mut paragraphs[para_idx];
     let split_run = &para.runs[run_idx];
     if para.runs.iter().all(|run| run.text.is_empty()) {
         if let Some(item) = para.list.as_mut() {
             if item.level > 0 {
                 item.level -= 1;
+                item.marker = None;
             } else {
                 para.list = None;
             }
@@ -394,18 +331,9 @@ fn split_paragraph_at(
     let heading = para.heading;
     let alignment = para.alignment;
     let list = para.list;
-    // Word's own "press Enter inside a list item" convention: the new line
-    // continues the list (same kind/level — its on-screen ordinal, if any,
-    // falls out of `list_item_ordinal` recomputing from position, no extra
-    // bookkeeping needed here) if and only if the line being split had any
-    // character at all following its marker — an empty item's Enter starts
-    // a plain line instead. The *original* (head) line's own list status is
-    // untouched either way; only the newly-created line's is decided here.
+    // Enter on a non-empty list item continues the list.
     let line_had_any_text = para.runs.iter().any(|r| !r.text.is_empty());
     let new_line_list = list.filter(|_| line_had_any_text);
-    // At the true end of a card-style line, the new paragraph is plain body
-    // text. A mid-line split retains the paragraph marker and run formatting
-    // on both resulting paragraphs.
     let was_heading = heading != 0;
     let tail_text = split_run.text[char_offset..].to_string();
     let reset_tail = was_heading
@@ -443,35 +371,33 @@ fn split_paragraph_at(
                 runs: para_a_runs,
                 heading,
                 alignment,
-                unsupported_xml: None,
+                ..Default::default()
             },
             Paragraph {
                 list: new_line_list,
                 runs: para_b_runs,
                 heading: if reset_tail { 0 } else { heading },
                 alignment: new_alignment,
-                unsupported_xml: None,
+                ..Default::default()
             },
         ],
     );
     true
 }
 
-/// Keeps `paragraphs` in sync with deleting `[start, end)` from the
-/// equivalent `content` string (rich-text formatting plan, Phase 1) — the
-/// choke-point primitive `delete_selection_raw`/`replace_vim_range` build
-/// on. A no-op when `start >= end`.
-///
-/// Runs left empty by truncation are dropped (formatting shouldn't "leak"
-/// via a zero-length run) — except a paragraph is never left with zero
-/// runs, since every other function here assumes at least one always
-/// exists.
+/// Deletes `[start, end)`. A paragraph is never left with zero runs.
 pub fn sync_delete_range(paragraphs: &mut Vec<Paragraph>, start: usize, end: usize) {
     if start >= end {
         return;
     }
     let (start_para, start_run, start_char) = resolve_position(paragraphs, start);
     let (end_para, end_run, end_char) = resolve_position(paragraphs, end);
+
+    // Whole lines go without touching the line after them.
+    if start_para < end_para && (start_run, start_char) == (0, 0) && (end_run, end_char) == (0, 0) {
+        paragraphs.drain(start_para..end_para);
+        return;
+    }
 
     if start_para == end_para {
         delete_within_runs(
@@ -482,6 +408,13 @@ pub fn sync_delete_range(paragraphs: &mut Vec<Paragraph>, start: usize, end: usi
             end_char,
         );
         paragraphs[start_para].unsupported_xml = None;
+        if paragraphs[start_para]
+            .runs
+            .iter()
+            .all(|r| r.text.is_empty())
+        {
+            paragraphs[start_para].table = None;
+        }
         clear_heading_if_now_empty(&mut paragraphs[start_para]);
         return;
     }
@@ -501,19 +434,8 @@ pub fn sync_delete_range(paragraphs: &mut Vec<Paragraph>, start: usize, end: usi
 
     merged_runs.retain(|r| !r.text.is_empty());
     merge_adjacent_same_format_runs(&mut merged_runs);
-    // A card style's box/bold/size lives on its runs, but its heading/
-    // center-alignment/list-ness are paragraph-level fields deletion never
-    // otherwise touches. Merging across a paragraph boundary should carry
-    // over the surviving (start) paragraph's own heading/alignment/list —
-    // e.g. backspacing away just an empty trailing line should leave a
-    // Pocket line exactly as it was, still centered, and a list item exactly
-    // as it was, still a list item. But if this merge also emptied out all
-    // the text, there's no run-level formatting left to justify keeping them
-    // either: reset all three to plain, matching what Clear Formatting
-    // already does explicitly (see `apply_formatting_to_line`'s `ClearAll`
-    // arm) — otherwise `text_editor.rs`'s heading-driven bold/oversized
-    // paragraph render (and the list marker gutter) keeps applying to an
-    // empty line whose actual formatted text has been fully backspaced away.
+    // A merge that leaves no text also resets heading/alignment/list, or an empty line keeps
+    // looking styled.
     let now_empty = merged_runs.is_empty();
     if now_empty {
         merged_runs.push(Run::default());
@@ -531,17 +453,12 @@ pub fn sync_delete_range(paragraphs: &mut Vec<Paragraph>, start: usize, end: usi
             heading,
             alignment,
             list,
-            unsupported_xml: None,
+            ..Default::default()
         }],
     );
 }
 
-/// Once a paragraph's own within-paragraph deletion (not a cross-paragraph
-/// merge — see `sync_delete_range`'s other branch) empties out all its
-/// runs, `delete_within_runs` already resets the surviving run to
-/// `Run::default()` — but the paragraph-level `heading`/`alignment` fields
-/// it never touches would otherwise keep a card style's phantom bold/
-/// oversized/centered look alive on what's now just an empty line.
+/// An emptied paragraph must not keep a card style's look.
 fn clear_heading_if_now_empty(para: &mut Paragraph) {
     if para.runs.iter().all(|r| r.text.is_empty()) {
         para.heading = 0;
@@ -571,14 +488,7 @@ fn delete_within_runs(
     }
 }
 
-/// Maps a paragraph's runs onto `(char_start, char_end, run_index)` spans
-/// in *character*-column space (not bytes) — the coordinate system
-/// `text_editor.rs`'s existing cursor/selection-overlay code
-/// (`line_segments`) already uses, since a paragraph is exactly one
-/// rendered line (rich-text formatting plan, Phase 1's rendering task).
-/// Lets the renderer merge formatting-run boundaries into that same
-/// breakpoint-and-classify algorithm instead of needing a second,
-/// competing way to split a line into spans.
+/// Runs as (char_start, char_end, run_index) in character columns, for the renderer.
 pub fn paragraph_run_char_spans(para: &Paragraph) -> Vec<(usize, usize, usize)> {
     let mut spans = Vec::with_capacity(para.runs.len());
     let mut char_cum = 0usize;
@@ -590,9 +500,7 @@ pub fn paragraph_run_char_spans(para: &Paragraph) -> Vec<(usize, usize, usize)> 
     spans
 }
 
-/// A formatting operation applied to a byte range (rich-text formatting
-/// plan, Phase 2). Mirrors spec 7.2's `FormatOp`, extended with
-/// `Italic`/`FontFamily`/`Color` per this feature's scope decision.
+/// A formatting operation applied to a byte range.
 #[derive(Clone, Debug, PartialEq)]
 pub enum FormatOp {
     VertAlign(VertAlign),
@@ -601,8 +509,7 @@ pub enum FormatOp {
     Underline(bool),
     DoubleUnderline(bool),
     Strikethrough(bool),
-    /// `None` removes the highlight; `Some(name)` sets it to one of spec
-    /// 6.2's Word highlight-color names.
+    /// `None` removes the highlight; otherwise a Word highlight color name.
     Highlight(Option<String>),
     /// `0` removes any explicit size override (half-points, matching
     /// `Run.size`'s own unit).
@@ -619,19 +526,12 @@ pub enum FormatOp {
     /// The small inline emphasis box (`Run.emphasis_boxed`), distinct from
     /// `Box`'s paragraph-wide Pocket box.
     EmphasisBox(bool),
-    /// Clears every character-formatting field (bold/italic/underline/
-    /// highlight/font/color) back to the unformatted default, and size to
-    /// `default_size` (half-points — spec: "Clear" resets to settings.conf's
-    /// `normal_text_size`, not to "no override").
+    /// Resets character formatting; size goes to `default_size` (half-points).
     ClearAll {
         default_size: u16,
     },
 }
 
-/// Applies `op` to every run (byte-)range `[start, end)` spans (spec 7.2),
-/// splitting runs at the boundaries first so a run that only partially
-/// overlaps the range doesn't get formatted in its entirety. A no-op when
-/// `start >= end`.
 pub fn apply_formatting(paragraphs: &mut [Paragraph], start: usize, end: usize, op: FormatOp) {
     if start >= end {
         return;
@@ -639,25 +539,17 @@ pub fn apply_formatting(paragraphs: &mut [Paragraph], start: usize, end: usize, 
     let (start_para, start_run, start_char) = resolve_position(paragraphs, start);
     let (end_para, end_run, end_char) = resolve_position(paragraphs, end);
 
-    // Split at the END position first so START's already-resolved
-    // (para_idx, run_idx) pair isn't shifted by a run being inserted
-    // ahead of it.
+    // Split END first so START's indices don't shift.
     split_run_at_position(paragraphs, end_para, end_run, end_char);
     split_run_at_position(paragraphs, start_para, start_run, start_char);
 
-    // After splitting, no run straddles `start` or `end` anymore — every
-    // run now falls either fully inside [start, end) or fully outside it.
-    // Re-walking every run's absolute byte range (the same cumulative-sum
-    // approach `resolve_position` itself uses) and formatting the ones
-    // inside is simpler and more robust than trying to track exactly which
-    // indices the two splits above shifted.
     let mut cumulative = 0usize;
     for para in paragraphs.iter_mut() {
         let mut touched = false;
         for run in para.runs.iter_mut() {
             let run_start = cumulative;
             let run_end = cumulative + run.text.len();
-            if run_start >= start && run_end <= end {
+            if run_start >= start && run_end <= end && para.table.is_none() {
                 apply_format_op(run, &op);
                 touched = true;
             }
@@ -671,15 +563,39 @@ pub fn apply_formatting(paragraphs: &mut [Paragraph], start: usize, end: usize, 
     }
 }
 
-/// Extracts the runs (with their own text sliced to the overlap) covering
-/// byte range `[start, end)` across `paragraphs`, in document order. A
-/// paragraph-separating `'\n'` crossed by the range is itself emitted as its
-/// own unformatted `Run` (text `"\n"`) — the plain text this is meant to
-/// pair with (e.g. `AppState::copy_selection`'s `tab.document.content()[start..end]`)
-/// contains that literal byte for any multi-paragraph selection, and
-/// `rich_clipboard::decode` requires the returned runs' lengths to sum to
-/// exactly that text's length, so omitting it silently broke every
-/// multi-paragraph copy (see git history for the regression this fixes).
+/// Rewrites the text in `[start, end)` run by run, keeping each run's formatting. `f` never sees a
+/// newline and must not add one.
+pub fn map_text_in_range(
+    paragraphs: &mut [Paragraph],
+    start: usize,
+    end: usize,
+    f: impl Fn(&str) -> String,
+) {
+    let mut pos = 0;
+    for para in paragraphs {
+        let read_only = para.table.is_some();
+        for run in &mut para.runs {
+            let len = run.text.len();
+            let (from, to) = (start.clamp(pos, pos + len), end.clamp(pos, pos + len));
+            if from < to && !read_only {
+                let range = from - pos..to - pos;
+                let new = f(&run.text[range.clone()]);
+                if new != run.text[range.clone()] {
+                    run.text.replace_range(range, &new);
+                    para.unsupported_xml = None;
+                }
+            }
+            pos += len;
+        }
+        pos += 1; // the '\n'
+        if pos > end {
+            break;
+        }
+    }
+}
+
+/// Runs covering `[start, end)`. Crossed newlines are emitted as `"
+/// "` runs: `rich_clipboard::decode` needs run lengths to sum to the text length.
 pub fn runs_in_range(paragraphs: &[Paragraph], start: usize, end: usize) -> Vec<Run> {
     let mut out = Vec::new();
     let mut cumulative = 0usize;
@@ -714,19 +630,8 @@ pub fn runs_in_range(paragraphs: &[Paragraph], start: usize, end: usize) -> Vec<
     out
 }
 
-/// The `(heading, alignment)` of every paragraph byte range `[start, end)`
-/// overlaps, in document order — the paragraph-level half of a copy, paired
-/// with `runs_in_range`'s run-level half. Runs alone cannot express a card
-/// style: Pocket/Hat/Block/Tag are run-level bold/size/box *plus* these two
-/// paragraph fields (`AppState::apply_card_style`).
-///
-/// A range ending exactly on a paragraph boundary — any selection that
-/// swallowed a trailing `'\n'`, and every vim linewise range — deliberately
-/// does *not* pull in the paragraph after it: none of that paragraph was
-/// copied. So the result is one entry per copied paragraph, which is one
-/// *fewer* than the pasted text spans in exactly that case. See
-/// `apply_pasted_paragraph_attrs`, which treats it as a prefix for this
-/// reason.
+/// `(heading, alignment)` per copied paragraph. A range ending on a paragraph boundary does not
+/// include the next one.
 pub fn paragraph_attrs_in_range(
     paragraphs: &[Paragraph],
     start: usize,
@@ -749,9 +654,7 @@ pub fn is_blank_document(paragraphs: &[Paragraph]) -> bool {
     matches!(paragraphs, [p] if p.runs.iter().all(|r| r.text.is_empty()))
 }
 
-/// Paragraph index a paste or insert at byte `offset` should target: the
-/// offset's own paragraph when it sits at that paragraph's start, otherwise
-/// the one after it. Empty slice gives 0.
+/// Paragraph a paste at `offset` targets: its own if at the paragraph start, else the one after.
 pub fn insert_index_for_offset(paragraphs: &[Paragraph], offset: usize) -> usize {
     if paragraphs.is_empty() {
         return 0;
@@ -769,9 +672,8 @@ pub fn insert_index_for_offset(paragraphs: &[Paragraph], offset: usize) -> usize
     }
 }
 
-/// The paragraphs that byte range `[start, end)` covers, formatting kept.
-/// A range inside one paragraph yields one default-styled paragraph, so
-/// selecting words of a tag does not copy the tag's style.
+/// A range inside one paragraph yields default style, so copying words of a tag doesn't copy the
+/// tag style.
 pub fn paragraphs_in_range(paragraphs: &[Paragraph], start: usize, end: usize) -> Vec<Paragraph> {
     let mut groups: Vec<Vec<Run>> = vec![vec![]];
     for run in runs_in_range(paragraphs, start, end) {
@@ -806,31 +708,8 @@ pub fn paragraphs_in_range(paragraphs: &[Paragraph], start: usize, end: usize) -
         .collect()
 }
 
-/// Restores paragraph-level formatting over the `spanned` paragraphs a paste
-/// just wrote, starting at `first_para`.
-///
-/// Needed because the insertion itself goes through `split_paragraph_at`,
-/// which is written for pressing Enter: it deliberately gives the new
-/// paragraph `heading: 0` and default alignment, matching how Word reverts to
-/// body style after Enter inside a heading. Correct for typing, wrong for
-/// paste — it flattens every card style the paste crosses. Rather than teach
-/// that primitive about paste (it is shared with the typing path), the copied
-/// attributes are re-applied over the affected paragraphs afterwards.
-///
-/// `attrs` describes a *prefix* of those paragraphs, not necessarily all of
-/// them (see `paragraph_attrs_in_range`). Requiring an exact match instead is
-/// what silently dropped heading and alignment for the commonest copy there
-/// is: any selection — a drag, Shift+Down, or a vim linewise yank — that
-/// swallowed the trailing newline carries one fewer entry than the text
-/// spans, so the guard never fired and every card style pasted back as body
-/// text.
-///
-/// The paragraph left over past that prefix is the destination line's own
-/// tail, carved off by that same `split_paragraph_at`; `dest_attrs` (read
-/// *before* the insert) gives it back what the line had, so pasting above an
-/// existing card no longer strips it. `None` when the paste appended a line
-/// rather than splitting one — a fresh blank line must not inherit the
-/// previous line's card style.
+/// Re-applies copied paragraph attributes, which `split_paragraph_at` resets. `attrs` may be a
+/// prefix (trailing newline copied); the leftover tail gets `dest_attrs`.
 pub fn apply_pasted_paragraph_attrs(
     paragraphs: &mut [Paragraph],
     first_para: usize,
@@ -854,15 +733,7 @@ pub fn apply_pasted_paragraph_attrs(
     }
 }
 
-/// Everything a `Run` carries *except* its text — the thing "same formatting"
-/// compares. Built by blanking the text on a clone rather than by listing the
-/// fields, so a new `Run` field is automatically part of the comparison
-/// instead of being silently ignored until someone notices.
-///
-/// `whitespace_preserve` is blanked too: it's an XML serialisation detail
-/// derived from the text itself (`xml:space="preserve"`), not formatting the
-/// user ever chose, and leaving it in would split otherwise-identical runs
-/// apart purely over leading/trailing spaces.
+/// Built by blanking the text, so new `Run` fields are compared automatically.
 fn format_key(run: &Run) -> Run {
     Run {
         text: String::new(),
@@ -871,14 +742,7 @@ fn format_key(run: &Run) -> Run {
     }
 }
 
-/// Byte ranges, in document order, of every run whose formatting matches
-/// `target`'s — the document-wide search behind "Select similar formatting".
-///
-/// Ranges that touch are merged, so a paragraph split into three adjacent
-/// same-format runs (which happens constantly after editing) comes back as
-/// one range rather than three. Paragraph-separating `'\n'` bytes are never
-/// included: they belong to no run, so a match either side of one stays two
-/// ranges and the newline itself is left unselected.
+/// Ranges of runs formatted like `target`, touching ones merged; newlines are never included.
 pub fn ranges_matching_format(paragraphs: &[Paragraph], target: &Run) -> Vec<(usize, usize)> {
     let key = format_key(target);
     let mut out: Vec<(usize, usize)> = Vec::new();
@@ -908,12 +772,6 @@ pub(crate) fn split_run_at_position(
     run_idx: usize,
     byte_offset: usize,
 ) {
-    /*
-     * Splits `paragraphs[para_idx].runs[run_idx]` into two runs (same
-     * formatting, just the text divided) at `byte_offset` — unless
-     * `byte_offset` already sits at a natural run boundary (0 or the run's
-     * full length), in which case there's nothing to split.
-     */
     let run = &paragraphs[para_idx].runs[run_idx];
     if byte_offset == 0 || byte_offset >= run.text.len() {
         return;
@@ -927,16 +785,7 @@ pub(crate) fn split_run_at_position(
         .splice(run_idx..=run_idx, [head, tail]);
 }
 
-/// True if every run overlapping `[start, end)` is already in the "on"
-/// state `op` would set (bug fix: toolbar buttons should toggle off when
-/// re-clicked on already-formatted text, matching Word's own toolbar
-/// behavior, rather than always re-applying). An empty range, or an
-/// untogglable op (`FontSize`/`FontFamily`/`Color`/`ClearAll`), is never
-/// considered active. Runs entirely outside `[start, end)` are ignored, so
-/// this reads the range's current state without mutating or splitting
-/// anything (unlike `apply_formatting`).
-/// Applies paragraph-level alignment to all paragraphs that overlap `[start, end)`,
-/// or to the single paragraph containing the cursor when start == end.
+/// Whether every run in `[start, end)` already has `op` on, so buttons can toggle it off.
 pub fn apply_paragraph_alignment(
     paragraphs: &mut [Paragraph],
     start: usize,
@@ -960,15 +809,7 @@ pub fn apply_paragraph_alignment(
     }
 }
 
-/// Resets the paragraph-level `heading`/`alignment` fields (set by
-/// `apply_card_style` for Pocket/Hat/Block/Tag) on every paragraph that
-/// overlaps `[start, end)`, or just the paragraph at `start` when
-/// `start == end`. `apply_formatting`/`apply_format_op` only ever mutate
-/// run-level fields (bold/size/box/etc.), so `FormatOp::ClearAll` needs this
-/// on top of that call at every call site — shared here (same span-walking
-/// shape as `apply_paragraph_alignment` above) so `apply_formatting_to_line`
-/// and `apply_formatting_to_selection` both call one choke point instead of
-/// each re-deriving it.
+/// `ClearAll` must also reset paragraph-level heading/alignment; all callers share this.
 pub fn reset_card_style_in_range(paragraphs: &mut [Paragraph], start: usize, end: usize) {
     if start > end {
         return;
@@ -1006,7 +847,7 @@ pub fn is_uniformly_active(
             cumulative = run_end;
             let overlap_start = run_start.max(start);
             let overlap_end = run_end.min(end);
-            if overlap_start >= overlap_end {
+            if overlap_start >= overlap_end || para.table.is_some() {
                 continue;
             }
             touched_any = true;
@@ -1030,9 +871,7 @@ pub fn is_uniformly_active(
     touched_any
 }
 
-/// The "turn it back off" counterpart to an "on" `FormatOp`, used once
-/// `is_uniformly_active` confirms the whole selection is already in that
-/// state. Only meaningful for the four togglable ops above.
+/// Inverse of a togglable op.
 pub fn toggled_off(op: &FormatOp) -> FormatOp {
     match op {
         FormatOp::Bold(_) => FormatOp::Bold(false),
@@ -1076,9 +915,7 @@ pub(crate) fn apply_format_op(run: &mut Run, op: &FormatOp) {
             run.size = *default_size;
             run.font = None;
             run.color = None;
-            // Clearing formatting clears what the run *was*, not just how it
-            // looked — otherwise a cleared line still answers to "is this a
-            // Cite?" while looking like body text.
+            // Also drop the semantic style, or a cleared line still counts as a Cite.
             run.style = None;
             run.box_format = false;
             run.emphasis = false;
@@ -1123,9 +960,7 @@ pub fn backspace_boundary(paragraphs: &[Paragraph], para: usize) -> BoundaryActi
     }
 }
 
-/// Delete at the end of paragraph `para`: merges only with a next line of the
-/// same structural kind (same heading level, or both analytic/both body); an
-/// empty body line on either side is removed instead.
+/// Delete at paragraph end merges only same-kind lines; an empty body line is removed instead.
 pub fn delete_boundary(paragraphs: &[Paragraph], para: usize) -> BoundaryAction {
     let empty_body = |q: &Paragraph| {
         q.heading == 0 && !is_structural(q) && q.runs.iter().all(|r| r.text.is_empty())
@@ -1202,17 +1037,12 @@ pub fn number_tags(p: &mut [Paragraph]) {
     }
 }
 
-/// Strips a leading `1.`, `(2)`, `3:` or `4-` (and the spaces after it) from
-/// each tag: 1-3 digits, one of `.):-`, then whitespace. The space requirement
-/// keeps `2008-2009 recession` and `12.5% rise` intact. This deliberately
-/// differs from Verbatim's DeNumberTags, which would strip them.
-// ponytail: reads the first run only; a number split across runs is missed. Match across runs if that shows up.
+/// Strips `1.`, `(2)`, `3:`, `4-` numbering; the required space keeps `2008-2009` and `12.5%`.
+/// Deliberately unlike Verbatim's DeNumberTags.
 pub fn denumber_tags(p: &mut [Paragraph]) {
     for para in p.iter_mut().filter(|q| q.heading == 4) {
-        let Some(run) = para.runs.first_mut() else {
-            continue;
-        };
-        let body = run.text.strip_prefix('(').unwrap_or(&run.text);
+        let text = plain(para);
+        let body = text.strip_prefix('(').unwrap_or(&text);
         let digits = body.bytes().take_while(u8::is_ascii_digit).count();
         let Some(tail) = body[digits..].strip_prefix(['.', ')', ':', '-']) else {
             continue;
@@ -1220,8 +1050,13 @@ pub fn denumber_tags(p: &mut [Paragraph]) {
         if !(1..=3).contains(&digits) || !tail.starts_with(char::is_whitespace) {
             continue;
         }
-        let keep = tail.trim_start().len();
-        run.text.drain(..run.text.len() - keep);
+        // The number may be split across runs.
+        let mut strip = text.len() - tail.trim_start().len();
+        for run in &mut para.runs {
+            let n = strip.min(run.text.len());
+            run.text.drain(..n);
+            strip -= n;
+        }
         para.unsupported_xml = None;
     }
 }
@@ -1263,9 +1098,7 @@ pub fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
     }
 }
 
-/// Sorts the sections at the level of the first heading in `first..=last`
-/// by heading text, carrying their children. Sections outside that level
-/// stay put. Returns whether the order changed.
+/// Sorts sibling sections (with children) by heading text.
 pub fn alphabetize_sections(p: &mut Vec<Paragraph>, first: usize, last: usize) -> bool {
     let end = (last + 1).min(p.len());
     let Some((start, level)) = (first.min(end)..end)
@@ -1317,9 +1150,7 @@ pub fn card_numbers(p: &[Paragraph]) -> Vec<Option<u32>> {
         .collect()
 }
 
-/// Section ranges for the given heading indices (non-headings skipped),
-/// sorted, with overlapping ranges merged (touching siblings stay separate,
-/// so adjacent sections can still swap slots).
+/// Sorted section ranges; overlaps merged, touching siblings kept separate.
 pub fn merged_section_ranges(p: &[Paragraph], headings: &[usize]) -> Vec<std::ops::Range<usize>> {
     let mut ranges: Vec<std::ops::Range<usize>> = headings
         .iter()
@@ -1336,9 +1167,7 @@ pub fn merged_section_ranges(p: &[Paragraph], headings: &[usize]) -> Vec<std::op
     out
 }
 
-/// Sorts the sections of `merged_section_ranges(p, headings)` by heading text
-/// (stable) into the same slots. Returns false if there are fewer than 2
-/// sections, their levels differ, or the order is unchanged.
+/// Stable sort into the same slots; false if <2 sections, mixed levels or unchanged.
 pub fn alphabetize_selected(p: &mut Vec<Paragraph>, headings: &[usize]) -> bool {
     let ranges = merged_section_ranges(p, headings);
     if ranges.len() < 2 {
@@ -1536,7 +1365,7 @@ mod tests {
             runs,
             heading: 0,
             alignment: Alignment::default(),
-            unsupported_xml: None,
+            ..Default::default()
         }
     }
 
@@ -1687,6 +1516,7 @@ mod tests {
         item.list = Some(ListItem {
             kind: ListKind::BulletSolid,
             level: 0,
+            marker: None,
         });
         let mut paragraphs = vec![item];
         sync_insert_char(&mut paragraphs, 2, '\n'); // splits "he" | "llo"
@@ -1695,14 +1525,16 @@ mod tests {
             paragraphs[0].list,
             Some(ListItem {
                 kind: ListKind::BulletSolid,
-                level: 0
+                level: 0,
+                marker: None
             })
         );
         assert_eq!(
             paragraphs[1].list,
             Some(ListItem {
                 kind: ListKind::BulletSolid,
-                level: 0
+                level: 0,
+                marker: None
             })
         );
     }
@@ -1713,6 +1545,7 @@ mod tests {
         item.list = Some(ListItem {
             kind: ListKind::NumberDecimalDot,
             level: 0,
+            marker: None,
         });
         let mut paragraphs = vec![item];
         sync_insert_char(&mut paragraphs, 5, '\n'); // cursor at end of "hello"
@@ -1721,7 +1554,8 @@ mod tests {
             paragraphs[1].list,
             Some(ListItem {
                 kind: ListKind::NumberDecimalDot,
-                level: 0
+                level: 0,
+                marker: None
             })
         );
     }
@@ -1732,6 +1566,7 @@ mod tests {
         item.list = Some(ListItem {
             kind: ListKind::BulletSolid,
             level: 0,
+            marker: None,
         });
         let mut paragraphs = vec![item];
         sync_insert_char(&mut paragraphs, 0, '\n');
@@ -1741,13 +1576,11 @@ mod tests {
 
     #[test]
     fn test_insert_newline_at_start_of_nonempty_list_item_still_continues_the_list() {
-        // Cursor right after the marker but text exists later in the line
-        // ("|hello", not "hello|" or empty) — still counts as "a character
-        // follows the marker" on the pre-split line as a whole.
         let mut item = para(vec![run("hello")]);
         item.list = Some(ListItem {
             kind: ListKind::BulletSolid,
             level: 0,
+            marker: None,
         });
         let mut paragraphs = vec![item];
         sync_insert_char(&mut paragraphs, 0, '\n');
@@ -1756,7 +1589,8 @@ mod tests {
             paragraphs[1].list,
             Some(ListItem {
                 kind: ListKind::BulletSolid,
-                level: 0
+                level: 0,
+                marker: None
             })
         );
         assert_eq!(paragraphs[1].runs[0].text, "hello");
@@ -1764,9 +1598,6 @@ mod tests {
 
     #[test]
     fn test_insert_newline_at_end_of_heading_line_resets_new_paragraph_to_plain() {
-        // A Pocket-styled line (heading 1, bold, sized, boxed, centered) —
-        // pressing Enter at its end should start a plain body-text line,
-        // not continue looking like a Pocket.
         let heading_line = Paragraph {
             list: None,
             runs: vec![Run {
@@ -1778,7 +1609,7 @@ mod tests {
             }],
             heading: 1,
             alignment: Alignment::Center,
-            unsupported_xml: None,
+            ..Default::default()
         };
         let mut paragraphs = vec![heading_line];
         sync_insert_char(&mut paragraphs, 5, '\n'); // cursor at end of "hello"
@@ -1810,7 +1641,7 @@ mod tests {
             }],
             heading: 2,
             alignment: Alignment::Center,
-            unsupported_xml: None,
+            ..Default::default()
         };
         let mut paragraphs = vec![heading_line];
         sync_insert_char(&mut paragraphs, 5, '\n'); // split after "hello"
@@ -1867,10 +1698,6 @@ mod tests {
     #[test]
     fn test_delete_spanning_multiple_runs_in_one_paragraph_removes_middle_run() {
         let mut paragraphs = vec![para(vec![run("foo"), run("bar"), run("baz")])];
-        // delete from middle of "foo" (offset 2) through middle of "baz" (offset 7)
-        // "foobarbaz": f-o-o-b-a-r-b-a-z indices 0..9; delete [2,7) = "obarb".
-        // The remaining "fo" and "az" pieces share identical (default,
-        // unformatted) styling, so they merge into one run.
         sync_delete_range(&mut paragraphs, 2, 7);
         assert_eq!(paragraphs[0].runs.len(), 1);
         assert_eq!(paragraphs[0].runs[0].text, "foaz");
@@ -1892,6 +1719,7 @@ mod tests {
         start.list = Some(ListItem {
             kind: ListKind::BulletSolid,
             level: 0,
+            marker: None,
         });
         let mut paragraphs = vec![start, para(vec![run("")])];
         // content = "item\n"; delete the newline (byte offset 4..5) to merge.
@@ -1901,7 +1729,8 @@ mod tests {
             paragraphs[0].list,
             Some(ListItem {
                 kind: ListKind::BulletSolid,
-                level: 0
+                level: 0,
+                marker: None
             })
         );
     }
@@ -1912,6 +1741,7 @@ mod tests {
         start.list = Some(ListItem {
             kind: ListKind::NumberDecimalDot,
             level: 0,
+            marker: None,
         });
         let mut paragraphs = vec![start, para(vec![run("")])];
         // content = "x\n"; delete everything (both chars) so the merge result is empty.
@@ -1936,9 +1766,6 @@ mod tests {
             para(vec![run("two")]),
             para(vec![run("three")]),
         ];
-        // content = "one\ntwo\nthree"; delete [3, 8) = "\ntwo\n" exactly —
-        // both separating newlines are consumed, so "one" and "three" end
-        // up on the very same (now single) paragraph, not just adjacent ones.
         sync_delete_range(&mut paragraphs, 3, 8);
         assert_eq!(paragraphs.len(), 1);
         assert_eq!(paragraphs[0].runs[0].text, "onethree");
@@ -2262,9 +2089,6 @@ mod tests {
             5,
             &FormatOp::Highlight(Some("yellow".into()))
         ));
-        // Same range is highlighted, but a *different* color — clicking the
-        // green button on yellow-highlighted text should apply green, not
-        // toggle it off.
         assert!(!is_uniformly_active(
             &paragraphs,
             0,
@@ -2397,11 +2221,6 @@ mod tests {
                 ..Run::default()
             }]),
         ];
-        // "hello \nworld" — select "lo \nwo" (indices 3..9), which crosses
-        // the paragraph-separating '\n' at index 6 — it must come back as
-        // its own unformatted run so the returned runs' lengths sum to 6
-        // (the full "lo \nwo"), matching what copy_selection's plain text
-        // actually contains.
         let result = runs_in_range(&paragraphs, 3, 9);
         assert_eq!(result.len(), 3);
         assert_eq!(result[0].text, "lo ");
@@ -2433,9 +2252,6 @@ mod tests {
 
     #[test]
     fn test_runs_in_range_selection_stopping_exactly_at_paragraph_end_excludes_newline() {
-        // end is exclusive and lands exactly on the paragraph boundary (not
-        // past it) — the '\n' byte itself is [end, end+1) here, so it must
-        // NOT be included.
         let paragraphs = vec![para(vec![run("hello")]), para(vec![run("world")])];
         let result = runs_in_range(&paragraphs, 0, 5); // "hello", stops before '\n'
         assert_eq!(result.len(), 1);
@@ -2528,9 +2344,6 @@ mod tests {
         assert_eq!(ranges, vec![(0, 3), (15, 19)]);
     }
 
-    /// Adjacent same-format runs (which editing produces constantly) come back
-    /// as one range, but a paragraph break in between keeps them separate —
-    /// the separating '\n' belongs to no run and must stay unselected.
     #[test]
     fn test_ranges_matching_format_merges_neighbours_but_not_across_paragraphs() {
         let paragraphs = vec![para(vec![run("ab"), run("cd")]), para(vec![run("ef")])];
@@ -2564,9 +2377,6 @@ mod tests {
 
     #[test]
     fn test_sync_insert_str_with_runs_matches_plain_insert_when_runs_is_empty() {
-        // No runs supplied (e.g. decode() produced an empty Vec) should
-        // behave exactly like the plain sync_insert_str, inheriting the
-        // surrounding run's formatting rather than inserting nothing.
         let mut plain = vec![para(vec![Run {
             text: "hi".into(),
             bold: true,
@@ -2636,9 +2446,6 @@ mod tests {
         assert_eq!(moved.to, 4);
     }
 
-    /// A section is the heading plus everything up to the next heading of
-    /// equal *or higher* rank — so Tag 2's ends at Block B, and Block A's
-    /// carries its Tags with it.
     #[test]
     fn move_section_carries_nested_headings_and_stops_at_a_higher_one() {
         let mut p = sample();
@@ -2882,6 +2689,15 @@ mod tests {
             denumber_tags(&mut p);
             assert_eq!(texts(&p)[0], want, "input {input:?}");
         }
+    }
+
+    #[test]
+    fn denumber_strips_a_number_split_across_runs() {
+        let mut t = para(vec![run("1"), run("2. "), run("Tag")]);
+        t.heading = 4;
+        let mut p = vec![t];
+        denumber_tags(&mut p);
+        assert_eq!(plain(&p[0]), "Tag");
     }
 
     #[test]

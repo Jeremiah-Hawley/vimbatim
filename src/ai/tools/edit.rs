@@ -96,9 +96,7 @@ impl AiTool for InsertParagraphs {
         Ok(format!("Inserted paragraphs {}-{}.", n + 1, n + count))
     }
 }
-/// What the app's own copy and paste carries (`rich_clipboard`): run
-/// formatting, heading level and alignment. Pictures, note references, list
-/// markers and unmodelled XML belong to the source file and stay behind.
+/// Same fields as `rich_clipboard`; pictures, note refs, list markers and raw XML stay behind.
 fn copied(source: &[Paragraph]) -> Vec<Paragraph> {
     let mut out: Vec<Paragraph> = source
         .iter()

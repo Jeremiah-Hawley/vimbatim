@@ -1,19 +1,5 @@
-/*
- * The vim-mode keybind layer (checklist: Settings -> Vim Mode) — lets a user
- * bind a `KeybindAction` (the same action list `keybinds.rs`'s Ctrl+key
- * system uses) to a raw vim-Normal-mode keystroke sequence, e.g. "zs" for
- * Save. Kept in its own file rather than folded into `keybinds.rs`: that
- * file's own doc comment states vim's modal command language is
- * deliberately NOT part of the Ctrl+key system, and this feature — while it
- * reuses `KeybindAction` — is exactly that command language.
- *
- * A sequence is stored as the literal characters typed (case *is*
- * significant: "S" means shift+s, not "s"). Only the first character of a
- * sequence is ever checked against vim's own reserved keyspace
- * (`state::is_vim_reserved_normal_key`) — every key after the first is
- * consumed by the caller's own sequence buffer before it could ever reach
- * vim's native dispatcher, so it's free to be anything.
- */
+// User-defined vim Normal-mode sequences bound to `KeybindAction`s. Case is significant; only the
+// first key must avoid vim's own keys.
 
 use std::collections::HashMap;
 use std::fs;
@@ -35,39 +21,17 @@ pub enum VimLookup {
     None,
 }
 
-/// A sequence -> action map, the inverse of how `Keybinds` is keyed
-/// (action -> combos) — sequence uniqueness/prefix-safety is what needs
-/// checking on every capture, so sequence is the natural map key here.
+/// Keyed by sequence, since uniqueness and prefixes are what get checked.
 #[derive(Clone, Debug, Default)]
 pub struct VimKeybinds {
     bindings: HashMap<String, KeybindAction>,
 }
 
-/// Real vim's `zz`/`zt`/`zb` (center/scroll-to-top/scroll-to-bottom the
-/// viewport on the cursor's line) — implemented natively in
-/// `text_editor.rs` (needs live scroll-handle geometry `AppState` doesn't
-/// have, same reason `j`/`k`/`H`/`M`/`L` are special-cased there) rather
-/// than through this sequence -> action table, since they aren't
-/// `KeybindAction`s at all. Not stored in `bindings`, but still claimed:
-/// `find_native_vim_conflict` blocks a new capture from colliding with one,
-/// the same way `find_overlap_conflict` blocks colliding with a bound
-/// sequence.
+/// Handled natively by the view (needs scroll geometry), but reserved here against capture.
 pub const NATIVE_VIM_SEQUENCES: &[&str] = &["zz", "zt", "zb"];
 
 impl VimKeybinds {
-    /// The z-leader default table: every default lives under `z` (confirmed
-    /// unclaimed by vim's own Normal-mode dispatch — see
-    /// `is_vim_reserved_normal_key`'s doc comment). `Undo`/`Redo` are
-    /// deliberately absent — real vim's `u`/`Ctrl+r` already cover them
-    /// natively (`state.rs`'s `handle_vim_normal_key`,
-    /// `text_editor.rs`'s `process_key_ctrl_combo`), and giving them a
-    /// second binding here would be exactly the duplication this feature
-    /// was asked to avoid. Also absent, for lack of a clean mnemonic or
-    /// because they're already single-keypress-reachable: `ToggleSettings`,
-    /// `SelectSimilarFormatting`, `Shrink`, `PasteSmart`, the seven Card
-    /// Styles (already on F-key defaults), and `AutoCite` (already
-    /// on Ctrl+F8). All of
-    /// these remain fully capturable manually through the Settings UI.
+    /// Defaults live under `z`; Undo/Redo are left to vim's `u` and Ctrl+r.
     pub fn defaults() -> VimKeybinds {
         use KeybindAction::*;
         let table: &[(KeybindAction, &str)] = &[
@@ -78,10 +42,6 @@ impl VimKeybinds {
             (SaveAs, "zS"),
             (Find, "zf"),
             (FindReplace, "zr"),
-            // Not "zb"/"zt" — those are now real vim (`text_editor.rs`'s
-            // native zz/zt/zb scroll-to-center/top/bottom, see
-            // NATIVE_VIM_SEQUENCES below), so ToggleSidebar/DeleteTags moved
-            // here instead of losing their default binding outright.
             (ToggleSidebar, "ze"),
             (ZoomIn, "z="),
             (ZoomOut, "z-"),
@@ -105,6 +65,7 @@ impl VimKeybinds {
             (Wikifi, "zw"),
             // "m" for menu — `zp`/`zP` are already Paste/PasteWithoutFormatting.
             (CommandPalette, "zm"),
+            (InsertBlock, "zI"),
         ];
         let bindings = table
             .iter()
@@ -113,9 +74,7 @@ impl VimKeybinds {
         VimKeybinds { bindings }
     }
 
-    /// Every sequence bound to `action`, alphabetically — a stable order,
-    /// not map-iteration order, so the settings UI and `save_to`'s written
-    /// file don't jitter between runs with the same bindings.
+    /// Sorted for stable output.
     pub fn get_all(&self, action: KeybindAction) -> Vec<String> {
         let mut seqs: Vec<String> = self
             .bindings
@@ -151,15 +110,7 @@ impl VimKeybinds {
         VimLookup::None
     }
 
-    /// Capture-time hard-block rule 2 (rule 1 is `is_reserved_first_key`
-    /// below): does `candidate` collide with an already-bound sequence,
-    /// either as an exact duplicate or as a prefix in either direction?
-    /// Either overlap would make at least one of the two sequences
-    /// permanently unreachable (whichever is the prefix always completes
-    /// first), so both directions are rejected, not just exact matches.
-    /// `exclude` is the sequence currently being re-captured, if any — the
-    /// same "don't conflict with yourself" exemption
-    /// `Keybinds::find_conflict` gives its own `(action, slot)` exclusion.
+    /// Duplicate or prefix overlap either way makes one sequence unreachable.
     pub fn find_overlap_conflict(
         &self,
         candidate: &str,
@@ -180,10 +131,7 @@ impl VimKeybinds {
         None
     }
 
-    /// Capture-time hard-block rule 3: does `candidate` collide with one of
-    /// `NATIVE_VIM_SEQUENCES`, either direction, same reasoning as
-    /// `find_overlap_conflict` (whichever is the shorter prefix always
-    /// completes first, permanently shadowing the other).
+    /// Same rule against the native sequences.
     pub fn find_native_vim_conflict(candidate: &str) -> Option<&'static str> {
         NATIVE_VIM_SEQUENCES
             .iter()
@@ -195,11 +143,7 @@ impl VimKeybinds {
             .copied()
     }
 
-    /// Capture-time hard-block rule 1: is `candidate`'s *first* character
-    /// already meaningful to vim's own Normal-mode dispatch? Only the first
-    /// character matters — everything after it is consumed by this
-    /// system's own sequence buffer before it could ever reach the native
-    /// dispatcher (see the module doc comment).
+    /// Only the first key must avoid vim's own.
     pub fn is_reserved_first_key(candidate: &str) -> bool {
         if let Some(check) = candidate.strip_prefix(':') {
             // Simple Ex aliases: an ASCII letter followed by letters/digits/_ .
@@ -210,7 +154,17 @@ impl VimKeybinds {
             }
             return matches!(
                 check,
-                "w" | "wa" | "q" | "q!" | "wq" | "x" | "tabnew" | "set vim" | "set novim" | "noh"
+                "w" | "wa"
+                    | "q"
+                    | "q!"
+                    | "wq"
+                    | "x"
+                    | "tabnew"
+                    | "set vim"
+                    | "set novim"
+                    | "noh"
+                    | "nohl"
+                    | "nohlsearch"
             ) || check.starts_with("e ")
                 || check.starts_with("%s");
         }
@@ -221,12 +175,7 @@ impl VimKeybinds {
         is_vim_reserved_normal_key(&key, shift, None)
     }
 
-    /// Loads `[VIM_KEYBINDS]` from `path`, falling back to `defaults()` for
-    /// any action whose namespaced key (`vim_<conf_key()>`) is absent —
-    /// same "missing means keep the default, present-but-empty means
-    /// deliberately cleared" contract `Keybinds::load` uses, and for the
-    /// same reason: an older settings.conf that predates this feature
-    /// should still get sensible bindings, not silently end up unbound.
+    /// A missing key keeps the default; an empty one means cleared.
     pub fn load(path: &Path) -> VimKeybinds {
         let mut vim_keybinds = VimKeybinds::defaults();
         let Ok(content) = fs::read_to_string(path) else {
@@ -254,16 +203,7 @@ impl VimKeybinds {
             };
             vim_keybinds.bindings.retain(|_, a| a != action);
             for raw in raws {
-                // Skips a saved sequence that now collides with vim's own
-                // zz/zt/zb (a settings.conf saved before that reservation
-                // existed can carry the old zb->ToggleSidebar/
-                // zt->DeleteTags defaults, e.g.). `text_editor.rs`'s native
-                // intercept would shadow it and it could never fire again
-                // anyway; dropping it here (rather than keeping a dead
-                // entry around) is what lets the settings UI correctly show
-                // "unbound" instead of a binding that silently does
-                // nothing, and lets the action fall back to its own new
-                // default sequence next time this action is (re)bound.
+                // Drop saved sequences now shadowed by native zz/zt/zb.
                 if !raw.is_empty()
                     && !VimKeybinds::is_reserved_first_key(raw)
                     && VimKeybinds::find_native_vim_conflict(raw).is_none()
@@ -275,15 +215,8 @@ impl VimKeybinds {
         vim_keybinds
     }
 
-    /// Rewrites only `[VIM_KEYBINDS]`, leaving everything else (including
-    /// `keybinds.rs`'s own `[KEYBINDS...]` sections) byte-for-byte
-    /// untouched — the same split-section discipline `Keybinds::save_to`
-    /// uses for its own part of the file. Namespaced `vim_<conf_key()>`
-    /// keys, not bare `conf_key()`: `Keybinds::load` is itself header-blind
-    /// (it flat-scans every line in the whole file for its own action
-    /// keys, regardless of which `[...]` section it's under) — a bare
-    /// `save=zs` line here would be silently picked up by `Keybinds::load`
-    /// too and replace whatever Ctrl+key combo Save actually has.
+    /// Rewrites only `[VIM_KEYBINDS]`. Keys are prefixed `vim_` because `Keybinds::load` ignores
+    /// section headers.
     pub fn save_to(&self, path: &Path) -> std::io::Result<()> {
         let existing = fs::read_to_string(path).unwrap_or_default();
         let preserved = extract_non_vim_keybind_sections(&existing);
@@ -296,10 +229,7 @@ impl VimKeybinds {
         for action in KeybindAction::all() {
             let seqs = self.get_all(*action);
             if seqs.is_empty() {
-                // Written even when empty, same reason `Keybinds::save_to`
-                // always writes a line per action: presence of the key at
-                // all is what lets `load` tell "deliberately cleared" apart
-                // from "predates this feature, keep the default."
+                // Written even when empty, to mean "cleared".
                 out.push_str(&format!("vim_{}=\n", action.conf_key()));
             } else {
                 for seq in seqs {
@@ -311,11 +241,7 @@ impl VimKeybinds {
     }
 }
 
-/// Splits a stored sequence character into what `is_vim_reserved_normal_key`
-/// expects: an uppercase letter is shift+lowercase; anything else (a
-/// lowercase letter, digit, or symbol) is itself with no shift, which is
-/// the only representation this app's default table ever needs (no default
-/// uses a shifted symbol).
+/// Uppercase means shift+lowercase.
 fn char_to_key_and_shift(c: char) -> (String, bool) {
     if c.is_ascii_uppercase() {
         (c.to_ascii_lowercase().to_string(), true)
@@ -324,11 +250,7 @@ fn char_to_key_and_shift(c: char) -> (String, bool) {
     }
 }
 
-/// The `[VIM_KEYBINDS]` counterpart of `keybinds.rs`'s own
-/// `extract_non_keybind_sections` — strips only that one section (so this
-/// module's own `save_to` doesn't duplicate it on every save), preserving
-/// every other section (including `Keybinds`' `[KEYBINDS...]` ones)
-/// verbatim.
+/// Strips only `[VIM_KEYBINDS]`.
 fn extract_non_vim_keybind_sections(content: &str) -> String {
     let mut out = String::new();
     let mut in_vim_keybinds_section = false;
@@ -355,11 +277,7 @@ mod tests {
 
     #[test]
     fn defaults_has_no_duplicate_sequences() {
-        // The literal source of truth for "does the default table collide
-        // with itself" — if two actions defaulted to the same sequence,
-        // the later one in the table would silently win, and `add`ing them
-        // to a `HashMap` would already have lost one during `defaults()`
-        // itself. Comparing action count to binding count catches that.
+        // Duplicate defaults would silently overwrite each other.
         let defaults = VimKeybinds::defaults();
         let action_count = KeybindAction::all()
             .iter()
@@ -372,14 +290,7 @@ mod tests {
         );
     }
 
-    /// Bug report: after the user added a custom vim keybind under the `z`
-    /// leader, real vim's `zz`/`zt`/`zb` "stopped working" — actually
-    /// `zt`/`zb` had never been real vim commands in this app at all, they
-    /// were this table's own defaults (DeleteTags/ToggleSidebar), and `zz`
-    /// was never bound to anything. Confirmed with the user they want real
-    /// vim scroll commands there. This locks in that the defaults table no
-    /// longer claims any of the three, freeing them for
-    /// `text_editor.rs`'s native intercept.
+    /// `zz`/`zt`/`zb` must stay free for native scrolling.
     #[test]
     fn defaults_no_longer_claim_native_vim_sequences() {
         let defaults = VimKeybinds::defaults();
@@ -480,20 +391,11 @@ mod tests {
         assert!(VimKeybinds::is_reserved_first_key("dx"));
         assert!(!VimKeybinds::is_reserved_first_key("z"));
         assert!(!VimKeybinds::is_reserved_first_key("zs"));
-        // Uppercase in the first slot means shift+key, per
-        // `char_to_key_and_shift` — "M" is reserved (H/M/L visual jump)
-        // even though lowercase "m" (marks, unimplemented) is free.
+        // "M" is reserved (H/M/L), "m" is free.
         assert!(VimKeybinds::is_reserved_first_key("M"));
         assert!(!VimKeybinds::is_reserved_first_key("m"));
     }
 
-    /// Bug report follow-up: a settings.conf saved before zz/zt/zb were
-    /// reserved (the exact shape of the reporter's own live config) has
-    /// `vim_sidebar=zb` on disk. Loading it must not hand back a
-    /// ToggleSidebar binding that `text_editor.rs`'s native intercept would
-    /// silently shadow forever — it should come back unbound (matching the
-    /// existing "explicitly cleared" contract), not silently rewritten to
-    /// the new default the user never chose.
     #[test]
     fn load_drops_a_saved_sequence_that_now_collides_with_a_native_vim_sequence() {
         let dir = std::env::temp_dir().join(format!(
@@ -534,9 +436,6 @@ mod tests {
             vec!["zs".to_string()]
         );
 
-        // The namespacing is what's actually under test: a bare `save=`
-        // line here would have been picked up by `Keybinds::load`'s own
-        // flat, header-blind scan and silently replaced Ctrl+S.
         let keybinds = crate::keybinds::Keybinds::load(&path);
         assert_eq!(
             keybinds.get(KeybindAction::Save).to_conf_string(),

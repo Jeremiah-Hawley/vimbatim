@@ -97,13 +97,7 @@ impl SettingsModal {
             }))
     }
 
-    /// The actions a keybind list shows for `category`.
-    ///
-    /// Shared by both the Ctrl-combo list and the Vim Keybinds list so the two
-    /// can't drift on what's visible. `CommandPalette` is hidden while its Toggle
-    /// Features switch is off — the same "only show it once the feature is on"
-    /// rule the Vim Keybinds section itself follows — so a disabled feature
-    /// doesn't leave a bindable-looking dead row behind.
+    /// Actions listed for a category, shared by both keybind lists; disabled features are hidden.
     pub(super) fn listed_actions(
         category: KeybindCategory,
         command_palette_enabled: bool,
@@ -171,10 +165,6 @@ impl SettingsModal {
                     .when(enabled, |d| {
                         d.bg(rgb(p.accent))
                             .border_color(rgb(p.accent_strong))
-                            // The accent is a saturated mid-tone in both
-                            // modes, so a fixed light label stays legible on
-                            // it — unlike `p.text`, which inverts with the
-                            // mode and would vanish on the light palette.
                             .text_color(rgb(0xffffff))
                     })
                     .when(!enabled, |d| {
@@ -285,13 +275,6 @@ impl SettingsModal {
                                                 .bg(rgb(hex))
                                                 .cursor_pointer()
                                                 .border_2()
-                                                // The selected swatch gets a ring
-                                                // in the page's own text color
-                                                // (so it reads on both light and
-                                                // dark); the rest get a border
-                                                // matching their own fill, which
-                                                // keeps every swatch the same
-                                                // size either way.
                                                 .border_color(rgb(if selected { p.text } else { hex }))
                                                 .on_mouse_down(MouseButton::Left, cx.listener(move |this, _ev, _window, cx| {
                                                     this.set_spellcheck_color(name, cx);
@@ -434,9 +417,6 @@ impl SettingsModal {
                         p,
                         cx.listener(|this, _ev, _window, cx| this.toggle_search_from_list(cx)),
                     ))
-                    // The list and its matching option are only meaningful
-                    // while the feature is on — same gating the spellcheck
-                    // colour row above uses.
                     .when(search_from_list_enabled, |d| {
                         d.child(self.render_word_list_box(WordListTarget::Search, p, cx)).child(self.toggle_row(
                             "search-list-whole-words-toggle",
@@ -485,9 +465,7 @@ impl SettingsModal {
                 cx.listener(|this, _ev, _window, cx| this.toggle_extract_undertag_quotes(cx)),
             ))
             .child(div().h(px(1.0)).bg(rgb(p.border_subtle)))
-            // ── Spreading rate ────────────────────────────────────────────
-            // Not a toggle, but it belongs with the other document-behaviour
-            // settings rather than under Appearance.
+            // ── Spreading rate ──
             .child(
                 div()
                     .flex()
@@ -871,9 +849,6 @@ impl SettingsModal {
             .child(label)
     }
 
-    /// A labelled checkbox. Used for the Emphasis trio, which are independent
-    /// rather than a pick-one — a squad's "emphasis" is whatever combination
-    /// they standardised on.
     fn checkbox(
         id: impl Into<ElementId>,
         label: &'static str,
@@ -1035,9 +1010,6 @@ impl SettingsModal {
                 .child(text)
         };
 
-        // One stepper row per card style. Built as a loop rather than five
-        // copy-pasted blocks: the only thing that varies is the label, the
-        // element ids, and which size it writes.
         let card_rows: [(
             &'static str,
             &'static str,
@@ -1290,10 +1262,7 @@ impl SettingsModal {
                                             .border_2()
                                             .border_color(rgb(if selected { p.text } else { hex }))
                                             .on_mouse_down(MouseButton::Left, cx.listener(move |this, _ev, _window, cx| {
-                                                // Re-clicking the current one
-                                                // clears it — there is no
-                                                // separate "none" swatch to
-                                                // find.
+                                                // Clicking the current one clears it.
                                                 let next = if selected { String::new() } else { pick.clone() };
                                                 this.state.update(cx, |s, cx| {
                                                     s.set_standardize_exception(&next);
@@ -1414,8 +1383,6 @@ impl SettingsModal {
             )
     }
 
-    /// The Appearance pane: theme picker, then the Theme Color / Mode pair.
-    /// Also what Theme Preview shows on its own.
     fn render_appearance(
         &self,
         current_theme: ThemeKind,
@@ -1572,9 +1539,6 @@ impl SettingsModal {
                                 }),
                             )),
                     )
-                    // The separating rule. Height is fixed rather than
-                    // stretched so it spans the label+buttons pair without
-                    // pinning the row's height.
                     .child(div().w(px(1.0)).h(px(44.0)).bg(rgb(p.border_subtle)))
                     .child(
                         div()
@@ -1676,10 +1640,8 @@ impl SettingsModal {
                         )
                     }),
             )
-            // ── Accessibility ─────────────────────────────────────────────
-            // ponytail: dyslexia fonts are already possible through Add Font,
-            // and screen readers depend on GPUI accessibility support. Neither
-            // is built here.
+            // ── Accessibility ── ponytail: dyslexia fonts work via Add Font; screen readers need
+            // GPUI accessibility support.
             .child({
                 let (reduce_motion, max_width) = {
                     let prefs = self.state.read(cx).preferences();
@@ -1775,10 +1737,6 @@ impl SettingsModal {
             }))
     }
 
-    /// Settings -> Fonts: lists every font imported via `font_import.rs`
-    /// (each previewed in its own face) with a remove button per entry, plus
-    /// an "Add Font" button that opens the same `font_import_modal.rs`
-    /// popup the Font Family dropdown's "+ Add Font" row does.
     fn render_fonts(&self, p: crate::theme::Palette, cx: &mut Context<Self>) -> impl IntoElement {
         let names = crate::text_editor::imported_font_names();
         div()
@@ -1862,30 +1820,7 @@ impl SettingsModal {
 
 impl Render for SettingsModal {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        /*
-         * Renders a semi-transparent full-screen backdrop with a centred dialog
-         * panel on top.
-         *
-         * Layout:
-         *   • Full-screen dimmed backdrop — clicking it closes the modal
-         *   • Centred panel containing:
-         *       – Title bar with "Settings" heading and a × close button
-         *       – A content row: the section sidebar on the left, the selected
-         *         section's pane on the right (see `SettingsSection`)
-         *       – Reset to Defaults / Close button row
-         *
-         * Every color comes from the active theme's `Palette`. It used to be
-         * hardcoded VS-Code-dark hex with a `theme_preview ? palette : hex`
-         * split, which meant the modal stayed dark-on-dark in light mode —
-         * unreadable — unless you happened to be in Theme Preview. The flag
-         * now controls layout only (narrower panel, no backdrop dim, no
-         * sidebar or keybind list), never color.
-         *
-         * The panel tracks its own focus handle and listens for key-down
-         * events so `start_capture` can claim focus and `handle_capture_key`
-         * receives the very next keystroke, regardless of which button was
-         * clicked to arm capture.
-         */
+        // The settings dialog. `theme_preview` changes layout only, never color.
         let vim_enabled = self.state.read(cx).global_vim().vim_enabled;
         let spellcheck_enabled = self.state.read(cx).preferences().spellcheck_enabled;
         let spellcheck_color = self
@@ -1917,9 +1852,6 @@ impl Render for SettingsModal {
             .standardize_highlight_exception
             .clone();
         let analytic_color = self.state.read(cx).preferences().analytic_color.clone();
-        // The same colors the HL Color dropdown offers — built-ins plus
-        // whatever the user has saved — so the exception can name any highlight
-        // actually reachable in the document.
         let custom_highlights: Vec<u32> = self
             .state
             .read(cx)
@@ -1983,18 +1915,13 @@ impl Render for SettingsModal {
                     this.close(window, cx);
                 }),
             )
-            // Stops wheel events over the modal (including its padding, not
-            // just the inner scrollable list) from bubbling to the document
-            // editor underneath.
+            // Keep wheel events from scrolling the editor underneath.
             .on_scroll_wheel(|_ev, _window, cx| cx.stop_propagation())
             .child(
                 div()
                     .id("settings-panel")
                     .track_focus(&self.focus_handle)
                     .on_key_down(cx.listener(Self::handle_capture_key))
-                    // Wide enough for the sidebar plus a keybind row's
-                    // label/combo/Change trio without the combo chip
-                    // wrapping.
                     .w(px(if theme_preview { 380.0 } else { 860.0 }))
                     .h(px(if theme_preview { 420.0 } else { 620.0 }))
                     .bg(rgb(p.chrome))
@@ -2004,14 +1931,8 @@ impl Render for SettingsModal {
                     .shadow_lg()
                     .flex()
                     .flex_col()
-                    // Stops the mouse-down from bubbling up to the backdrop's
-                    // close handler above. A plain no-op handler here does
-                    // NOT do this by itself — GPUI mouse events keep bubbling
-                    // through every ancestor's on_mouse_down unless one of
-                    // them explicitly calls stop_propagation, exactly like
-                    // keyboard dispatch. Without this, every click anywhere
-                    // in the panel (Change buttons, category headers, the
-                    // vim toggle, Reset) closed the modal.
+                    // stop_propagation is required, or clicks inside the panel reach the backdrop
+                    // and close it.
                     .on_mouse_down(MouseButton::Left, |_ev, _window, cx| cx.stop_propagation())
                     // ── Title bar ────────────────────────────────────────────
                     .child(
@@ -2119,8 +2040,6 @@ impl Render for SettingsModal {
                                     .when_some(search.as_deref(), |d, q| {
                                         d.child(self.render_search_results(q, p, cx))
                                     })
-                                    // Theme Preview is Appearance-only, with
-                                    // no sidebar to choose anything else.
                                     .when(
                                         theme_preview
                                             || (show && section == SettingsSection::Appearance),
@@ -2228,9 +2147,6 @@ impl Render for SettingsModal {
                                 .py(px(12.0))
                                 .border_t_1()
                                 .border_color(rgb(p.border_subtle))
-                                // closed_beta_plan.md §3: always-visible build
-                                // string so a tester reporting a bug can read
-                                // off exactly what build they're on.
                                 .child(
                                     div()
                                         .text_xs()
@@ -2275,11 +2191,6 @@ impl Render for SettingsModal {
                                                 .rounded(px(4.0))
                                                 .cursor_pointer()
                                                 .text_sm()
-                                                // Fixed light label: the accent
-                                                // is a saturated mid-tone in
-                                                // both modes, while `p.text`
-                                                // inverts and would disappear
-                                                // on it in light mode.
                                                 .text_color(rgb(0xffffff))
                                                 .hover(move |s| s.bg(rgb(p.accent_strong)))
                                                 .on_click(cx.listener(|this, _ev, window, cx| {

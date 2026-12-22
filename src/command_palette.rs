@@ -1,13 +1,4 @@
-/*
- * The command palette (checklist: Settings -> Command Palette): a small text
- * box under the ribbon that fuzzy-searches every command in Vimbatim and runs
- * the top one on Enter, or whichever row is clicked.
- *
- * This file holds both halves because they belong together: the registry is a
- * static table with no `AppState` coupling of its own, so putting it in
- * `state.rs` (which is deliberately gpui-free but is also 16k lines about
- * document state) would separate it from the only thing that reads it.
- */
+// Command palette: registry and view, fuzzy-searching every command.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -21,17 +12,7 @@ use crate::keybinds::{action_for, KeybindAction};
 use crate::state::{AppState, SidebarMode};
 use crate::theme::{radius, space};
 
-/// How a palette entry actually runs.
-///
-/// Three variants rather than one boxed closure because they need genuinely
-/// different things at call time: a `KeybindAction` goes through GPUI's
-/// dispatch (and can display its current key combo), a URL needs `App`, and
-/// everything else is a plain function of `&mut AppState`.
-///
-/// `State` is what makes the "every command in the app" scope tractable:
-/// non-capturing closures coerce to `fn` pointers, so a ribbon format op, a
-/// Doc/Card menu row, and a settings toggle are all the same shape —
-/// `AppState::delete_tags` already had it, in the ribbon's own menu tables.
+/// How a palette entry runs; `State` closures coerce to `fn` pointers.
 #[derive(Clone)]
 pub enum PaletteAction {
     Keybind(KeybindAction),
@@ -39,7 +20,12 @@ pub enum PaletteAction {
     Url(String),
     InsertParagraphs(Arc<Vec<Paragraph>>),
     OpenFile(PathBuf),
-    InsertFromFile { path: PathBuf, heading: usize },
+    InsertFromFile {
+        path: PathBuf,
+        heading: usize,
+    },
+    /// A row of Insert Block.
+    Block(crate::blocks::Pick),
     InsertQuickCard(String),
 }
 
@@ -49,68 +35,34 @@ pub struct PaletteCommand {
     pub action: PaletteAction,
 }
 
-/// Splits a scope prefix (`q`, `d`, `f` or `v` followed by a space) off the query.
+/// Splits a scope prefix (`q`, `d` or `f` followed by a space) off the query. `v ` isn't one: it
+/// switches to Insert Block as soon as it's typed.
 pub fn split_prefix(query: &str) -> (Option<char>, &str) {
     let mut chars = query.chars();
     match (chars.next(), chars.next()) {
-        (Some(c @ ('q' | 'd' | 'f' | 'v')), Some(' ')) => (Some(c), &query[2..]),
+        (Some(c @ ('q' | 'd' | 'f')), Some(' ')) => (Some(c), &query[2..]),
         _ => (None, query),
     }
 }
 
-/// Items the scoped palette searches: Quick Card names, dropzone `(label, detail)`,
-/// files, and tub `(label, file, heading paragraph index)`.
+/// Items the scoped palette searches: Quick Card names, dropzone `(label, detail)` and files.
 #[derive(Default)]
 pub struct PaletteSources {
     pub quick_cards: Vec<String>,
     pub dropzone: Vec<(String, String)>,
     pub files: Vec<PathBuf>,
-    pub tub: Vec<(String, PathBuf, usize)>,
 }
 
-/// Every command the palette can run, in registry order.
-///
-/// Assembled in four blocks, **first-wins on duplicate labels**:
-///   1. `KeybindAction`s — first so they keep their entry (they're the only
-///      ones that can show a key combo beside the name).
-///   2. The ribbon's Doc Menu and Card Menu rows.
-///   3. Ribbon commands with no `KeybindAction` equivalent.
-///   4. Settings toggles.
-///
-/// The duplicates are real and three deep: `Condense` is a `KeybindAction`, a
-/// `FormatAction`, *and* the Card Menu's "Condense, no pilcrows" — all calling
-/// `condense_selection`. `SelectSimilarFormatting` is both a keybind and a Doc
-/// Menu row. `no_duplicate_labels` is the test that keeps this honest as the
-/// ribbon grows.
-///
-/// Block 3 is a deliberate **allow-list**, not "every `FormatAction` minus
-/// exclusions": an exclude-list would silently turn each newly added ribbon
-/// variant into a dead palette entry, whereas this fails closed. Left out on
-/// purpose:
-///   • the six dropdown *openers* (Doc/Card/SwitchTab menus, Font Family,
-///     Font Color, HL Color) — each is a container whose contents are the real
-///     commands, and its panel is anchored to a ribbon button that the palette
-///     isn't;
-///   • `CollapseAll`, `Body`, `PocketCite`, `OpenBlock`, `CloseBlock` — enum
-///     variants referenced nowhere in the codebase: no button, no handler;
-///   • `PrintLayout` — deliberately inert (its ribbon button is commented out
-///     pending the deferred print-layout work);
-///   • `FontSize`, which is a typable spinner rather than a command;
-///   • `Timer`, whose ribbon button flips the same `timer.visible` the
-///     `StartTimer` keybind does — a duplicate the label dedupe cannot catch,
-///     because the two spell the same command differently ("Timer" vs
-///     "Toggle Timer"). Same-behaviour-different-label is the one duplication
-///     this registry has to catch by reading, not by test.
+/// First wins on duplicate labels, so keybind actions (which show a key combo) come first. Ribbon
+/// actions are an allow-list so new variants can't become dead entries; `Timer` is omitted because
+/// it duplicates "Toggle Timer".
 pub fn registry(timer_panel_enabled: bool) -> Vec<PaletteCommand> {
     let mut out: Vec<PaletteCommand> = Vec::new();
 
     // ── 1. Bindable actions ────────────────────────────────────────────────
     for action in KeybindAction::all() {
         // The palette itself is not a thing to run from inside the palette.
-        if action.is_stub()
-            || *action == KeybindAction::CommandPalette
-            || *action == KeybindAction::ToggleSidebarMode
-        {
+        if *action == KeybindAction::CommandPalette || *action == KeybindAction::ToggleSidebarMode {
             continue;
         }
         out.push(PaletteCommand {
@@ -269,6 +221,10 @@ pub fn registry(timer_panel_enabled: bool) -> Vec<PaletteCommand> {
             }
         }),
         ("Search From List", AppState::open_search_from_list),
+        (
+            "Add this file to block group",
+            AppState::ask_block_group_for_open_file,
+        ),
     ];
     for (label, run) in ribbon {
         out.push(PaletteCommand {
@@ -278,10 +234,7 @@ pub fn registry(timer_panel_enabled: bool) -> Vec<PaletteCommand> {
         });
     }
 
-    // ── 4. Settings toggles ────────────────────────────────────────────────
-    // Every one of these routes through an `AppState` method that flips *and*
-    // persists. Flipping the flag directly here would look right and silently
-    // fail to survive a restart.
+    // These go through `AppState` methods so the change is persisted.
     let toggles: &[(&'static str, fn(&mut AppState))] = &[
         ("Toggle Vim Mode", AppState::toggle_vim),
         ("Toggle Spellcheck", AppState::toggle_spellcheck),
@@ -350,20 +303,7 @@ pub fn registry(timer_panel_enabled: bool) -> Vec<PaletteCommand> {
     out
 }
 
-/// Scores `label` against a fuzzy `query` — every query character must appear
-/// in `label`, in order, case-insensitively (`cf` → "Clear Formatting").
-/// `None` means no match.
-///
-/// Higher is better. The weighting, in descending influence:
-///   • an exact prefix of the whole label (typing "sav" for "Save")
-///   • each character landing at a word start ("cf" hitting *C*lear
-///     *F*ormatting, which is the whole point of initials-style querying)
-///   • runs of consecutive characters
-///   • an early first match
-///
-/// Deliberately a small hand-rolled scorer rather than a fuzzy-match crate:
-/// the whole registry is a few dozen short labels, so the ranking only has to
-/// be *sensible*, and a dependency for that is not a trade worth making.
+/// Fuzzy subsequence score (higher is better): prefix, word starts, consecutive runs, early match.
 pub fn fuzzy_score(query: &str, label: &str) -> Option<i32> {
     let q: Vec<char> = query
         .chars()
@@ -375,9 +315,6 @@ pub fn fuzzy_score(query: &str, label: &str) -> Option<i32> {
     }
     let l: Vec<char> = label.chars().collect();
     let lower: Vec<char> = label.chars().flat_map(|c| c.to_lowercase()).collect();
-    // `to_lowercase` can yield more than one char for some scripts; the
-    // labels here are ASCII, and this guard keeps the index pairing honest
-    // rather than silently misaligning if that ever changes.
     if lower.len() != l.len() {
         return label
             .to_lowercase()
@@ -425,11 +362,7 @@ pub fn fuzzy_score(query: &str, label: &str) -> Option<i32> {
     Some(score)
 }
 
-/// The registry filtered and ranked for `query`.
-///
-/// Sorted by `(score desc, label asc)` — a **total** order. Enter runs the top
-/// row, so a tie that reordered between frames would make "the top command"
-/// genuinely unpredictable.
+/// Total order (score, label) so the top row Enter runs is stable.
 pub fn filtered(
     query: &str,
     timer_panel_enabled: bool,
@@ -460,7 +393,7 @@ pub fn filtered(
     let all: Vec<PaletteCommand> = match prefix {
         Some('q') => quick().collect(),
         Some('d') => shelf().collect(),
-        Some('f') => sources
+        Some(_) => sources
             .files
             .iter()
             .map(|p| {
@@ -468,20 +401,6 @@ pub fn filtered(
                     .file_name()
                     .map_or_else(String::new, |n| n.to_string_lossy().into());
                 cmd(name, None, PaletteAction::OpenFile(p.clone()))
-            })
-            .collect(),
-        Some(_) => sources
-            .tub
-            .iter()
-            .map(|(l, p, h)| {
-                cmd(
-                    l.clone(),
-                    None,
-                    PaletteAction::InsertFromFile {
-                        path: p.clone(),
-                        heading: *h,
-                    },
-                )
             })
             .collect(),
         None => registry(timer_panel_enabled)
@@ -501,7 +420,23 @@ pub fn filtered(
 /// Gives dropzone rows their paragraphs: `filtered` only has labels, so match
 /// each placeholder back to the shelf by label and detail.
 // ponytail: two shelf cards with identical label and first 80 chars resolve to the first.
-fn rows(st: &mut AppState, query: &str) -> Vec<PaletteCommand> {
+fn rows(st: &AppState, query: &str) -> Vec<PaletteCommand> {
+    if let Some(blocks) = st
+        .ui()
+        .command_palette
+        .as_ref()
+        .and_then(|p| p.blocks.as_ref())
+    {
+        let files = blocks.as_deref().unwrap_or_default();
+        return crate::blocks::rows(files, query)
+            .into_iter()
+            .map(|r| PaletteCommand {
+                label: r.label,
+                detail: Some(r.detail),
+                action: PaletteAction::Block(r.pick),
+            })
+            .collect();
+    }
     if let Some(d) = st
         .ui()
         .command_palette
@@ -513,7 +448,7 @@ fn rows(st: &mut AppState, query: &str) -> Vec<PaletteCommand> {
     let mut cmds = filtered(
         query,
         st.preferences().timer_panel_enabled,
-        &st.palette_sources(query),
+        &st.palette_sources(),
     );
     for c in &mut cmds {
         if let PaletteAction::InsertParagraphs(p) = &mut c.action {
@@ -607,19 +542,51 @@ fn dive(
     .detach();
 }
 
-/// How many rows the panel shows at once. Enter runs the first of them, so
-/// this is a display cap, not a search cap — the "N more…" line below the
-/// list reports everything the query actually matched.
-const MAX_ROWS: usize = 5;
+/// Finds the block files, then reads the ones not already cached, off the UI thread.
+// ponytail: one file at a time, and every file read stays in `outline_cache`; read in parallel or
+// evict if someone groups hundreds of large files.
+pub fn load_blocks(state: &Entity<AppState>, cx: &mut App) {
+    let entries = state.read(cx).block_entries();
+    let state = state.clone();
+    cx.spawn(async move |cx| {
+        let found = cx.background_executor();
+        let found = found.spawn(async move { crate::blocks::find_files(&entries) });
+        let found = found.await;
+        let unread = state.update(cx, |s, cx| {
+            cx.notify();
+            s.blocks_found(found)
+        });
+        for path in unread {
+            // Closed: the rest is read next time.
+            if state.update(cx, |s, _| s.blocks_mut().is_none()) {
+                return;
+            }
+            let bg_path = path.clone();
+            let read = cx.background_executor().spawn(async move {
+                let stamp = crate::file_safety::disk_stamp(&bg_path);
+                let parsed = crate::docx_parser::parse_docx(&bg_path);
+                (stamp, parsed.map(|(p, _)| p).map_err(|e| e.to_string()))
+            });
+            let (stamp, parsed) = read.await;
+            state.update(cx, |s, cx| {
+                s.block_file_read(&path, stamp, parsed);
+                cx.notify();
+            });
+        }
+    })
+    .detach();
+}
 
-/// The command palette panel — a query box plus its ranked results, mounted
-/// under the ribbon in the same slot as the find bar (the two are mutually
-/// exclusive; see `AppState::open_command_palette`).
-///
-/// Like `find_bar.rs`, this claims focus and interprets key-down itself:
-/// GPUI ships no text input, and this codebase's three existing text-capture
-/// surfaces (settings keybind capture, vim's `:` line, the find bar) all take
-/// the same approach.
+const MAX_ROWS: usize = 10;
+
+/// The first row shown: the highlight stays mid-list while there is more in both directions.
+fn first_row(selected: usize, total: usize) -> usize {
+    selected
+        .saturating_sub(MAX_ROWS / 2)
+        .min(total.saturating_sub(MAX_ROWS))
+}
+
+/// Query box plus ranked results under the ribbon; mutually exclusive with the find bar.
 pub struct CommandPaletteView {
     state: Entity<AppState>,
     focus_handle: FocusHandle,
@@ -633,18 +600,32 @@ impl CommandPaletteView {
         }
     }
 
-    /// Runs `command` and closes the palette.
-    ///
-    /// Closing happens **first**: several commands (Toggle Settings, Find,
-    /// Search From List) open a surface of their own, and running them from an
-    /// open palette would otherwise leave that surface behind a panel still
-    /// sitting on top of it.
+    /// Close first, so a surface the command opens isn't left behind the palette.
     fn activate(&mut self, action: PaletteAction, window: &mut Window, cx: &mut Context<Self>) {
+        match &action {
+            PaletteAction::Block(crate::blocks::Pick::Nothing) => return,
+            PaletteAction::Block(crate::blocks::Pick::Complete(query)) => {
+                return self.state.update(cx, |s, cx| {
+                    if let Some(p) = s.command_palette_mut() {
+                        p.query = query.clone();
+                        p.selected = 0;
+                    }
+                    cx.notify();
+                });
+            }
+            _ => {}
+        }
         self.state.update(cx, |s, cx| {
             s.close_command_palette();
             cx.notify();
         });
         match action {
+            PaletteAction::Block(pick) => self.state.update(cx, |s, cx| {
+                if let crate::blocks::Pick::Insert { path, heading } = pick {
+                    s.insert_block(&path, heading.as_ref());
+                }
+                cx.notify();
+            }),
             PaletteAction::Keybind(a) => window.dispatch_action(action_for(a), cx),
             PaletteAction::State(run) => {
                 let state = self.state.clone();
@@ -719,61 +700,65 @@ impl CommandPaletteView {
                     cx.notify();
                 });
             }
-            "tab" => {
-                let query = self.query(cx);
-                let top = self
-                    .state
-                    .update(cx, |s, _| rows(s, &query))
-                    .into_iter()
-                    .next();
-                if let Some(PaletteCommand {
-                    action: PaletteAction::OpenFile(path),
-                    ..
-                }) = top
-                {
-                    dive(&self.state, path, query, cx);
-                }
+            "up" | "down" => {
+                let total = self.rows(cx).len();
+                self.state.update(cx, |s, cx| {
+                    if let Some(p) = s.command_palette_mut() {
+                        p.selected = match key {
+                            "up" => p.selected.saturating_sub(1),
+                            _ => (p.selected + 1).min(total.saturating_sub(1)),
+                        };
+                    }
+                    cx.notify();
+                });
             }
-            "enter" => {
-                // Per the spec, Enter runs "the top recommended command" —
-                // there is no separate selection to track.
-                let query = self.query(cx);
-                if let Some(top) = self
-                    .state
-                    .update(cx, |s, _| rows(s, &query))
-                    .into_iter()
-                    .next()
-                {
-                    self.activate(top.action, window, cx);
+            "tab" | "enter" => {
+                let Some(row) = self.selected_row(cx) else {
+                    return;
+                };
+                match row.action {
+                    PaletteAction::Block(_) => self.activate(row.action, window, cx),
+                    PaletteAction::OpenFile(path) if key == "tab" => {
+                        let query = self.query(cx);
+                        dive(&self.state, path, query, cx);
+                    }
+                    action if key == "enter" => self.activate(action, window, cx),
+                    _ => {}
                 }
                 return;
             }
-            "backspace" => {
-                self.state.update(cx, |s, cx| {
-                    if let Some(p) = s.command_palette_mut() {
-                        p.query.pop();
-                    }
-                    cx.notify();
-                });
-            }
             _ => {
-                let Some(ch) = crate::state::vim_find_target_char(
-                    key,
-                    ks.modifiers.shift,
-                    ks.key_char.as_deref(),
-                ) else {
-                    return;
+                let typed = match key {
+                    "backspace" => None,
+                    _ => match crate::state::vim_find_target_char(
+                        key,
+                        ks.modifiers.shift,
+                        ks.key_char.as_deref(),
+                    ) {
+                        Some(ch) => Some(ch),
+                        None => return,
+                    },
                 };
-                self.state.update(cx, |s, cx| {
-                    if let Some(p) = s.command_palette_mut() {
-                        p.query.push(ch);
-                    }
+                let entered_blocks = self.state.update(cx, |s, cx| {
                     cx.notify();
+                    s.edit_palette_query(typed)
                 });
+                if entered_blocks {
+                    load_blocks(&self.state, cx);
+                }
             }
         }
         self.focus_handle.clone().focus(window, cx);
         cx.notify();
+    }
+
+    fn rows(&self, cx: &App) -> Vec<PaletteCommand> {
+        rows(self.state.read(cx), &self.query(cx))
+    }
+
+    fn selected_row(&self, cx: &App) -> Option<PaletteCommand> {
+        let palette = self.state.read(cx).ui().command_palette.as_ref()?;
+        self.rows(cx).into_iter().nth(palette.selected)
     }
 
     fn query(&self, cx: &App) -> String {
@@ -801,9 +786,40 @@ impl Render for CommandPaletteView {
             self.focus_handle.clone().focus(window, cx);
         }
 
-        let results = self.state.update(cx, |s, _| rows(s, &palette.query));
-        let reading = palette.dive.as_ref().is_some_and(|d| d.headings.is_none());
+        let results = self.rows(cx);
         let total = results.len();
+        let first = first_row(palette.selected, total);
+        let no_groups = self
+            .state
+            .read(cx)
+            .preferences()
+            .tub_files
+            .trim()
+            .is_empty();
+        let empty = match (&palette.blocks, &palette.dive) {
+            (Some(_), _) if no_groups => {
+                "No block groups yet. Right-click a file in the sidebar and choose \"Add to block group\u{2026}\""
+            }
+            (Some(None), _) => "Looking for block files\u{2026}",
+            (Some(_), _) => "No matching block",
+            (_, Some(d)) if d.headings.is_none() => "Reading\u{2026}",
+            _ => "No matching command",
+        };
+        let files = palette.blocks.iter().flatten().flatten();
+        let unread = files
+            .filter(|f| f.outline == crate::blocks::Outline::Reading)
+            .count();
+        let mut footer = Vec::new();
+        if total > first + MAX_ROWS {
+            footer.push(format!("{} more\u{2026}", total - first - MAX_ROWS));
+        }
+        if unread > 0 {
+            let s = if unread == 1 { "" } else { "s" };
+            footer.push(format!("Reading {unread} file{s}\u{2026}"));
+        }
+        if palette.blocks.is_some() && total > 0 {
+            footer.push("\u{2191}\u{2193} choose, Tab complete, Enter insert".into());
+        }
 
         div()
             .id("command-palette")
@@ -814,9 +830,7 @@ impl Render for CommandPaletteView {
             .on_mouse_down(MouseButton::Left, |_ev, _window, cx| cx.stop_propagation())
             .flex()
             .flex_col()
-            // Width comes from the wrapper in `main_window.rs` (half the
-            // ribbon), not from a constant here — the panel just fills what
-            // it's given, so the two can't disagree about how wide it is.
+            // Width comes from the wrapper in `main_window.rs`.
             .w_full()
             .bg(rgb(p.chrome))
             .border_1()
@@ -839,6 +853,15 @@ impl Render for CommandPaletteView {
                     .border_color(rgb(p.accent))
                     .text_sm()
                     .text_color(rgb(p.text))
+                    .when(palette.blocks.is_some(), |d| {
+                        d.child(
+                            div()
+                                .flex_none()
+                                .mr(px(space::XS))
+                                .text_color(rgb(p.text_muted))
+                                .child("Insert Block:"),
+                        )
+                    })
                     .child(if palette.query.is_empty() {
                         div()
                             .text_color(rgb(p.text_faint))
@@ -847,6 +870,7 @@ impl Render for CommandPaletteView {
                                     "Search {}…",
                                     d.path.file_name().unwrap_or_default().to_string_lossy()
                                 ),
+                                None if palette.blocks.is_some() => "group/file/block".into(),
                                 None => "Search commands…".into(),
                             })
                             .into_any_element()
@@ -863,22 +887,18 @@ impl Render for CommandPaletteView {
                         .py(px(space::XS))
                         .text_xs()
                         .text_color(rgb(p.text_faint))
-                        .child(if reading {
-                            "Reading…"
-                        } else {
-                            "No matching command"
-                        }),
+                        .child(empty),
                 )
             })
             // ── Results ────────────────────────────────────────────────────
             .children(
                 results
                     .into_iter()
-                    .take(MAX_ROWS)
                     .enumerate()
+                    .skip(first)
+                    .take(MAX_ROWS)
                     .map(|(i, command)| {
-                        // The top row is what Enter runs, so it reads as selected.
-                        let is_top = i == 0;
+                        let is_selected = i == palette.selected;
                         let action = command.action.clone();
                         // Only a bindable action has a combo to show.
                         let combo = match &action {
@@ -901,8 +921,10 @@ impl Render for CommandPaletteView {
                             .rounded(px(radius::SM))
                             .cursor_pointer()
                             .text_sm()
-                            .when(is_top, |d| d.bg(rgb(p.accent_wash)).text_color(rgb(p.text)))
-                            .when(!is_top, |d| {
+                            .when(is_selected, |d| {
+                                d.bg(rgb(p.accent_wash)).text_color(rgb(p.text))
+                            })
+                            .when(!is_selected, |d| {
                                 d.text_color(rgb(p.text_muted)).hover(move |s| {
                                     s.bg(rgb(p.chrome_hover)).text_color(rgb(p.text))
                                 })
@@ -932,13 +954,13 @@ impl Render for CommandPaletteView {
                             })
                     }),
             )
-            .when(total > MAX_ROWS, |d| {
+            .when(!footer.is_empty(), |d| {
                 d.child(
                     div()
                         .px(px(space::SM))
                         .text_xs()
                         .text_color(rgb(p.text_faint))
-                        .child(format!("{} more…", total - MAX_ROWS)),
+                        .child(footer.join("  \u{b7}  ")),
                 )
             })
             .into_any_element()
@@ -947,18 +969,12 @@ impl Render for CommandPaletteView {
 
 #[cfg(test)]
 mod tests {
-    // Only what's needed — `use gpui::*` at module scope shadows std's
-    // `#[test]` with gpui's own async-test macro (same trap `text_editor.rs`
-    // and `file_explorer.rs` document in their own test modules).
     use super::{filtered, fuzzy_score, registry, split_prefix, PaletteAction, PaletteSources};
     use crate::keybinds::KeybindAction;
     use std::path::PathBuf;
 
     #[test]
     fn registry_has_no_duplicate_labels() {
-        // The dedupe is load-bearing: Condense reaches the registry three
-        // separate ways (keybind, ribbon, Card Menu row) and would otherwise
-        // appear three times.
         let commands = registry(false);
         let mut labels: Vec<&str> = commands.iter().map(|c| c.label.as_str()).collect();
         labels.sort_unstable();
@@ -984,7 +1000,6 @@ mod tests {
                     KeybindAction::all().contains(&a),
                     "{a:?} is not a real action"
                 );
-                assert!(!a.is_stub(), "{a:?} is a stub and must not be listed");
                 assert_ne!(
                     a,
                     KeybindAction::CommandPalette,
@@ -1006,12 +1021,6 @@ mod tests {
         assert!(has("Align Center"), "ribbon-only commands missing");
         assert!(has("Toggle Spellcheck"), "settings toggles missing");
         assert!(has("Open Tabroom"), "links missing");
-        // Bug report: Open File, Open Folder and Switch Active Pane were
-        // reachable only from the toolbar button / not reachable at all
-        // (pane switching had no method), missing from both the palette and
-        // Settings → Keybinds. Fixed by making them real `KeybindAction`
-        // variants, which block 1's loop over `KeybindAction::all()` above
-        // already surfaces automatically — this pins that down.
         assert!(has("Open File"), "Open File missing from the palette");
         assert!(has("Open Folder"), "Open Folder missing from the palette");
         assert!(
@@ -1116,6 +1125,16 @@ mod tests {
     }
 
     #[test]
+    fn the_shown_rows_follow_the_highlight() {
+        use super::{first_row, MAX_ROWS};
+        assert_eq!((first_row(0, 3), first_row(2, 3)), (0, 0));
+        for selected in 0..50 {
+            let first = first_row(selected, 50);
+            assert!((first..first + MAX_ROWS).contains(&selected) && first + MAX_ROWS <= 50);
+        }
+    }
+
+    #[test]
     fn split_prefix_needs_the_space() {
         assert_eq!(split_prefix("q over"), (Some('q'), "over"));
         assert_eq!(split_prefix("quick"), (None, "quick"));
@@ -1129,11 +1148,6 @@ mod tests {
             quick_cards: vec!["overview".into(), "other".into()],
             dropzone: vec![("Econ tag".into(), "first 80 chars".into())],
             files: vec![PathBuf::from("/d/Aff.docx"), PathBuf::from("/d/Neg.docx")],
-            tub: vec![(
-                "Econ DA \u{2014} Aff.docx".into(),
-                PathBuf::from("/d/Aff.docx"),
-                3,
-            )],
         }
     }
 
@@ -1147,7 +1161,7 @@ mod tests {
     }
 
     #[test]
-    fn dropzone_file_and_tub_prefixes_pick_their_source() {
+    fn dropzone_and_file_prefixes_pick_their_source() {
         let d = filtered("d ", false, &sources());
         assert_eq!(d.len(), 1);
         assert!(matches!(d[0].action, PaletteAction::InsertParagraphs(_)));
@@ -1155,11 +1169,6 @@ mod tests {
         let f = filtered("f neg", false, &sources());
         assert_eq!(f[0].label, "Neg.docx");
         assert!(matches!(f[0].action, PaletteAction::OpenFile(_)));
-        let v = filtered("v econ", false, &sources());
-        assert!(matches!(
-            v[0].action,
-            PaletteAction::InsertFromFile { heading: 3, .. }
-        ));
     }
 
     #[test]

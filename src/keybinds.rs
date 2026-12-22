@@ -1,25 +1,11 @@
-/*
- * Configurable, non-vim keybindings: parsing/serializing key combinations,
- * the canonical list of bindable actions, and the registry that ties a
- * `KeybindAction` to whatever `KeyCombo` the user has assigned it in
- * settings.conf.
- *
- * Vim's own modal command language (hjkl, operators, text objects, `:`
- * commands, etc.) is deliberately NOT part of this system — only the
- * "plain app" shortcuts that exist independent of vim mode.
- */
+// Configurable non-vim keybindings, stored in settings.conf.
 
 use gpui::{actions, Action, App, KeyBinding, Modifiers};
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
-/// A single key combination, e.g. "Ctrl+Shift+B" — modifiers plus one final
-/// key. Stored platform-neutral (`ctrl` always means "the primary modifier",
-/// i.e. real Ctrl on Linux/Windows and Cmd on macOS); the Ctrl→Cmd swap only
-/// happens at the edges (`to_gpui_keystroke`, `display_string`,
-/// `from_capture`), never in storage, so settings.conf stays identical across
-/// platforms.
+/// Platform-neutral: `ctrl` means Cmd on macOS, swapped only at the edges.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct KeyCombo {
     pub ctrl: bool,
@@ -38,11 +24,7 @@ impl KeyCombo {
         }
     }
 
-    /// Parses settings.conf's space-separated format: modifier tokens
-    /// (`CTRL`/`SHFT`/`ALT`, case-insensitive, any order) followed by one
-    /// trailing key token (`b`, `f2`, `,`). Returns `None` for empty/
-    /// malformed input rather than panicking — callers fall back to
-    /// `KeybindAction::default_combo()`.
+    /// Parses `CTRL SHFT b` style; `None` for malformed input.
     pub fn parse(s: &str) -> Option<KeyCombo> {
         let mut ctrl = false;
         let mut shift = false;
@@ -82,9 +64,7 @@ impl KeyCombo {
         parts.join(" ")
     }
 
-    /// GPUI's own hyphenated keystroke syntax (`"ctrl-shift-b"`), substituting
-    /// `cmd` for `ctrl` on macOS so the binding actually fires on the key
-    /// users there expect.
+    /// GPUI syntax; `cmd` for `ctrl` on macOS.
     pub fn to_gpui_keystroke(&self) -> String {
         let mut parts = Vec::new();
         let primary = if cfg!(target_os = "macos") {
@@ -105,10 +85,7 @@ impl KeyCombo {
         parts.join("-")
     }
 
-    /// An action with no key assigned. `KeyCombo::parse` returns `None` for an
-    /// empty settings.conf value, so this is what an action's `default_combo`
-    /// returns when it ships unbound — the user assigns one in the settings
-    /// modal, and `rebuild_keymap` skips it until they do.
+    /// No key assigned (an empty settings.conf value).
     pub fn is_unbound(&self) -> bool {
         self.key.is_empty()
     }
@@ -137,16 +114,7 @@ impl KeyCombo {
         parts.join("+")
     }
 
-    /// Builds a combo from a live keypress during capture mode. `modifiers`
-    /// comes straight from `KeyDownEvent.keystroke.modifiers`. Returns `None`
-    /// for `Escape` (the universal "cancel capture" key) so callers never
-    /// need a separate special case for it.
-    ///
-    /// On macOS, a physical Cmd press (`modifiers.platform`) satisfies our
-    /// internal `ctrl` slot — matching how `to_gpui_keystroke` binds Cmd
-    /// there — rather than requiring an actual Ctrl key macOS users don't
-    /// reach for. On other platforms, `platform` (the Windows/Super key)
-    /// isn't part of our supported modifier set and is ignored.
+    /// Captures a keypress; `None` for Escape (cancel). On macOS Cmd fills the `ctrl` slot.
     pub fn from_capture(modifiers: &Modifiers, key: &str) -> Option<KeyCombo> {
         if key.eq_ignore_ascii_case("escape") {
             return None;
@@ -192,6 +160,7 @@ pub fn read_mode_key(keybinds: &Keybinds, modifiers: &Modifiers, key: &str) -> R
             PrevTab,
             CloseTab,
             CommandPalette,
+            InsertBlock,
             OpenStats,
             DropMarker,
         ]
@@ -213,9 +182,6 @@ pub fn read_mode_key(keybinds: &Keybinds, modifiers: &Modifiers, key: &str) -> R
     }
 }
 
-/// Maps our stored key name to what GPUI's keystroke parser expects. Only
-/// `,` needs no change (GPUI accepts it literally); this exists as the one
-/// seam where a future oddly-named key could need translation.
 fn gpui_key_name(key: &str) -> String {
     key.to_string()
 }
@@ -261,11 +227,8 @@ impl KeybindCategory {
     }
 }
 
-/// Every non-vim-specific action that can be bound to a key combination.
-/// Adding a new bindable hotkey in the future means: add a variant here,
-/// add its label/category/conf_key/default_combo below, add a GPUI action
-/// struct + keybinding arm in `rebuild_keymap`, and add one `.on_action`
-/// handler in `main_window.rs` — no other file needs to know the full list.
+/// Every bindable action. A new one needs label, category, conf_key, default_combo, an action
+/// struct, a `rebuild_keymap` arm and an `on_action` handler.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum KeybindAction {
     ToggleSettings,
@@ -373,6 +336,7 @@ pub enum KeybindAction {
     NextTab,
     PrevTab,
     CommandPalette,
+    InsertBlock,
     OpenFile,
     OpenFolder,
     SwitchActivePane,
@@ -490,6 +454,7 @@ impl KeybindAction {
             NextTab,
             PrevTab,
             CommandPalette,
+            InsertBlock,
             OpenFile,
             OpenFolder,
             SwitchActivePane,
@@ -575,10 +540,7 @@ impl KeybindAction {
             ArrangeSpeechDoc => "Arrange Speech Doc",
             StartTimer => "Timer",
             PopOutTimer => "Pop Out Timer",
-            // Labelled for the thing it opens — the ribbon button says "Word
-            // Count", and a keybind list that calls it something else is a
-            // keybind nobody finds. The conf key stays `open_stats` so existing
-            // settings.conf files keep working.
+            // Conf key stays `open_stats` for existing settings.conf files.
             OpenStats => "Word Count",
             AutoCite => "Auto Cite",
             CopyPreviousCite => "Copy Previous Cite",
@@ -611,6 +573,7 @@ impl KeybindAction {
             NextTab => "Next Tab",
             PrevTab => "Previous Tab",
             CommandPalette => "Command Palette",
+            InsertBlock => "Insert Block",
             OpenFile => "Open File",
             OpenFolder => "Open Folder",
             SwitchActivePane => "Switch Active Pane",
@@ -626,7 +589,7 @@ impl KeybindAction {
         match self {
             ToggleSettings | ToggleSidebar | NewTab | CloseTab | ReopenClosedTab | Save
             | SaveAs | Find | FindReplace | ZoomIn | ZoomOut | ZoomReset | NextTab | PrevTab
-            | CommandPalette | OpenFile | OpenFolder | SwitchActivePane | NewFile
+            | CommandPalette | InsertBlock | OpenFile | OpenFolder | SwitchActivePane | NewFile
             | RefreshFileTree | ToggleReadMode => C::General,
             Copy
             | Cut
@@ -804,6 +767,7 @@ impl KeybindAction {
             NextTab => "next_tab",
             PrevTab => "prev_tab",
             CommandPalette => "command_palette",
+            InsertBlock => "insert_block",
             OpenFile => "open_file",
             OpenFolder => "open_folder",
             SwitchActivePane => "switch_active_pane",
@@ -813,12 +777,7 @@ impl KeybindAction {
         }
     }
 
-    /// Fallback used when settings.conf is missing or doesn't have this key.
-    /// See the implementation plan for why each of these was chosen —
-    /// notably `Underline` adopts the real hardcoded `Ctrl+U` (not conf's
-    /// stale, never-wired `f9`), and `ToggleSidebar` adopts conf's
-    /// `Ctrl+Shift+B` (resolving the pre-existing silent clash with Bold's
-    /// `Ctrl+B`).
+    /// Default used when settings.conf lacks the key.
     pub fn default_combo(&self) -> KeyCombo {
         use KeybindAction::*;
         match self {
@@ -841,10 +800,7 @@ impl KeybindAction {
             // Ships unbound, like Analytic: it is a rarely-reached Doc Menu
             // command, and every obvious Ctrl combination is already taken.
             SelectSimilarFormatting => KeyCombo::new(false, false, false, ""),
-            // Deliberately unbound out of the box — the request was for the
-            // action and its settings row, not a default chord. Rebindable
-            // like any other; `defaults()` maps an unbound default to no
-            // combos at all.
+            // Ships unbound.
             ToggleSidebarMode | ToggleAiSidebar | ShowRecentMessages | RecoverPreviousVersion => {
                 KeyCombo::new(false, false, false, "")
             }
@@ -933,39 +889,20 @@ impl KeybindAction {
             ZoomIn => KeyCombo::new(true, false, false, "="),
             ZoomOut => KeyCombo::new(true, false, false, "-"),
             ZoomReset => KeyCombo::new(true, false, false, "0"),
-            // GPUI reports the Tab key as the literal string "tab" on both
-            // its Linux (`keystroke_from_xkb`, `Keysym::Tab => "tab"`) and
-            // macOS (`gpui_macos/src/events.rs`) keystroke-naming code —
-            // verified in the vendored crate before picking this literal.
             NextTab => KeyCombo::new(true, false, false, "tab"),
             PrevTab => KeyCombo::new(true, true, false, "tab"),
             // Ctrl+P is unclaimed by every other default combo.
             CommandPalette => KeyCombo::new(true, false, false, "p"),
-            // All three ship unbound: Open File/Open Folder already have a
-            // toolbar button and no obvious free combo (Ctrl+O collides with
-            // no existing default, but claiming it unprompted for a rarely-
-            // keyboard-driven action isn't this task's call to make), and
-            // Switch Active Pane only means anything once split view is
-            // open — same "ships unbound, user picks one" reasoning as
-            // Analytic/SelectSimilarFormatting above.
+            InsertBlock => KeyCombo::new(true, true, false, "p"),
+            // Ship unbound.
             OpenFile => KeyCombo::new(false, false, false, ""),
             OpenFolder => KeyCombo::new(false, false, false, ""),
             SwitchActivePane => KeyCombo::new(false, false, false, ""),
-            // Same reasoning: both already have a sidebar button, and
-            // NewTab already owns Ctrl+N for a *blank tab*, which this is
-            // deliberately not (it writes a new .docx to the working
-            // directory) — reusing a similar combo for a similarly-named
-            // but different action would be the confusing choice.
+            // Ship unbound.
             NewFile => KeyCombo::new(false, false, false, ""),
             RefreshFileTree => KeyCombo::new(false, false, false, ""),
             ToggleReadMode => KeyCombo::new(true, true, false, "r"),
         }
-    }
-
-    /// No action is a stub any more; kept so the palette and Settings UI
-    /// still have their stub hooks. // ponytail: delete with its callers when convenient
-    pub fn is_stub(&self) -> bool {
-        false
     }
 
     /// Older conf key an action's binding may still be saved under.
@@ -974,25 +911,13 @@ impl KeybindAction {
     }
 }
 
-/// The registry mapping each `KeybindAction` to every `KeyCombo` currently
-/// assigned to it, loaded from and saved back to settings.conf.
-///
-/// A `Vec` rather than one `KeyCombo`, per "add another keybind to the same
-/// function" — an action can carry zero (unbound), one, or several combos.
-/// A combo stored here is always a real, bound one; "unbound" is simply an
-/// empty `Vec`, never a placeholder entry (unlike `KeybindAction::default_combo`,
-/// which still uses an empty-key `KeyCombo` as its own unbound sentinel since
-/// it has no `Vec` to be empty).
+/// Zero, one or several combos per action; unbound is an empty `Vec`.
 #[derive(Clone, Debug)]
 pub struct Keybinds {
     combos: HashMap<KeybindAction, Vec<KeyCombo>>,
 }
 
 impl Keybinds {
-    /// Every action defaults to its `default_combo()` (or no combo at all,
-    /// for the handful that ship unbound), then whatever settings.conf
-    /// actually specifies overrides that — so a missing or unparseable entry
-    /// never leaves an action unexpectedly unbound.
     pub fn defaults() -> Keybinds {
         let combos = KeybindAction::all()
             .iter()
@@ -1004,15 +929,7 @@ impl Keybinds {
         Keybinds { combos }
     }
 
-    /// Parses settings.conf's flat `key=value` lines (mirroring
-    /// `config_parsing.rs`'s own approach: every line starting with `[` is
-    /// skipped, so any number of `[KEYBINDS: ...]` sub-headers are safe)
-    /// looking for each action's `conf_key()`. Every line sharing a key is
-    /// one combo for that action — `save_to` emits one line per combo, so a
-    /// multi-keybind action round-trips as several consecutive lines with
-    /// the same key, not one delimited value (a delimiter risks colliding
-    /// with an actual bindable key, e.g. `,` — `ToggleSettings`'s own
-    /// default — so this avoids that instead of picking one and hoping).
+    /// `key=value` lines, one per combo (a delimiter could clash with a bindable key such as `,`).
     pub fn load(path: &Path) -> Keybinds {
         let mut keybinds = Keybinds::defaults();
         let Ok(content) = fs::read_to_string(path) else {
@@ -1040,11 +957,7 @@ impl Keybinds {
             else {
                 continue;
             };
-            // The key being present at all is authoritative, even if every
-            // line for it is blank/unparseable — that (an empty Vec) is how
-            // a user's deliberate "no keybinds" persists across a restart,
-            // distinct from the key being absent entirely (a settings.conf
-            // that predates this action, which should keep the default).
+            // A present key is authoritative even if empty (deliberately unbound).
             let parsed: Vec<KeyCombo> = raws.iter().filter_map(|r| KeyCombo::parse(r)).collect();
             keybinds.combos.insert(*action, parsed);
         }
@@ -1057,10 +970,7 @@ impl Keybinds {
         self.combos.get(&action).cloned().unwrap_or_default()
     }
 
-    /// `action`'s first/primary combo, or an unbound sentinel if it has none
-    /// — for call sites that only ever need a single value: `ToggleSettings`
-    /// (which keeps its own dedicated settings.conf line, never the general
-    /// multi-combo list) and display code that only shows one at a time.
+    /// First combo or the unbound sentinel.
     pub fn get(&self, action: KeybindAction) -> KeyCombo {
         self.get_all(action)
             .into_iter()
@@ -1076,10 +986,7 @@ impl Keybinds {
         self.combos.insert(action, combos);
     }
 
-    /// Replaces the combo at `index` — the existing "re-capture this slot"
-    /// flow, now addressed by index since an action can have more than one.
-    /// A no-op if `index` is out of range (the slot was removed from under
-    /// an in-flight capture).
+    /// No-op if `index` is gone.
     pub fn set_at(&mut self, action: KeybindAction, index: usize, combo: KeyCombo) {
         let mut combos = self.get_all(action);
         if index < combos.len() {
@@ -1098,16 +1005,7 @@ impl Keybinds {
         }
     }
 
-    /// Returns whichever *other* (action, slot) already owns `combo`, if
-    /// any — used to block duplicate assignments and tell the user what's
-    /// currently using the combination they just pressed. `exclude` is the
-    /// slot being edited (`None` when adding a brand new one, which can
-    /// never already exist), so re-confirming a slot's own current value
-    /// isn't reported as colliding with itself.
-    ///
-    /// An unbound combo owns nothing, so it never conflicts: several actions
-    /// ship with no key at all (Analytic, Select Similar Formatting) and
-    /// "unbound collides with unbound" is not a clash a user can act on.
+    /// Another (action, slot) already using `combo`; unbound never conflicts.
     pub fn find_conflict(
         &self,
         combo: &KeyCombo,
@@ -1129,10 +1027,7 @@ impl Keybinds {
         None
     }
 
-    /// Rewrites only the file's `[KEYBINDS...]` portion, grouped by category
-    /// under a labeled sub-header per category, leaving everything else
-    /// (e.g. `[FORMATTING]`, and the standalone `vim`/`vim_lines` flags)
-    /// byte-for-byte untouched.
+    /// Rewrites only the `[KEYBINDS...]` portion.
     pub fn save_to(
         &self,
         path: &Path,
@@ -1169,11 +1064,7 @@ impl Keybinds {
                 }
                 let combos = self.get_all(*action);
                 if combos.is_empty() {
-                    // An empty value line is still written (not omitted) so
-                    // `load` can tell "deliberately cleared to no keybinds"
-                    // apart from "this action didn't exist in an older
-                    // settings.conf" — the key being present at all is what
-                    // makes it authoritative there.
+                    // Write an empty line, so "cleared" differs from "absent".
                     out.push_str(&format!("{}=\n", action.conf_key()));
                 } else {
                     for combo in &combos {
@@ -1192,10 +1083,7 @@ impl Keybinds {
     }
 }
 
-/// Pulls every section from `content` that this module doesn't own (i.e.
-/// everything except `[KEYBINDS...]` headers and the flag lines already
-/// re-emitted by `save_to`), preserving original text verbatim so a save
-/// never clobbers `[FORMATTING]` or anything else a future feature adds.
+/// Everything this module doesn't own, verbatim.
 fn extract_non_keybind_sections(content: &str) -> String {
     let mut out = String::new();
     let mut in_keybinds_section = false;
@@ -1208,9 +1096,7 @@ fn extract_non_keybind_sections(content: &str) -> String {
             }
         }
         if in_keybinds_section {
-            // Skip the flag lines re-emitted explicitly by save_to, but keep
-            // vim_lines (untouched, unused elsewhere) preserved verbatim by
-            // falling through only when it's specifically that key.
+            // `vim_lines` is preserved verbatim.
             if trimmed.starts_with("vim_lines") {
                 in_keybinds_section = false;
                 out.push_str(line);
@@ -1224,11 +1110,6 @@ fn extract_non_keybind_sections(content: &str) -> String {
     out
 }
 
-/// Reads the standalone `vim` flag from settings.conf. Not a
-/// `KeybindAction` (it's a mode toggle, not a key combination), so it's
-/// parsed separately from the `Keybinds` registry above. Falls back to
-/// `false` when the file or key is missing, matching this app's "vim off
-/// by default" preference for a from-scratch environment.
 pub fn load_vim_enabled(path: &Path) -> bool {
     let Ok(content) = fs::read_to_string(path) else {
         return false;
@@ -1244,10 +1125,6 @@ pub fn load_vim_enabled(path: &Path) -> bool {
     false
 }
 
-// Every bindable action needs its own zero-sized GPUI action struct — this
-// is the one place all 37 are declared. `main_window.rs` registers a small
-// `.on_action` handler per struct; `rebuild_keymap` below is the only place
-// that needs to know which struct corresponds to which `KeybindAction`.
 actions!(
     keybinds,
     [
@@ -1356,6 +1233,7 @@ actions!(
         NextTabAction,
         PrevTabAction,
         CommandPaletteAction,
+        InsertBlockAction,
         OpenFileAction,
         OpenFolderAction,
         SwitchActivePaneAction,
@@ -1371,25 +1249,12 @@ pub fn binding_context(combo: &KeyCombo) -> Option<&'static str> {
     (!combo.ctrl && !combo.alt).then_some("TextEditor")
 }
 
-/// Rebuilds the entire GPUI keymap from `keybinds`. Safe to call at startup
-/// or any time after a binding changes — `App::clear_key_bindings` +
-/// `App::bind_keys` both work at runtime, not just before the window opens.
-///
-/// Also used, via a bare `cx.clear_key_bindings()` with no matching
-/// `bind_keys` call, to blank the keymap entirely while the settings modal
-/// is capturing a new binding (`settings_modal.rs`'s `start_capture`) — see
-/// that function's doc comment for why context-predicate-based exclusion
-/// and keystroke interception were both tried first and don't work.
+/// Replaces the whole keymap at runtime; capture mode clears it entirely.
 pub fn rebuild_keymap(cx: &mut App, keybinds: &Keybinds) {
     use KeybindAction::*;
 
     cx.clear_key_bindings();
 
-    // One `KeyBinding` per combo an action actually has (zero, one, or
-    // several — "add another keybind" means an action's list of combos
-    // isn't always length 1 anymore). `A: Clone` because `actions!` already
-    // derives it for every zero-sized action struct, so one `make` value
-    // covers every combo without needing a constructor per binding.
     fn bind_all<A: Action + Clone>(
         keybinds: &Keybinds,
         action: KeybindAction,
@@ -1558,28 +1423,20 @@ pub fn rebuild_keymap(cx: &mut App, keybinds: &Keybinds) {
     bindings.extend(bind_all(keybinds, NextTab, NextTabAction));
     bindings.extend(bind_all(keybinds, PrevTab, PrevTabAction));
     bindings.extend(bind_all(keybinds, CommandPalette, CommandPaletteAction));
+    bindings.extend(bind_all(keybinds, InsertBlock, InsertBlockAction));
     bindings.extend(bind_all(keybinds, OpenFile, OpenFileAction));
     bindings.extend(bind_all(keybinds, OpenFolder, OpenFolderAction));
     bindings.extend(bind_all(keybinds, SwitchActivePane, SwitchActivePaneAction));
     bindings.extend(bind_all(keybinds, NewFile, NewFileAction));
     bindings.extend(bind_all(keybinds, RefreshFileTree, RefreshFileTreeAction));
     bindings.extend(bind_all(keybinds, ToggleReadMode, ToggleReadModeAction));
-    // A second, fixed binding for New Document — Ctrl+T is the
-    // browser-tab convention, not user-configurable like NewTab's own
-    // combo (Ctrl+N by default). Free: Start Timer owns Ctrl+Shift+T,
-    // not plain Ctrl+T.
+    // Fixed second binding for New Document.
     bindings.push(KeyBinding::new("ctrl-t", NewTabAction, None));
 
     cx.bind_keys(bindings);
 }
 
-/// Boxes the `*Action` struct paired with `action` — the vim-keybind
-/// system's own entry point (`text_editor.rs`'s `process_key_plain`,
-/// draining `AppState::take_pending_vim_action`) for firing a
-/// `KeybindAction` outside GPUI's own keymap, via `window.dispatch_action`,
-/// the same call already used by `app_toolbar.rs`'s toolbar buttons and
-/// `text_editor.rs`'s own paste-shortcut fallback. One match arm per
-/// variant, same enumeration `rebuild_keymap` above already needs.
+/// The boxed action for `action`, used to dispatch outside the keymap (vim keybinds).
 pub fn action_for(action: KeybindAction) -> Box<dyn Action> {
     use KeybindAction::*;
     match action {
@@ -1688,6 +1545,7 @@ pub fn action_for(action: KeybindAction) -> Box<dyn Action> {
         NextTab => Box::new(NextTabAction),
         PrevTab => Box::new(PrevTabAction),
         CommandPalette => Box::new(CommandPaletteAction),
+        InsertBlock => Box::new(InsertBlockAction),
         OpenFile => Box::new(OpenFileAction),
         OpenFolder => Box::new(OpenFolderAction),
         SwitchActivePane => Box::new(SwitchActivePaneAction),
@@ -1713,13 +1571,7 @@ mod tests {
         );
     }
 
-    /// Regression: these six all shipped real handlers in `main_window.rs`
-    /// (Find/Find & Replace, Delete Tags, Start Timer, Open Stats, Save As)
-    /// but the settings modal kept flagging them "(not yet implemented)".
-    /// Cite From Link is the one action still a `println!` no-op.
-    /// Explicitly requested: the action and its Settings row exist, but it
-    /// ships with no chord assigned. If someone later gives it a default,
-    /// this fails and makes that a deliberate decision rather than a drive-by.
+    /// Toggle Files/Nav ships without a chord on purpose.
     #[test]
     fn toggle_files_nav_ships_unbound() {
         assert!(KeybindAction::ToggleSidebarMode
@@ -1728,8 +1580,6 @@ mod tests {
         assert!(Keybinds::defaults()
             .get_all(KeybindAction::ToggleSidebarMode)
             .is_empty());
-        // ...but it is a real, rebindable action, not a stub.
-        assert!(!KeybindAction::ToggleSidebarMode.is_stub());
         assert!(KeybindAction::all().contains(&KeybindAction::ToggleSidebarMode));
     }
 
@@ -1738,7 +1588,6 @@ mod tests {
     #[test]
     fn toggle_ai_sidebar_is_unbound_and_rebindable() {
         assert!(KeybindAction::ToggleAiSidebar.default_combo().is_unbound());
-        assert!(!KeybindAction::ToggleAiSidebar.is_stub());
         assert_eq!(KeybindAction::ToggleAiSidebar.label(), "Toggle AI Sidebar");
     }
 
@@ -1752,11 +1601,6 @@ mod tests {
                 action.conf_key()
             );
         }
-    }
-
-    #[test]
-    fn no_action_is_a_stub() {
-        assert!(KeybindAction::all().iter().all(|a| !a.is_stub()));
     }
 
     #[test]
@@ -1934,12 +1778,7 @@ mod tests {
         );
     }
 
-    /// The bug a naive `key=value1, value2` single-line format would hit:
-    /// `ToggleSettings`'s own default key is a literal comma, so a
-    /// comma-joined multi-combo action could parse as two combos where
-    /// there's only one bound (`,` and whatever key sat after the comma).
-    /// Repeated `key=` lines (this module's actual format) can't confuse the
-    /// two, since each line is parsed independently.
+    /// `ToggleSettings` defaults to a literal comma, so comma-joined values would be ambiguous.
     #[test]
     fn add_survives_round_trip_even_when_another_actions_key_is_a_comma() {
         let dir = std::env::temp_dir().join(format!(
@@ -2026,19 +1865,9 @@ mod tests {
 
     #[test]
     fn real_settings_conf_is_internally_consistent() {
-        // settings.conf is a live, user-editable runtime file — the whole
-        // point of this feature is that its values change as the user
-        // remaps things or toggles vim mode, so asserting exact values here
-        // (as an earlier version of this test did) breaks the moment
-        // someone actually uses the settings modal. Instead this only
-        // checks structural invariants that must hold regardless of what's
-        // been customized: every action resolves to some combo, and no two
-        // actions collide with each other.
+        // Users edit settings.conf, so check invariants, not exact values.
         let keybinds = Keybinds::load(Path::new("settings.conf"));
         for action in KeybindAction::all() {
-            // Every combo of every action, not just the first — an action
-            // can carry more than one now, and a collision on its second
-            // slot is just as real as one on its first.
             for (i, combo) in keybinds.get_all(*action).iter().enumerate() {
                 assert_eq!(
                     keybinds.find_conflict(combo, (*action, Some(i))),

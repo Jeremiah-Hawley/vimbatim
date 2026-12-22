@@ -4,23 +4,11 @@ use gpui::*;
 use crate::state::AppState;
 use crate::theme::Palette;
 
-/// "Add Font" popup, opened from the Font Family dropdown's "+ Add Font"
-/// row and the Fonts settings section. Mirrors `close_confirm.rs`'s
-/// backdrop+centred-panel convention: always constructed, mounted only
-/// while `AppState.font_import_modal_open` is true.
-///
-/// `error`/`warning` are view-local (not on `AppState`) the same way
-/// `settings_modal.rs`'s `theme_import_error` is — only this view ever
-/// reads or writes them.
+/// "Add Font" popup, mounted while `font_import_modal_open`.
 pub struct FontImportModal {
     state: Entity<AppState>,
     error: Option<String>,
-    /// Set after a *successful* import that's missing a bold and/or italic
-    /// face (`font_import::missing_style_warning`) — the font is imported
-    /// and usable, this just tells the user up front that Bold/Italic won't
-    /// visibly do anything for it, rather than them discovering that later.
-    /// Keeps the modal open (unlike a clean success) so the message is
-    /// actually seen instead of flashing shut immediately.
+    /// Success with a missing bold/italic face; keeps the modal open.
     warning: Option<String>,
 }
 
@@ -41,10 +29,7 @@ impl FontImportModal {
         cx.notify();
     }
 
-    /// Native open dialog (same `prompt_for_paths` used elsewhere — it
-    /// can't filter by extension, so an unsupported pick surfaces as an
-    /// inline error instead of being filtered out of the picker), then
-    /// `font_import::install_from_path` does the actual parse+register.
+    /// The native dialog can't filter by extension.
     fn browse(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let paths_rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
@@ -77,9 +62,7 @@ impl FontImportModal {
                     Ok(outcomes) => {
                         this.error = None;
                         this.warning = crate::font_import::missing_style_warning(&outcomes);
-                        // Only auto-close on a clean success — a warning
-                        // stays on screen until the user dismisses it, or
-                        // this defeats the point of warning them at all.
+                        // Stay open if there is a warning.
                         if this.warning.is_none() {
                             this.state.update(cx, |s, cx| {
                                 s.close_font_import_modal();
@@ -201,10 +184,6 @@ impl Render for FontImportModal {
     }
 }
 
-/// Same button shape as `close_confirm.rs`'s `close_confirm_button` — kept
-/// as its own copy rather than shared, since the two panels' button rows
-/// have no other coupling and a shared helper would just be an extra
-/// indirection for four lines of styling.
 fn font_import_button(
     id: &'static str,
     label: &'static str,

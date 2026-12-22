@@ -1,11 +1,7 @@
 use crate::docx_parser::Paragraph;
 
 pub fn export_to_markdown(paragraphs: &[Paragraph], content: &str) -> String {
-    /*
-     * Converts document to markdown with heading hierarchy:
-     * Pockets → H1 (#), Hats → H2 (##), Blocks → H3 (###), Tags → H4 (####)
-     * All other formatting ignored.
-     */
+    // Markdown export: Pocket/Hat/Block/Tag become H1-H4.
     let lines = content.split('\n');
     let mut markdown = String::new();
 
@@ -26,9 +22,7 @@ pub fn export_to_markdown(paragraphs: &[Paragraph], content: &str) -> String {
 }
 
 pub fn save_markdown_file(path: &std::path::Path, markdown: &str) -> std::io::Result<()> {
-    /*
-     * Saves markdown string to file with .md extension.
-     */
+    // Saves next to the document as `.md`.
     use std::fs;
 
     let md_path = path.with_extension("md");
@@ -41,12 +35,6 @@ mod tests {
     use super::*;
     use crate::docx_parser::{Alignment, Run};
 
-    /// Direct, dependency-free check of the export function itself — the
-    /// end-to-end version (building the document through the real
-    /// `AppState::apply_card_style`, proving the whole ribbon/keybind →
-    /// export pipeline works now that `apply_card_style` sets
-    /// `Paragraph.heading`) lives in `state.rs`, where the hermetic
-    /// `make_state_with_paragraphs` test helper already exists.
     #[test]
     fn export_to_markdown_maps_heading_1_through_4_and_leaves_body_text_alone() {
         let para = |heading: u8, text: &str| Paragraph {
@@ -57,7 +45,7 @@ mod tests {
             }],
             heading,
             alignment: Alignment::default(),
-            unsupported_xml: None,
+            ..Default::default()
         };
         let paragraphs = vec![
             para(1, "Case Title"),

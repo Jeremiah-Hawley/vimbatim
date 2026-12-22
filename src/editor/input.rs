@@ -2,9 +2,8 @@
 
 use crate::app::command::AppCommand;
 
-/// Translates an editor keystroke into an application command when the active
-/// editing mode owns it. Platform focus, scrolling, and clipboard work stay in
-/// the view adapter.
+/// Translates a keystroke into an app command; focus, scroll and clipboard stay in the view
+/// adapter.
 pub(crate) trait InputStrategy {
     fn command(&self, key: &str, shift: bool, key_char: Option<&str>) -> Option<AppCommand>;
 }

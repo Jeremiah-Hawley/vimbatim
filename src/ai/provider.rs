@@ -67,9 +67,7 @@ impl Drop for Handle {
         self.cancel()
     }
 }
-/// Runs an agent CLI for one turn, shared by every provider: writes `prompt`
-/// to stdin, turns each stdout line into events with `parse`, and if the
-/// stream ends without `Done` or `Error`, reports the tail of stderr.
+/// One agent CLI turn: prompt to stdin, parse stdout lines; report stderr's tail if no Done/Error.
 pub fn spawn_streaming(
     mut cmd: Command,
     cli: &Path,

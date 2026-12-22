@@ -77,9 +77,7 @@ impl AiSidebar {
         }
         cx.stop_propagation();
     }
-    /// The block and byte under `pos`. Blocks are stacked in draw order, so
-    /// it's the last one starting above the mouse; a point beside or below
-    /// its text lands on the nearest end of a line.
+    /// Blocks are stacked in draw order: take the last one starting above the mouse.
     fn hit(&self, pos: Point<Pixels>) -> Option<selection::Pos> {
         let k = self
             .blocks
@@ -621,9 +619,7 @@ impl Render for AiSidebar {
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, e: &MouseDownEvent, window, cx| {
-                                    // The layout is the focused one only if
-                                    // the box was already focused; the first
-                                    // click just focuses, cursor at the end.
+                                    // The first click only focuses, leaving the cursor at the end.
                                     if this.focus.is_focused(window) {
                                         let i = match this
                                             .input_layout
@@ -715,9 +711,7 @@ mod tests {
 
     const WIDTH: f32 = 300.;
 
-    /// Every piece of chat text must lie inside the sidebar. GPUI measures
-    /// a flex-row child at its unwrapped width, so a missing `min_w_0`
-    /// lets a long line run off the right edge.
+    /// GPUI measures flex-row children unwrapped; without `min_w_0` long lines overflow.
     #[gpui::test]
     fn chat_text_stays_inside_the_sidebar(cx: &mut TestAppContext) {
         let long = "word ".repeat(80);

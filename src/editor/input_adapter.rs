@@ -16,38 +16,17 @@ impl TextEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        /*
-         * The actual key-handling logic `handle_key_down` used to contain
-         * directly, now parameterized so both a live `KeyDownEvent` and a
-         * replayed macro keystroke (which has no `KeyDownEvent` to unpack)
-         * funnel through the same path.
-         *
-         * Platform-modifier (Ctrl/Cmd) combinations are deliberately passed
-         * through so global actions (toggle-settings, new-tab, etc.) can
-         * fire normally — and deliberately excluded from macro-recording
-         * capture below, an explicit scope decision (macros cover vim's
-         * own keystroke stream, not app-global shortcuts).
-         * Only pure character input, space, enter, tab, and backspace are
-         * consumed. scroll_to_cursor is called at every exit point so the
-         * cursor line stays visible regardless of which key moved it.
-         */
+        // Shared by live key events and macro replay. Ctrl/Cmd combos pass through to global
+        // actions and are not recorded in macros.
         if control || platform {
             self.process_key_ctrl_combo(key, shift, cx);
             return;
         }
 
-        // Macro recording capture (user-requested `q`/`@` macros, not part
-        // of the written spec): record this keystroke iff a
-        // recording was already active *before* dispatch and is *still*
-        // active *after* — excluding the `q<register>` pair that starts a
-        // recording (not yet active beforehand) and the bare `q` that ends
-        // one (no longer active afterward), so only the macro's actual
-        // content is captured.
+        // Record only if recording both before and after dispatch, which excludes `q<reg>` and the
+        // closing `q`.
         let was_recording = self.state.read(cx).vim_is_recording_macro();
-        // `.`-repeat change capture (spec 5.5) — unlike macro recording,
-        // this appends *before* dispatch, since the keystroke that
-        // completes the operator (ending the recording) must still be
-        // captured; see `vim_is_recording_change`'s doc comment.
+        // `.` capture appends before dispatch so the completing keystroke is included.
         if self.state.read(cx).vim_is_recording_change() {
             self.state.update(cx, |state, _cx| {
                 state.record_change_key(key, shift, key_char)
@@ -62,24 +41,11 @@ impl TextEditor {
     }
 
     fn process_key_ctrl_combo(&mut self, key: &str, shift: bool, cx: &mut Context<Self>) {
-        /*
-         * Handles Ctrl/Cmd-modified keystrokes — split out of `process_key`
-         * so its early `return` doesn't also need to skip macro-recording
-         * capture (Ctrl combos are app-global shortcuts, not part of vim's
-         * own keystroke stream, and are never recorded into a macro).
-         *
-         * Copy/Cut/Paste/Undo/Redo/SelectAll/Bold/Underline used to be
-         * hardcoded here. They're now configurable GPUI actions
-         * (`src/keybinds.rs`, handled in `main_window.rs`) — leaving them
-         * here too would have them permanently shadowed anyway: GPUI stops
-         * an event's propagation once a keybinding's action handler runs,
-         * so this raw key-event path never actually fired for them once a
-         * matching binding existed (confirmed the hard way — Ctrl+B here
-         * never fired while Ctrl+B was also bound to ToggleSidebar).
-         */
+        // Ctrl/Cmd keys. Anything with a GPUI keybinding never reaches here (the action stops
+        // propagation).
         match key {
             "o" => {
-                // Ctrl+O: jump list back (spec 5.5). Vim-specific, out of
+                // Ctrl+O: jump list back. Vim-specific, out of
                 // scope for the configurable keybind system.
                 self.state
                     .update(cx, |state, _cx| state.vim_jump_backward());
@@ -87,18 +53,13 @@ impl TextEditor {
                 self.scroll_to_cursor(cx);
             }
             "i" => {
-                // Ctrl+I: jump list forward (spec 5.5). Vim-specific, out of
+                // Ctrl+I: jump list forward. Vim-specific, out of
                 // scope for the configurable keybind system.
                 self.state.update(cx, |state, _cx| state.vim_jump_forward());
                 cx.notify();
                 self.scroll_to_cursor(cx);
             }
-            // Ctrl+R: real vim's Redo, in Normal mode only — the app's own
-            // configurable Redo keybind defaults to Ctrl+Y instead (see
-            // `keybinds.rs`), so this doesn't collide with it; Ctrl+R itself
-            // has no default binding and was previously a complete no-op
-            // here. Gated the same way `process_key_plain` reads vim state,
-            // just below, since this function otherwise reads none.
+            // Ctrl+R is vim Redo, Normal mode only.
             "r" => {
                 let (vim_enabled, vim_mode) = {
                     let state = self.state.read(cx);
@@ -116,9 +77,7 @@ impl TextEditor {
                     cx.notify();
                 }
             }
-            // Ctrl+Left/Right jump by word; Ctrl+Home/End jump to document start/end
-            // (spec 4.1). Shift+Ctrl+<key> extends the selection instead of just
-            // moving (spec 4.3). Plain (unmodified) arrow/Home/End are handled below.
+            // Ctrl+Left/Right word jump, Ctrl+Home/End document ends; Shift extends.
             "left" => {
                 self.state.update(cx, |state, _cx| {
                     if shift {
@@ -139,20 +98,7 @@ impl TextEditor {
                 });
                 cx.notify();
             }
-            // Ctrl+Up/Down jump a whole paragraph, the vertical counterpart
-            // to Ctrl+Left/Right's word jump (beta feedback). Reuses the
-            // paragraph motions vim's `{`/`}` already go through, so a
-            // "paragraph" means the same thing to both — a completely blank
-            // line. Lands here rather than in the configurable keybind system
-            // for the same reason as its neighbours: it only makes sense with
-            // editor focus, and plain Up/Down are handled as raw keys too
-            // (`process_key_plain`'s visual-row branch).
-            //
-            // These deliberately do not extend on Shift. `move_paragraph_*`
-            // clears the selection outright, and there is no
-            // `extend_paragraph_*` to pair with; wiring Shift to a
-            // selection-clearing move would read as a broken extend rather
-            // than an unimplemented one.
+            // Paragraph jump; Shift doesn't extend (there is no `extend_paragraph_*`).
             "up" => {
                 self.state
                     .update(cx, |state, _cx| state.move_paragraph_backward());
@@ -183,11 +129,7 @@ impl TextEditor {
                 });
                 cx.notify();
             }
-            // Ctrl+Backspace deletes the previous word (spec bugfix/QoL
-            // task 8). Content-editing key, so it lives here rather than
-            // the global keybind/action system (`src/keybinds.rs`) —
-            // it only makes sense with editor focus, same reasoning as
-            // Ctrl+Left/Right/Home/End/O/I above.
+            // Ctrl+Backspace deletes the previous word.
             "backspace" => {
                 self.state.update(cx, |state, cx| {
                     state.delete_word_backward();
@@ -207,19 +149,6 @@ impl TextEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        /*
-         * Handles every non-Ctrl/Cmd keystroke: vim-mode routing plus the
-         * plain-editor fallback. Split out of `process_key` so macro
-         * recording can wrap this call without also capturing Ctrl combos
-         * (handled separately by `process_key_ctrl_combo`).
-         */
-        // Vim mode routing (Task D). Insert mode behaves like the plain
-        // editor below except for Escape, which nothing in the plain-editor
-        // match block otherwise handles. The other four modes route through
-        // handle_vim_key first; it returns false only for Normal-mode
-        // navigation keys it deliberately lets fall through (see its own
-        // doc comment) — everything else it returns true for is fully
-        // handled here and shouldn't reach the plain-editor logic below.
         if key == "escape" && self.state.read(cx).ui().brush.is_some() {
             self.state.update(cx, |state, _cx| {
                 let armed = state.ui().brush.clone().unwrap();
@@ -260,34 +189,20 @@ impl TextEditor {
                 }
                 // else: fall through to the plain-editor handling below.
             } else {
-                // 'j'/'k' need the current viewport's wrap layout (GPUI
-                // context `handle_vim_key` doesn't have), so they're
-                // special-cased here rather than dispatched through
-                // AppState — mirroring how plain Up/Down are handled below,
-                // and reusing the same visual-row-aware movement so j/k
-                // feel identical to the arrow keys on this app's wrapped
-                // content rather than vim's logical-line semantics (a
-                // deliberate UX choice for this heavily-wrapping app).
-                // Intercepted in Normal mode (moves the cursor) and Visual/
-                // VisualLine (extends the selection, spec 5.6) with no
-                // pending find/gg trigger *and* no pending `d`/`y`/`c`
-                // operator — otherwise 'j'/'k' must reach `handle_vim_key`
-                // so a pending `f`/`t` can treat them as a target character
-                // (e.g. completing `fj`), or a pending operator can abandon
-                // itself cleanly via `complete_vim_operator` (without this,
-                // `dj` would silently move the cursor via
-                // `move_cursor_visual_row` below and leave `d` dangling for
-                // the *next* keystroke to complete instead). Also gated on
-                // `!shift` (Task I) — shift+j is `J` (join lines, spec
-                // 5.5), a completely different command that must reach
-                // `handle_vim_key` instead of being swallowed as "move down".
+                // j/k move by visual row, which needs the wrap layout. Not when an operator or find
+                // is pending (`dj`, `fj`), nor with shift (`J`).
                 let no_pending_motion = self.state.read(cx).vim_pending_trigger().is_none()
                     && self.state.read(cx).vim_pending_operator().is_none();
                 let no_pending_trigger = no_pending_motion
                     && self
                         .tab_index(cx)
                         .and_then(|i| self.state.read(cx).workspace().tabs.get(i))
-                        .is_none_or(|tab| tab.vim_keybind_seq.is_empty());
+                        .is_none_or(|tab| {
+                            tab.vim_keybind_seq.is_empty()
+                                && tab.vim_pending_text_object_prefix.is_none()
+                                && !tab.vim_pending_replace
+                                && !tab.vim_pending_register_select
+                        });
                 let is_visual = matches!(vim_mode, VimMode::Visual | VimMode::VisualLine);
                 if (vim_mode == VimMode::Normal || is_visual)
                     && no_pending_trigger
@@ -307,27 +222,8 @@ impl TextEditor {
                     return;
                 }
 
-                // H/M/L: top/middle/bottom of the *visible* viewport (spec
-                // 5.2) — needs the live scroll offset and visual-row
-                // layout, same GPUI-context reason as j/k above. Resolves
-                // down to a plain logical line number and hands off to
-                // `vim_move_to_line_first_nonblank`, which doesn't need to
-                // know anything about viewports.
-                //
-                // Bug report: landed on the wrong row whenever a card-style
-                // row (Pocket/Block/Tag/Cite/heading) sat above the
-                // viewport. Root cause: dividing the raw scroll offset by a
-                // single `line_height` assumes every row is the same
-                // height, but an oversized row reserves extra blank
-                // *display* spacer rows (`expand_rows_for_display`) that
-                // push everything after it down — `cursor_scroll_geometry`
-                // already accounts for this by translating through
-                // `display_to_wrap`; this now does the same translation in
-                // the opposite direction (pixels -> display row -> real
-                // content row), reusing the identical "a spacer slot
-                // belongs to the nearest real row before it" rule
-                // `line_col_from_mouse_position` already established for
-                // clicks landing on one.
+                // H/M/L need the viewport. Map pixels through display rows, since oversized rows
+                // add spacer rows.
                 if (vim_mode == VimMode::Normal || is_visual)
                     && no_pending_trigger
                     && shift
@@ -388,23 +284,8 @@ impl TextEditor {
                     }
                 }
 
-                // Real vim's `zz`/`zt`/`zb` (center/scroll-to-top/scroll-
-                // to-bottom the viewport on the cursor's line) — needs live
-                // scroll-handle geometry, same GPUI-context reason j/k and
-                // H/M/L above are intercepted here rather than reaching
-                // `AppState::handle_vim_key`. Piggybacks on the z-leader
-                // custom-keybind buffer (`vim_keybind_seq`) that the first
-                // `z` keystroke already starts via the ordinary catch-all
-                // below — only *after* that buffer already holds exactly
-                // "z" does this claim the second keystroke, so every other
-                // zX default/custom binding (zs, zn, zy, ...) is completely
-                // unaffected and still resolves through the normal path.
-                // `zz`/`zt`/`zb` are deliberately no longer in
-                // `VimKeybinds::defaults()` (see `vim_keybinds.rs`'s
-                // `NATIVE_VIM_SEQUENCES`) — without this intercept they'd
-                // fall through to `continue_vim_keybind_sequence`, resolve
-                // to `VimLookup::None`, and silently do nothing, which is
-                // exactly the reported bug.
+                // `zz`/`zt`/`zb` need scroll geometry. Claimed only when the sequence buffer holds
+                // "z", so other z bindings are unaffected.
                 if vim_mode == VimMode::Normal
                     && no_pending_motion
                     && !shift
@@ -430,47 +311,17 @@ impl TextEditor {
                             "b" => self.scroll_to_cursor_bottom(cx),
                             _ => unreachable!(),
                         }
-                        // Bug report: the view didn't move until the *next*
-                        // keystroke. The scroll helpers only call
-                        // `scroll_handle.set_offset` — they never request a
-                        // repaint, and this is the one branch in this file
-                        // that changes the offset without also mutating state.
-                        // Every other caller gets its frame for free from an
-                        // accompanying `state.update(.., cx.notify())` (the
-                        // `scroll_to_cursor` sites) or notifies explicitly
-                        // (read mode's `page_scroll`, `:879`); the
-                        // `state.update` above takes `_cx` because it only
-                        // clears the sequence buffer. So nothing scheduled a
-                        // frame, and the new offset sat unpainted until an
-                        // unrelated key (w/e/b) caused one.
-                        //
-                        // Deliberately notified here rather than inside the
-                        // three helpers: `scroll_to_cursor_centered` is also
-                        // called from inside `render()` (the
-                        // `pending_scroll_to_cursor` drain), where notifying
-                        // would dirty the view mid-paint and cost an extra
-                        // frame every time the Nav menu jumps to a line.
+                        // Scroll helpers don't repaint, so notify here (not inside them: one is
+                        // called from `render()`).
                         cx.notify();
                         return;
                     }
                 }
 
-                // 0/^/Home/End retain visual-row navigation. Bare $ now
-                // falls through to the shared paragraph-end motion.
-                // Deliberately does NOT cover an operator's pending target
-                // (`d$`/`c$`/`D`/`C`) — confirmed with the reporter that
-                // those should keep deleting to the end of the paragraph,
-                // which is exactly what gating this on `no_pending_trigger`
-                // (already excludes a pending operator) achieves: with one
-                // pending, this block is skipped and the key falls through
-                // to `handle_vim_key` below, which still resolves `$`/`0`/
-                // `^`/Home/End through the unchanged, logical-line
-                // `resolve_vim_motion` arms.
+                // 0/^/$/Home/End go by visual row, but not as operator targets (`d$` still goes to
+                // paragraph end).
                 if (vim_mode == VimMode::Normal || is_visual) && no_pending_trigger {
-                    // Bare "0" only means "start of row" when no count
-                    // digits are already being typed — "10" must still
-                    // accumulate as count 10, not treat its second "0" as
-                    // a motion.
+                    // A "0" after count digits is part of the count.
                     let buf_empty = self
                         .tab_index(cx)
                         .and_then(|i| {
@@ -497,16 +348,7 @@ impl TextEditor {
                     }
                 }
 
-                // `@`/`@<register>`/`@@` macro replay (user-requested, not
-                // part of editor_instructions.md) — kept entirely here
-                // rather than in `AppState::handle_vim_key`
-                // since replaying re-enters `process_key` with full GPUI
-                // context, which `AppState` doesn't have. Normal-mode only
-                // (unlike `q` recording start/stop, which — being purely
-                // state bookkeeping with no GPUI dependency — lives in
-                // `AppState` and is reachable from Visual mode too via the
-                // shared dispatcher; narrowing replay to Normal mode is a
-                // deliberate, documented scope limit for this pass).
+                // `@` replay lives here because it re-enters `process_key`. Normal mode only.
                 if vim_mode == VimMode::Normal && no_pending_trigger {
                     if self.macro_at_pending {
                         self.macro_at_pending = false;
@@ -529,19 +371,12 @@ impl TextEditor {
                     }
                 }
 
-                // `"+p`/`"+P` (spec 5.8's clipboard register, read
-                // direction): `state.rs` can't reach the OS clipboard
-                // itself, so when the `+` register is about to be pasted
-                // from, read it here (this is the only layer with `cx`)
-                // and stage it into the register the ordinary,
-                // GPUI-unaware paste path already knows how to read.
+                // `"+p`: only this layer can read the OS clipboard, so stage it into the register
+                // first.
                 if (key == "p") && self.state.read(cx).vim_selected_register() == Some('+') {
                     if let Some(item) = cx.read_from_clipboard() {
                         if let Some(text) = item.text() {
-                            // The clipboard's rich metadata rides along when
-                            // this app wrote it, so `"+p` restores formatting
-                            // the same way Ctrl+V does; another app's
-                            // clipboard has none and pastes plain.
+                            // Our rich metadata keeps formatting on `"+p`.
                             let metadata = item.metadata().map(|m| m.to_string());
                             self.state.update(cx, |state, _cx| {
                                 state.set_register('+', text.to_string(), metadata)
@@ -592,15 +427,7 @@ impl TextEditor {
             }
         }
 
-        // Up/Down move by *visual* row (not logical line) so wrapped lines'
-        // continuation rows are reachable — handled separately from the
-        // match below since it needs the current viewport's wrap layout,
-        // not just a plain AppState mutation. Extends instead of moving
-        // when Shift is held (the plain editor's own convention) OR vim is
-        // in Visual/VisualLine mode — reached here (rather than being
-        // handled above) precisely when vim's own j/k branch let Up/Down
-        // fall through, which requires extending too or it would silently
-        // clear the active selection via a plain, non-extending move.
+        // Up/Down move by visual row; extend with Shift or in Visual mode.
         if key == "up" || key == "down" {
             let vim_visual =
                 vim_enabled && matches!(vim_mode, VimMode::Visual | VimMode::VisualLine);
@@ -624,11 +451,6 @@ impl TextEditor {
             return;
         }
 
-        // Home/End, reached here rather than above precisely when vim is
-        // disabled or in Insert mode — the vim-Normal/Visual case is
-        // already handled above (same visual-row logic, see
-        // `move_cursor_to_row_edge`'s doc comment), and an operator-pending
-        // Home/End (`dEnd`) is consumed before ever reaching this point.
         if key == "home" || key == "end" {
             let edge = if key == "home" {
                 RowEdge::Start
@@ -650,20 +472,7 @@ impl TextEditor {
     }
 
     fn replay_macro(&mut self, register: char, window: &mut Window, cx: &mut Context<Self>) {
-        /*
-         * Replays a recorded macro (`@<register>`) by feeding
-         * its captured keystrokes back through `process_key` one at a
-         * time, in order — the same function a live keypress reaches, so
-         * replay re-triggers the exact same mode-aware routing (Insert/
-         * Normal/Visual, motions, H/M/L, j/k, etc.) a real keystroke would.
-         *
-         * The key vector is read and cloned *before* the loop starts, with
-         * that borrow fully released before any `process_key` call — each
-         * of those does its own `self.state.update`/`read`, and GPUI
-         * panics if one of those runs while another is still open on the
-         * same entity, which would happen if this loop were written inside
-         * a `self.state.update(...)` closure instead.
-         */
+        // Clone the keys and release the borrow before replaying: nested `state.update` panics.
         self.state.update(cx, |state, _cx| {
             state.set_vim_last_macro_register(register);
         });

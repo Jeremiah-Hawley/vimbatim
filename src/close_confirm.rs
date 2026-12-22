@@ -4,15 +4,7 @@ use gpui::*;
 use crate::state::{AppState, PendingClose};
 use crate::theme::Palette;
 
-/// Save/Discard/Cancel confirmation for closing a dirty tab or the whole
-/// app, shown whenever `AppState.pending_close` is `Some` (set by
-/// `AppState::request_close_tab`/`request_close_app`).
-///
-/// Mirrors `settings_modal.rs`'s backdrop+centred-panel convention: this
-/// view is always fully constructed, and `MainWindow` conditionally mounts
-/// it (`.when(pending_close.is_some(), ...)`) rather than this view hiding
-/// itself — so `render()` can assume `pending_close` is `Some` (the `None`
-/// branch below is a defensive fallback, not an expected path).
+/// Save/Discard/Cancel dialog, mounted by `MainWindow` only while `pending_close` is `Some`.
 pub struct CloseConfirm {
     state: Entity<AppState>,
 }
@@ -68,11 +60,7 @@ impl Render for CloseConfirm {
             .child(
                 div()
                     .id("close-confirm-panel")
-                    // Stops the backdrop's cancel handler above from firing
-                    // for clicks inside the panel itself — see
-                    // settings_modal.rs's identical guard for why a no-op
-                    // handler alone isn't enough (mouse events keep
-                    // bubbling unless something calls stop_propagation).
+                    // Keeps clicks inside the panel from reaching the backdrop's cancel handler.
                     .on_mouse_down(MouseButton::Left, |_ev, _window, cx| cx.stop_propagation())
                     .flex()
                     .flex_col()
@@ -113,11 +101,7 @@ impl Render for CloseConfirm {
                                 "Discard",
                                 p,
                                 cx.listener(|this, _ev, _window, cx| {
-                                    // Read whether this resolves an app-close *before*
-                                    // confirm_close_discard consumes pending_close —
-                                    // this pure state layer has no way to call
-                                    // cx.quit() itself, so the GPUI view here is the
-                                    // one place that does it once the state settles.
+                                    // Read before `confirm_close_discard` consumes `pending_close`.
                                     let was_app = matches!(
                                         this.state.read(cx).ui().pending_close,
                                         Some(PendingClose::App)
@@ -141,14 +125,7 @@ impl Render for CloseConfirm {
                                         this.state.read(cx).ui().pending_close,
                                         Some(PendingClose::App)
                                     );
-                                    // confirm_close_save reports whether everything
-                                    // it touched actually persisted (a tab with no
-                                    // file_path — no "Save As" flow to fall back to
-                                    // — can't be saved, and is left open/dirty
-                                    // rather than silently discarded). Only quit
-                                    // when that's true; otherwise the dialog closes
-                                    // but the app stays up with the dirty tab(s)
-                                    // still open.
+                                    // Quit only if everything persisted; unsaveable tabs stay open.
                                     let persisted = this.state.update(cx, |s, cx| {
                                         let persisted = s.confirm_close_save();
                                         cx.notify();
@@ -165,10 +142,6 @@ impl Render for CloseConfirm {
     }
 }
 
-/// One panel button. `on_click` is what `cx.listener(...)` produces at the
-/// call site (`impl Fn(&ClickEvent, &mut Window, &mut App) + 'static`, i.e.
-/// `Div::on_click`'s own parameter type) — not the raw
-/// `Fn(&mut CloseConfirm, ...)` closure passed *into* `cx.listener`.
 fn close_confirm_button(
     id: &'static str,
     label: &'static str,

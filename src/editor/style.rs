@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{OnceLock, RwLock};
 
-use crate::docx_parser::{Paragraph, Run};
+use crate::docx_parser::{CardStyle, Paragraph, Run};
 
 /// Monospace glyph advance as a fraction of its font size.
 pub(crate) const CHAR_ADVANCE_RATIO: f32 = 8.4 / 14.0;
@@ -22,7 +22,6 @@ pub(crate) fn heading_font_size_px(heading: u8, zoom: f32) -> Option<f32> {
     }
 }
 
-/// Font size used to reserve a paragraph's visual row.
 pub(crate) fn line_font_px(
     para: Option<&crate::docx_parser::Paragraph>,
     zoom: f32,
@@ -34,27 +33,13 @@ pub(crate) fn line_font_px(
     if para.heading == 4 {
         return normal_size_px * zoom;
     }
-    // Emphasis runs are no longer excluded. They were, because the quantum
-    // used to be a whole line: one emphasized word in a plain paragraph cost
-    // the entire paragraph a full extra line of spacing (that bug report is
-    // what added the filter). With `ROW_SUBDIVISIONS` the same run now costs
-    // a fraction of a line, which is small enough to be the honest answer —
-    // and excluding it is what left an emphasis box painting outside the row
-    // reserved for it, overlapping the box on the line above.
     let run_max_px = para
         .runs
         .iter()
-        .filter(|r| r.size > 0 && r.style != Some(crate::docx_parser::CardStyle::Cite))
+        .filter(|r| r.size > 0 && r.style != Some(CardStyle::Cite))
         .map(|r| r.size as f32 / 2.0 * zoom)
         .fold(0.0_f32, f32::max);
-    // An explicit run-level size (card styles always set one, covering the
-    // whole line) already reflects what's actually drawn and wins over the
-    // heading fallback below it — using both would over-reserve whenever the
-    // card style's real size is smaller than its heading level's generic
-    // default (e.g. Tag: 13px run size vs. heading level 4's 16px fallback),
-    // padding in a spurious blank row under every Tag line. `heading_px` is
-    // only relevant when no run carries an explicit size — plain document
-    // headings with no card-style override.
+    // A run size wins over the heading fallback; using both would over-reserve.
     let heading_px = heading_font_size_px(para.heading, zoom).unwrap_or(0.0);
     if run_max_px > 0.0 {
         run_max_px
@@ -73,9 +58,7 @@ mod tests {
         assert_eq!(heading_font_size_px(2, 1.5), Some(30.0));
     }
 
-    /// A Word file names Word's fonts; those paint in the bundled stand-in
-    /// with the same character widths. Anything unbundled has no answer, so
-    /// callers fall back to the document's body font.
+    /// Word fonts paint in bundled stand-ins with the same widths.
     #[test]
     fn render_font_maps_word_fonts_to_their_stand_ins() {
         assert_eq!(render_font("Calibri").as_deref(), Some(CARLITO));
@@ -107,9 +90,7 @@ mod tests {
         (para, spans)
     }
 
-    /// Wrap and click math must measure what's painted: a run with no font
-    /// of its own paints in the document's body font, so it's measured in it
-    /// too — not in `FONT_FAMILY`.
+    /// Wrap and click math must measure the font that is painted.
     #[test]
     fn effective_char_font_falls_back_to_the_body_font() {
         let (para, spans) = para_with_runs(&[None, Some("Georgia"), Some("Times New Roman")]);
@@ -119,9 +100,6 @@ mod tests {
         assert_eq!(font(4), CARLITO, "unbundled font: body font");
     }
 
-    /// Click-to-position uses one mean advance per font. Re-measured from
-    /// the bundled files the same way `SERIF_CHAR_ADVANCE_RATIO` was, so a
-    /// font update can't leave a stale constant behind.
     #[test]
     fn stand_in_advance_ratios_match_the_bundled_files() {
         fn mean_advance(bytes: &[u8]) -> f32 {
@@ -160,72 +138,30 @@ mod tests {
 }
 
 // Font selection and per-character metrics are presentation policy, not GPUI view code.
-/// A literal, well-known monospace family name rather than the generic
-/// CSS-style alias `"monospace"`. GPUI's font matching (`cosmic_text`'s
-/// `load_family`) filters real system fonts by an *exact string* match
-/// against each font file's own embedded family name — no font ever
-/// declares its family as literally "monospace", so that name always
-/// missed and fell through to GPUI's hardcoded fallback stack, which
-/// resolves each candidate at default weight/style, discarding any
-/// requested bold/italic before it ever reaches font matching. Separately,
-/// `find_best_match` short-circuits (`candidates.len() == 1 => Ok(0)`)
-/// without checking weight/style whenever the resolved family has only one
-/// loaded face — together these silently dropped every bold/italic
-/// request. "DejaVu Sans Mono" ships with separate Book/Bold/Oblique/Bold
-/// Oblique faces under one family name on essentially all Linux/WSL
-/// systems, giving `find_best_match` real candidates to choose between.
+/// A real family name: GPUI matches names exactly, and "monospace" fell back to a stack that loses
+/// bold/italic.
 pub(crate) const FONT_FAMILY: &str = "DejaVu Sans Mono";
 
-/// The one other font this app can vouch for the same way it vouches for
-/// `FONT_FAMILY`: bundled (`main.rs`'s `load_bundled_fonts`) with all 4
-/// weight/style faces, so GPUI's `find_best_match` short-circuit (see
-/// `FONT_FAMILY`'s own doc comment) can't silently drop bold/italic for it.
-/// Not literally "Georgia" (the font a tester actually asked for) — Georgia
-/// is a proprietary Microsoft font with no redistribution rights, so it
-/// can't be bundled the same way. `formatting_ribbon.rs`'s Font Family
-/// picker only offers `CURATED_FONTS`, not every font installed on the
-/// host, specifically so a selection always renders correctly; a `run.font`
-/// read from a real imported `.docx` (naming e.g. actual Georgia, Calibri,
-/// Times New Roman) still round-trips on save, it just isn't rendered as
-/// that font on screen — see `apply_run_style`.
+/// Bundled with all four faces; GPUI drops bold/italic for single-face families.
 pub(crate) const CURATED_SERIF_FONT: &str = "DejaVu Serif";
 
-/// Bundled, freely-licensed (SIL OFL) stand-ins for proprietary Word fonts,
-/// with the same character widths, so a Word document wraps where Word
-/// wraps it. See `WORD_FONT_STAND_INS`.
+/// Bundled OFL stand-ins with the same widths as Word fonts.
 pub(crate) const CARLITO: &str = "Carlito";
 pub(crate) const GELASIO: &str = "Gelasio";
 
-/// Word font → the bundled stand-in that paints in its place. Calibri is
-/// Verbatim's and Word's default, so most debate files are set in it; Georgia
-/// was the serif a tester first asked for. The *Word* name is what the picker
-/// offers and what gets saved, so the file still opens in the real font in
-/// Word — only Vimbatim's own rendering substitutes.
+/// Word font -> stand-in painted in its place; the Word name is what gets saved.
 pub(crate) const WORD_FONT_STAND_INS: &[(&str, &str)] =
     &[("Calibri", CARLITO), ("Georgia", GELASIO)];
 
 pub(crate) const CURATED_FONTS: &[&str] = &[FONT_FAMILY, CURATED_SERIF_FONT, "Calibri", "Georgia"];
 
-/// A user-imported font family (`font_import.rs`), registered at runtime
-/// rather than baked into `CURATED_FONTS`. `ratio` is `char_advance_ratio`'s
-/// equivalent for this family — same "advance as a fraction of font size"
-/// idea as `SERIF_CHAR_ADVANCE_RATIO`, but measured automatically (via
-/// `measure_advance_ratio`, real glyph shaping) instead of hand-derived,
-/// since there's no fixed set of imported fonts to hand-tune for. `dir` is
-/// where its face files live under `recovery::app_data_dir()`, kept so
-/// removing the font can delete them.
+/// A user-imported font: measured advance ratio and the directory holding its faces.
 struct ImportedFontMeta {
     ratio: f32,
     dir: PathBuf,
 }
 
-/// Fonts the user has imported this run (or reloaded from disk at startup —
-/// see `font_import::load_persisted`), keyed by family name. Lives here
-/// rather than on `AppState`: every consumer (`render_font`,
-/// `effective_char_font`, `effective_char_advance_ratio`,
-/// `visual_rows_for_viewport`) is a free function taking `Option<&Paragraph>`
-/// data, not an `AppState` handle, so threading it through as a parameter
-/// would touch every call site for no benefit over one process-wide table.
+/// Global because its readers are free functions without an `AppState`.
 static IMPORTED_FONTS: OnceLock<RwLock<HashMap<String, ImportedFontMeta>>> = OnceLock::new();
 
 fn imported_fonts() -> &'static RwLock<HashMap<String, ImportedFontMeta>> {
@@ -255,9 +191,6 @@ pub(crate) fn all_curated_font_names() -> Vec<String> {
     names
 }
 
-/// Registers a newly-imported (or freshly-reloaded) font family so it starts
-/// rendering and appears in the picker. Called by `font_import.rs` after the
-/// faces are already handed to `cx.text_system().add_fonts`.
 pub(crate) fn register_imported_font(name: String, ratio: f32, dir: PathBuf) {
     imported_fonts()
         .write()
@@ -265,13 +198,8 @@ pub(crate) fn register_imported_font(name: String, ratio: f32, dir: PathBuf) {
         .insert(name, ImportedFontMeta { ratio, dir });
 }
 
-/// Drops a font from the picker/render path and returns where its face
-/// files live on disk, for the caller to delete. The face bytes already
-/// handed to `cx.text_system().add_fonts` have no unload API and stay
-/// resident until restart — harmless, since nothing can reach them by name
-/// once this returns, but a run still explicitly naming this font (e.g. a
-/// freshly-reopened `.docx`) falls back to `FONT_FAMILY` immediately, not
-/// just after restart.
+/// Returns the font's directory for the caller to delete. GPUI can't unload faces, so they stay
+/// until restart.
 pub(crate) fn unregister_imported_font(name: &str) -> Option<PathBuf> {
     imported_fonts()
         .write()
@@ -280,16 +208,8 @@ pub(crate) fn unregister_imported_font(name: &str) -> Option<PathBuf> {
         .map(|m| m.dir)
 }
 
-/// The family to actually paint for a font name a document or the picker
-/// uses: the bundled families as themselves, a Word font as its stand-in
-/// (`WORD_FONT_STAND_INS`), an imported font as itself. `None` for anything
-/// else — fonts Vimbatim can't vouch for having real bold/italic faces (see
-/// `apply_run_style`), which callers render in the document's body font.
-///
-/// The one resolver painting, wrapping and click-mapping all go through, so
-/// they can't disagree about which font a character is in. An imported font
-/// is checked first, so a user who imports their own real Calibri gets it
-/// rather than the stand-in.
+/// The family to paint for `name`, used by painting, wrap and click math alike. Imported fonts win
+/// over stand-ins; `None` means use the body font.
 pub(crate) fn render_font(name: &str) -> Option<Cow<'static, str>> {
     if is_imported_font(name) {
         return Some(Cow::Owned(name.to_string()));
@@ -304,29 +224,14 @@ pub(crate) fn render_font(name: &str) -> Option<Cow<'static, str>> {
     }
 }
 
-/// The family a document's body text paints in: its own `<w:docDefaults>`
-/// font when Vimbatim can render it (`render_font`), otherwise
-/// `FONT_FAMILY`. Every Verbatim file names Calibri here, so this is what
-/// makes them paint (and measure) in Carlito.
+/// The document's `<w:docDefaults>` font if renderable, else `FONT_FAMILY`.
 pub(crate) fn body_render_font(doc_default: Option<&str>) -> Cow<'static, str> {
     doc_default
         .and_then(render_font)
         .unwrap_or(Cow::Borrowed(FONT_FAMILY))
 }
 
-/// `CURATED_SERIF_FONT`'s counterpart to `CHAR_ADVANCE_RATIO` below — same
-/// "advance as a fraction of font size" idea, but DejaVu Serif is
-/// proportional (unlike the monospace primary font), so no single ratio is
-/// exact per-character the way `CHAR_ADVANCE_RATIO` is for a font where
-/// every glyph is identically wide. Measured as the mean advance across
-/// a-z/0-9 at the font's own units-per-em (via `ttf_parser`, same
-/// empirical-constant approach `CHAR_ADVANCE_RATIO` itself already uses —
-/// see its doc comment), which is close enough to `CHAR_ADVANCE_RATIO`
-/// (0.6) that this remains a reasonable approximation for click-to-position
-/// and Up/Down column math, the same "not real glyph shaping" tradeoff
-/// `CHAR_ADVANCE_RATIO`'s own doc comment already accepts. Word-wrap
-/// decisions do *not* use this — `visual_rows_for_viewport` measures each
-/// character's real rendered width per font instead.
+/// Mean advance of DejaVu Serif, for click and caret math only; wrapping measures real widths.
 pub(crate) const SERIF_CHAR_ADVANCE_RATIO: f32 = 0.589;
 
 /// Same mean-advance measurement for the bundled Word stand-ins — pinned
@@ -334,20 +239,13 @@ pub(crate) const SERIF_CHAR_ADVANCE_RATIO: f32 = 0.589;
 pub(crate) const CARLITO_CHAR_ADVANCE_RATIO: f32 = 0.470;
 pub(crate) const GELASIO_CHAR_ADVANCE_RATIO: f32 = 0.513;
 
-/// Whether a run should be left unpainted in invisibility mode.
-///
-/// What survives is highlighted text plus every card style:
-/// * `heading != 0` covers Pocket/Hat/Block/Tag, which are paragraph-level
-///   (`CardStyleKind::heading_level`), so the whole line stays.
-/// * Cite is run-level and has no marker of its own — `apply_cite_style` only
-///   sets bold plus `cite_size_half_points` — so it is identified by exactly
-///   that pair. Any other bold run at the configured cite size is
-///   indistinguishable from a real cite and will also stay visible; that is a
-///   limit of how cites are stored, not a choice made here.
-///
-/// Hiding is purely visual — the run keeps its space, so wrap points, click
-/// mapping and cursor math are untouched, and the document itself is never
-/// modified.
+/// Text that invisibility mode reads whatever its size: highlighted, or marked as a cite.
+pub(crate) fn always_read(run: &Run) -> bool {
+    run.highlight || run.style == Some(CardStyle::Cite)
+}
+
+/// Invisibility mode keeps highlighted text and card styles (headings are paragraph-level). Hiding
+/// is visual only; runs keep their space.
 pub(crate) fn run_is_hidden(
     invisibility: bool,
     heading: u8,
@@ -366,13 +264,7 @@ pub(crate) fn run_is_hidden(
     !(card_style_line || highlighted || is_cite)
 }
 
-/// The font size one character actually paints at, mirroring exactly how
-/// The run character `char_idx` falls in, given `spans` from
-/// `paragraph_run_char_spans` (contiguous and in order). A binary search, not
-/// a scan: re-wrap calls this for every character of the document after every
-/// edit, and a highlighted card paragraph can have hundreds of runs, so a
-/// linear scan made each re-wrap (chars × runs). Empty runs (`start == end`)
-/// never match, same as before.
+/// Run containing `char_idx`. Binary search: re-wrap calls this for every character.
 fn span_run<'a>(
     para: Option<&'a Paragraph>,
     spans: &[(usize, usize, usize)],
@@ -385,10 +277,7 @@ fn span_run<'a>(
         .and_then(|&(_, _, run_idx)| para.and_then(|p| p.runs.get(run_idx)))
 }
 
-/// `render()` layers its three sources: a run-level `FontSize` wins (card
-/// styles Pocket/Hat/Block/Tag/Cite and Shrink all set one), otherwise the
-/// paragraph's heading level, otherwise the configured body size. Already
-/// multiplied by `zoom`.
+/// Run size, else heading size, else body size; multiplied by zoom.
 pub(crate) fn effective_char_size_px(
     para: Option<&Paragraph>,
     spans: &[(usize, usize, usize)],
@@ -460,9 +349,7 @@ fn char_object_run<'p>(
     let i = spans.partition_point(|&(_, end, _)| end <= char_idx);
     let &(start, _, _) = spans.get(i)?;
     let run = span_run(para, spans, char_idx)?;
-    // Text typed right after a picture can share its run, so the character
-    // itself has to be the picture's — a picture run is a handful of
-    // characters at most, so this scan is cheap.
+    // Text typed after a picture can share its run, so check the character itself.
     let is_object = run.text.chars().nth(char_idx - start) == Some(crate::docx_parser::OBJECT_CHAR);
     is_object.then_some(run)
 }
@@ -474,14 +361,7 @@ pub(crate) fn note_mark_width_px(size_px: f32) -> f32 {
     size_px * 2.0 * CHAR_ADVANCE_RATIO
 }
 
-/// The font family one character actually paints at — mirrors
-/// `apply_run_style`'s own rule exactly (a renderable `run.font` wins,
-/// anything else inherits the document's body font, `body_font`, from the
-/// row it sits in), so wrap/click/scroll math always measures against the
-/// same font that's actually painted. Measuring unstyled runs in
-/// `FONT_FAMILY` instead of the body font put every click in a Calibri
-/// document on the wrong character. No allocation on the hot path except
-/// for a run naming an imported font, whose name isn't `'static`.
+/// The font a character paints in; wrap and click math must use the same as `apply_run_style`.
 pub(crate) fn effective_char_font<'a>(
     para: Option<&Paragraph>,
     spans: &[(usize, usize, usize)],
@@ -494,15 +374,7 @@ pub(crate) fn effective_char_font<'a>(
         .unwrap_or(Cow::Borrowed(body_font))
 }
 
-/// `column_for_x_in_row`/`x_for_col_in_row`'s per-character advance-ratio
-/// lookup: `CHAR_ADVANCE_RATIO` for the monospace primary font,
-/// `SERIF_CHAR_ADVANCE_RATIO` for the curated serif font, an imported font's
-/// own `measure_advance_ratio` result for anything registered via
-/// `font_import.rs`, mirroring `effective_char_font`'s own font selection
-/// exactly (so click-mapping and wrap agree on which font a character
-/// belongs to, even though wrap uses real glyph measurement and this stays
-/// the cheaper ratio approximation — see `SERIF_CHAR_ADVANCE_RATIO`'s doc
-/// comment for why that's an acceptable tradeoff here).
+/// Advance ratio for click and caret math; font choice must mirror `effective_char_font`.
 pub(crate) fn effective_char_advance_ratio(
     para: Option<&Paragraph>,
     spans: &[(usize, usize, usize)],
@@ -532,23 +404,9 @@ pub(crate) fn line_segments(
     selections: &[(usize, usize)],
     misspelled: &[(usize, usize)],
 ) -> Vec<(usize, usize, SegmentStyle, bool)> {
-    /*
-     * Splits a line of `len` characters into styled segments by merging the
-     * cursor position (if this is the cursor's line) and the selection's
-     * char-column range (if any) into one ordered list of breakpoints, then
-     * classifying each resulting [start, end) run. The cursor always gets
-     * its own single-character segment even where it sits inside a
-     * selection — real editors draw the block cursor on top of selection
-     * highlighting, not the other way around. A cursor sitting past the
-     * last character (end of line) produces a synthetic zero-width segment
-     * (`len, len`) that the renderer turns into a single highlighted space.
-     *
-     * Misspelled ranges are a *third*, orthogonal overlay rather than another
-     * `SegmentStyle` variant: a misspelled word can also be selected, or sit
-     * under the cursor, and those have to keep their own background. So they
-     * contribute breakpoints like the others but come back as the trailing
-     * `bool` on each segment — "paint a squiggle under this run too".
-     */
+    // Splits a line into segments at cursor, selection and misspelled boundaries. The cursor gets
+    // its own segment (on top of selection); past end of line it is `(len, len)`. Misspelled is an
+    // orthogonal flag.
     if cursor_col.is_none() && selections.is_empty() && misspelled.is_empty() {
         return vec![(0, len, SegmentStyle::Plain, false)];
     }

@@ -1,22 +1,11 @@
-//! Spellchecking: tokenizing paragraph text, deciding which tokens are worth
-//! checking at all, and looking the survivors up in a Hunspell dictionary.
-//!
-//! Deliberately gpui-free (same convention as `state.rs`) — it returns plain
-//! char-column ranges and `String`s, and the view layer decides how to paint
-//! them. `notes/spellcheck_plan.md` has the scope decisions behind it.
+//! Spellchecking (tokenize, skip rules, Hunspell lookup); gpui-free.
 
 use std::collections::HashSet;
 use std::sync::OnceLock;
 
 use spellbook::Dictionary;
 
-/// The dictionary is baked into the binary rather than read from disk next to
-/// the executable (which is what `settings_conf_path()` does for settings).
-/// `include_str!` costs ~848K of binary and in exchange there is no path to
-/// resolve, no `[package.metadata.bundle] resources` entry to keep in sync,
-/// and no "dictionary file missing" failure mode on a tester's machine — the
-/// checker either works or the build failed. The files are the standard
-/// SCOWL-derived en_US Hunspell pair; see `assets/en_US.LICENSE`.
+/// Baked into the binary so it can't go missing. License: `assets/en_US.LICENSE`.
 const EN_US_AFF: &str = include_str!("../assets/en_US.aff");
 const EN_US_DIC: &str = include_str!("../assets/en_US.dic");
 
@@ -24,11 +13,7 @@ const EN_US_DIC: &str = include_str!("../assets/en_US.dic");
 /// is taller than it is useful; Word shows a comparable handful.
 pub const MAX_SUGGESTIONS: usize = 5;
 
-/// Parsed once on first use.
-///
-/// ponytail: the ~50ms parse lands on whichever frame first paints text.
-/// Move it to a `cx.background_executor()` task at startup if that ever shows
-/// up as a visible stall.
+/// ponytail: the ~50ms parse lands on the first paint; move to a background task if it stalls.
 fn dict() -> Option<&'static Dictionary> {
     static DICT: OnceLock<Option<Dictionary>> = OnceLock::new();
     DICT.get_or_init(|| match Dictionary::new(EN_US_AFF, EN_US_DIC) {
@@ -45,11 +30,7 @@ fn dict() -> Option<&'static Dictionary> {
     .as_ref()
 }
 
-/// Char-column ranges of the misspelled words in one paragraph's text.
-///
-/// Ranges are char columns, not byte offsets, because that is the unit
-/// `render_line`/`line_segments` already work in — converting at the render
-/// boundary instead would mean doing it per row, per frame.
+/// Char columns, not bytes, as `render_line` uses.
 pub fn misspelled_ranges(text: &str, user_dict: &HashSet<String>) -> Vec<(usize, usize)> {
     let Some(dict) = dict() else {
         return Vec::new();
@@ -61,12 +42,7 @@ pub fn misspelled_ranges(text: &str, user_dict: &HashSet<String>) -> Vec<(usize,
         .collect()
 }
 
-/// Replacement candidates for a misspelled word, best first, capped at
-/// `MAX_SUGGESTIONS`.
-///
-/// Only ever called from the right-click handler, never from `render` —
-/// `suggest` is a dictionary *search* and is orders of magnitude slower than
-/// `check`, so it must stay off the frame budget.
+/// `suggest` is slow: right-click only, never from `render`.
 pub fn suggest(word: &str) -> Vec<String> {
     let Some(dict) = dict() else {
         return Vec::new();
@@ -84,19 +60,9 @@ struct Token {
     end: usize,
 }
 
-/// Splits `text` into checkable words, dropping the ones the skip rules
-/// reject (`notes/spellcheck_plan.md` Phase 1).
-///
-/// A word is a run of alphabetic chars plus internal `'`/`-` (so "don't" and
-/// "cost-benefit" stay whole rather than fragmenting into false positives).
-/// Trailing apostrophes/hyphens are trimmed back off — "the '90s" shouldn't
-/// make the quote part of the word.
+/// Words are alphabetic runs with internal `'`/`-`; trailing ones are trimmed.
 fn tokenize(text: &str) -> Vec<Token> {
-    // Debate cites are full of bare URLs. One `://` anywhere in the paragraph
-    // is enough to make per-token URL detection unreliable (the host, path,
-    // and TLD all tokenize as separate words), so the whole paragraph opts
-    // out — matching the plan's "digits/URLs/punctuation" rule at the level
-    // it can actually be enforced.
+    // URLs tokenize badly, so a paragraph containing `://` is skipped.
     if text.contains("://") {
         return Vec::new();
     }
@@ -104,9 +70,6 @@ fn tokenize(text: &str) -> Vec<Token> {
     let chars: Vec<char> = text.chars().collect();
     let mut tokens = Vec::new();
     let mut i = 0;
-    // The first alphabetic token of the paragraph is sentence-initial, as is
-    // the first one after any `.`/`!`/`?`. Drives the capitalized-mid-sentence
-    // skip below.
     let mut sentence_initial = true;
 
     while i < chars.len() {
@@ -170,13 +133,7 @@ fn is_checkable(word: &str, sentence_initial: bool) -> bool {
 
     let mut cs = word.chars();
     let first_upper = cs.next().is_some_and(|c| c.is_uppercase());
-    // Author surnames are the single largest source of false positives in a
-    // card doc, and they're overwhelmingly capitalized mid-sentence.
-    //
-    // The `!all_upper` clause is load-bearing: ALL-CAPS words start uppercase
-    // too, so without it this rule would silently stop checking every tag
-    // line — the opposite of what's wanted, since tags are short and
-    // hand-typed and that's exactly where typos live.
+    // Skip capitalized mid-sentence words (surnames), but not ALL-CAPS tags.
     let all_upper = word
         .chars()
         .filter(|c| c.is_alphabetic())
@@ -191,9 +148,6 @@ fn is_checkable(word: &str, sentence_initial: bool) -> bool {
 mod tests {
     use super::*;
 
-    /// One table over the skip rules — the part of this module with branches
-    /// worth protecting. Deliberately doesn't assert on dictionary contents
-    /// beyond the obvious, so it can't fail on a dictionary bump.
     #[test]
     fn test_is_checkable_skip_rules() {
         // (word, sentence_initial, expected)
@@ -221,9 +175,6 @@ mod tests {
 
     #[test]
     fn test_tokenize_spans_and_sentence_tracking() {
-        // "Smith" is sentence-initial (skipped by nothing), "Jones" follows a
-        // period so it's sentence-initial too, "Brown" is mid-sentence and
-        // gets skipped by the capitalization rule.
         let toks = tokenize("Smith said. Jones and Brown");
         let words: Vec<&str> = toks.iter().map(|t| t.text.as_str()).collect();
         assert_eq!(words, vec!["Smith", "said", "Jones", "and"]);

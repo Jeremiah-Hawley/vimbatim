@@ -44,7 +44,6 @@ pub enum FormatAction {
     PrintLayout,
     SwitchTabMenu,
     WindowSplit,
-    CollapseAll,
     OpenWiki,
     OpenTabroom,
     // SPEECH group: each runs the keybind action of the same name.
@@ -64,13 +63,9 @@ pub enum FormatAction {
     AlignLeft,
     AlignCenter,
     AlignRight,
-    Body,
-    PocketCite,
     HighlightYellow,
     HighlightGreen,
     RemoveHighlight,
-    OpenBlock,
-    CloseBlock,
     NormalSize,
     Timer,
     /// The small caret beside the Bullets button — opens a gallery of the
@@ -90,9 +85,7 @@ impl FormatAction {
             FormatAction::HighlightGreen => Some(FormatOp::Highlight(Some("green".to_string()))),
             FormatAction::RemoveHighlight => Some(FormatOp::Highlight(None)),
             FormatAction::Bold => Some(FormatOp::Bold(true)),
-            // Clear is always intercepted by its own match arm below (it
-            // needs AppState's configured default size, which this method
-            // has no access to) before ever reaching this generic mapping.
+            // Clear has its own match arm (needs the default size).
             FormatAction::Strikethrough => Some(FormatOp::Strikethrough(true)),
             FormatAction::Shrink => Some(FormatOp::FontSize(20)),
             FormatAction::NormalSize => Some(FormatOp::FontSize(24)),
@@ -102,28 +95,14 @@ impl FormatAction {
             FormatAction::Block => Some(FormatOp::Bold(true)),  // Size 16 = 32 half-points
             FormatAction::Tag => Some(FormatOp::Bold(true)),    // Size 23 = 46 half-points
             FormatAction::Cite => Some(FormatOp::Bold(true)),   // Size 13 = 26 half-points
-            // Emphasis is intercepted by its own match arm below (multi-op,
-            // reads AppState::apply_emphasis_style, which this method has no
-            // access to) before ever reaching this generic mapping.
+            // Emphasis has its own match arm.
             _ => None,
         }
     }
 }
 
-/// The highlight colors the HL Color dropdown offers, as
-/// `(Word highlight name written into the document, label, swatch hex)`.
-///
-/// The names are Word's own, which is what `Run.highlight_color` stores and
-/// what `text_editor::highlight_color_hex` resolves — so a document written
-/// here still opens correctly in Word, and settings.conf's `highlight_color`
-/// can name any of them.
-/// The text colors the Font Color dropdown offers, and the same list the
-/// Analytic color setting picks from — one palette, so a color chosen for an
-/// analytic is always reachable from the dropdown too.
-///
-/// Stored as bare 6-digit hex, which is `Run.color`'s own form. Deeper tones
-/// than the highlight palette: these *are* the type, so they have to stay
-/// readable at body size rather than sitting behind black text.
+/// Highlight names are Word's (stored in `Run.highlight_color`); text colors are bare 6-digit hex,
+/// shared with the Analytic setting.
 pub(crate) const TEXT_COLORS: [(&str, u32); 6] = [
     ("000000", 0x000000),
     ("0000ff", 0x0000FF),
@@ -143,14 +122,7 @@ pub(crate) const HIGHLIGHT_COLORS: [(&str, &str, u32); 6] = [
 ];
 
 #[derive(Clone)]
-/// The little label that appears when the pointer rests on an icon button —
-/// "Invisibility" over the eye, and so on for every other glyph in the ribbon.
-///
-/// Beta feedback: an icon-only ribbon gives no way to learn what a button does
-/// short of pressing it. `RibbonBtn` already carries a `label` for every
-/// button, icon or not (it is what the click handler logs, and was already
-/// described as the accessible name), so the text here is the name the button
-/// already had rather than a second one to keep in sync.
+/// Hover tooltip for icon buttons.
 pub struct RibbonTooltip {
     pub(crate) label: SharedString,
     pub(crate) palette: Palette,
@@ -158,11 +130,6 @@ pub struct RibbonTooltip {
 
 impl Render for RibbonTooltip {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        /*
-         * Deliberately plain: one opaque chip. It has to stay readable
-         * wherever it lands, so it carries its own background and border from
-         * the active palette rather than inheriting whatever it floats over.
-         */
         let p = self.palette;
         div()
             .bg(rgb(p.chrome_elevated))
@@ -181,9 +148,7 @@ struct RibbonBtn {
     label: &'static str,
     action: FormatAction,
     tone: RibbonTone,
-    /// When set, the button paints this icon instead of `label` and shrinks
-    /// to icon width. `label` is still carried — it is what the existing click
-    /// handler logs, and it is the accessible name.
+    /// Paint an icon instead of `label`, which remains the accessible name.
     icon: Option<RibbonIcon>,
     /// Renders as pressed-in. For buttons that toggle a mode rather than
     /// perform an action, so the ribbon shows what is currently on.
@@ -191,17 +156,9 @@ struct RibbonBtn {
     /// Paints the button in this color instead of its tone's. Used by HL
     /// Color to show which highlight is currently selected.
     tint: Option<u32>,
-    /// Doubles an icon button's width (38px -> 76px). Font Family needs the
-    /// extra room since its content is the actual font name, not a fixed
-    /// glyph — text_editor::FONT_FAMILY's own length varies by which font
-    /// is active, unlike every other icon here.
+    /// Double-width icon button (Font Family shows the name).
     wide: bool,
-    /// When set, this button renders as a split pair: the button itself
-    /// (unchanged) plus a small `▾` caret beside it that opens a gallery
-    /// menu for *this* action — Bullets/Numbered's style picker. The
-    /// caret's own click toggles `open_menu` on this `FormatAction`
-    /// (`BulletGallery`/`NumberGallery`), independent of the main button's
-    /// own `action`, so clicking the caret never also applies a style.
+    /// Adds a `▾` caret opening a gallery menu for this action.
     gallery: Option<FormatAction>,
 }
 
@@ -278,14 +235,7 @@ impl RibbonBtn {
     }
 }
 
-/// The marks a ribbon button can paint instead of a text label.
-///
-/// Drawn from divs rather than glyphs — there is no icon font or SVG asset in
-/// this project, and the Unicode characters that come closest (alignment
-/// marks, `•`, `1.`) render inconsistently across platform UI fonts. This app
-/// has already been bitten once by assuming a font name resolves
-/// (`text_editor.rs`'s `FONT_FAMILY` fix), so shapes that are guaranteed to
-/// paint are worth the handful of extra lines.
+/// Icons drawn from divs: no icon font, and Unicode marks render inconsistently.
 #[derive(Clone, Copy)]
 enum RibbonIcon {
     /// Four stacked bars justified to the alignment, as in Word.
@@ -294,11 +244,7 @@ enum RibbonIcon {
     BulletList,
     /// Three rows, each a small numeral and a bar.
     NumberedList,
-    /// A single letterform carrying the formatting it applies — `B` in bold,
-    /// `I` italic, `U` underlined, `S` struck through. Unlike the marks above
-    /// these are real text: they are plain ASCII letters styled by the very
-    /// property the button toggles, so there is no font-coverage risk and the
-    /// icon can't drift out of sync with what the button does.
+    /// A styled ASCII letter.
     Bold,
     Italic,
     Underline,
@@ -306,27 +252,19 @@ enum RibbonIcon {
     /// `Aa` — Case's two-case letterform, same "real text, no font-coverage
     /// risk" reasoning as Bold/Italic/Underline/Strikethrough above.
     Case,
-    /// `A` plus a small `▾` opening the color menu (spec: "the letter 'A'
-    /// in the currently selected color, with a small arrow next to it").
-    /// There's no tracked "current font color" default the way HL Color has
-    /// `AppState.highlight_color` to tint against, so this paints in the
-    /// button's own icon color rather than a specific tracked color.
+    /// `A` plus `▾` opening the color menu.
     FontColor,
     /// The font under the cursor, as real text small enough to fit the
     /// fixed button width — see `render_font_family_label`.
     FontFamily,
     /// An embedded SVG icon asset replacing a generated mark.
     Svg(crate::icons::Icon),
-    /// A bucket with a handle, filled by the button's own `.tint()`
-    /// (already the current highlight color) — the icon just needs to read
-    /// as a container, not paint the color itself.
+    /// Bucket filled by the button's `.tint()`.
     HighlightBucket,
     /// An open eye (oval + pupil) when not in invisibility mode, a closed
     /// eye (a single flat lid line) when it is.
     Eye(bool),
-    /// `▼`, the same glyph the per-row fold marker already uses
-    /// (`text_editor.rs`) — reusing it keeps one visual language for "fold"
-    /// across the app instead of inventing a second one.
+    /// Same glyph as the fold marker.
     Fold,
     /// Two blocks separated by a thin rule, for splitting the pane.
     Split,
@@ -343,24 +281,13 @@ pub struct FormattingRibbon {
     state: Entity<AppState>,
     collapsed: std::collections::HashMap<&'static str, bool>,
     open_menu: Option<FormatAction>,
-    /// Which menu the panel's `on_mouse_down_out` just closed, valid only for
-    /// the remainder of that one mouse-down dispatch — `render` clears it, the
-    /// same check-and-clear-once-per-frame idiom as
-    /// `AppState::pending_focus_editor`.
-    ///
-    /// ponytail: exists solely for the reopen race. `on_mouse_down_out` fires
-    /// in the capture phase, so clicking an *open* menu's own button closes it
-    /// before the button's bubble-phase toggle runs, and that toggle would see
-    /// `open_menu == None` and reopen it — the menu could never be closed by
-    /// clicking its own button. If GPUI ever grows a "was this click inside
-    /// element X" test, delete this field and ask that instead.
+    /// ponytail: menu closed by this mouse-down. The out handler runs before the button's toggle,
+    /// which would reopen it; delete if GPUI gets a "click inside element" test.
     dismissed: Option<FormatAction>,
     editing_custom: Option<FormatAction>,
     custom_hex_buffer: String,
     custom_color_focus: FocusHandle,
-    /// What the user is typing into the font-size box, `None` when not
-    /// editing (the box then shows the selection's actual size). Mirrors
-    /// `custom_hex_buffer`'s arrangement.
+    /// Font-size box text while editing.
     font_size_buffer: Option<String>,
     font_size_focus: FocusHandle,
     /// What the user has typed into the Switch Tab menu's search box. Empty
@@ -369,11 +296,6 @@ pub struct FormattingRibbon {
     tab_search_focus: FocusHandle,
     /// `pub(crate)` so `color_picker::render_picker`'s listeners can reach it.
     pub(crate) picker: crate::color_picker::CustomColorPicker,
-    /// The Bullets button's last-applied style — starts at the plain solid
-    /// bullet (`Lists.docx`'s first example), matching Word's own "first
-    /// click uses the default gallery item" behavior. Clicking the main
-    /// Bullets button re-applies whichever style was last picked from its
-    /// gallery.
     last_bullet_kind: crate::docx_parser::ListKind,
     /// Same for the Numbered button, starting at plain decimal-dot.
     last_number_kind: crate::docx_parser::ListKind,
@@ -381,11 +303,7 @@ pub struct FormattingRibbon {
 
 impl FormattingRibbon {
     pub fn new(state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
-        // The ribbon reads live document state (the font-size box shows the
-        // size at the cursor), but GPUI doesn't track cross-entity reads: a
-        // view only re-renders when something calls `notify` on *it*. Moving
-        // the cursor notifies AppState and the text editor, so without this
-        // the size box kept whatever value it had at the ribbon's last render.
+        // Re-render when state changes; GPUI doesn't track cross-entity reads.
         cx.observe(&state, |_this, _state, cx| cx.notify()).detach();
 
         FormattingRibbon {
@@ -413,10 +331,7 @@ impl FormattingRibbon {
         cx.notify();
     }
 
-    /// The Font Family button's face: the font under the cursor (or shared
-    /// by the selection), named as the document names it and drawn in what
-    /// it actually paints as. Blank when the selection mixes fonts, like the
-    /// Font Size box.
+    /// Font under the cursor or selection; blank when mixed.
     fn render_font_family_label(
         state: &Entity<AppState>,
         color: u32,
@@ -470,24 +385,13 @@ impl FormattingRibbon {
                 div()
                     .text_size(px(13.0))
                     .text_color(rgb(color))
-                    // Without an explicit real family name the bold and
-                    // italic requests below are silently dropped: GPUI
-                    // resolves the default UI font to a single face, and
-                    // `find_best_match` short-circuits past weight/style
-                    // selection whenever only one face is loaded. Same bug,
-                    // same fix as `text_editor.rs`'s FONT_FAMILY — reusing
-                    // that constant keeps the choice in one place. Applied to
-                    // all four letters so the row doesn't mix typefaces.
+                    // A real family name, or bold/italic are silently dropped.
                     .font_family(crate::text_editor::FONT_FAMILY)
                     .when(matches!(icon, RibbonIcon::Bold), |d| {
                         d.font_weight(FontWeight::BOLD)
                     })
                     .when(matches!(icon, RibbonIcon::Italic), |d| d.italic())
                     .when(matches!(icon, RibbonIcon::Underline), |d| d.underline())
-                    // GPUI does paint this (`text_system/line.rs` calls
-                    // `window.paint_strikethrough`) — see the note in
-                    // `text_editor.rs::apply_run_style`, which still claims
-                    // otherwise for document text.
                     .when(matches!(icon, RibbonIcon::Strikethrough), |d| {
                         d.line_through()
                     })
@@ -562,9 +466,7 @@ impl FormattingRibbon {
         state: Entity<AppState>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        // Font Size is a spinner (box + steppers), not a button — it occupies a
-        // normal button slot in the TEXT group so the ribbon's layout and
-        // grouping stay untouched.
+        // A spinner occupying a button slot.
         if action == FormatAction::FontSize {
             return self.render_font_size_control(p, cx);
         }
@@ -609,14 +511,8 @@ impl FormattingRibbon {
                 ),
             };
 
-        // An icon button is sized to its mark, not to the label minimum every
-        // text button uses — three of them side by side then occupy no more
-        // width than the two-button row above them, which is what keeps the
-        // DOCUMENT group from getting wider.
         let is_icon = icon.is_some();
-        // An engaged toggle takes the accent fill, overriding its tone's
-        // normal colors — a mode that changes what the editor shows has to be
-        // readable as on at a glance.
+        // Engaged toggles take the accent fill.
         let (bg, text, border) = if engaged {
             (p.accent, 0xffffff, p.accent_strong)
         } else if let Some(tint) = tint {
@@ -691,11 +587,6 @@ impl FormattingRibbon {
                             });
                             cx.notify();
                         }
-                        // Re-applies whichever style the button's own
-                        // gallery last picked (Word's own "main button
-                        // repeats the last gallery choice" behavior) —
-                        // BulletSolid/NumberDecimalDot the first time,
-                        // before any gallery pick has happened yet.
                         FormatAction::BulletList => {
                             let kind = this.last_bullet_kind;
                             st.update(cx, |state, _cx| {
@@ -750,10 +641,7 @@ impl FormattingRibbon {
                         | FormatAction::BulletGallery
                         | FormatAction::NumberGallery
                         | FormatAction::ChangeCase => {
-                            // `dismissed` means the panel's capture-phase
-                            // out-handler already closed this menu during this
-                            // same click — treat it as "was open" so clicking
-                            // an open menu's own button closes it.
+                            // `dismissed` counts as open, so the button closes its own menu.
                             if this.open_menu == Some(act) || this.dismissed == Some(act) {
                                 this.open_menu = None;
                             } else {
@@ -764,13 +652,7 @@ impl FormattingRibbon {
                             }
                             cx.notify();
                         }
-                        // GPUI's own opener rather than spawning `xdg-open`
-                        // ourselves: on Linux it tries every opener the `open`
-                        // crate knows about (including the WSL-aware ones) and
-                        // falls back to the XDG desktop portal, instead of
-                        // failing silently on a machine with no `xdg-open`.
-                        // It also logs failures, which a bare
-                        // `let _ = Command::spawn()` cannot.
+                        // GPUI's opener handles WSL and portals, and logs failures.
                         FormatAction::OpenWiki => {
                             cx.open_url("https://opencaselist.com/");
                         }
@@ -788,13 +670,7 @@ impl FormattingRibbon {
                             cx.notify();
                         }
                         FormatAction::Nav => {
-                            // Toggles the same AppState.sidebar_mode the
-                            // file explorer's own Files/Nav header buttons
-                            // control (file_explorer.rs). Also ensures the
-                            // sidebar itself is visible — "open the
-                            // navigation tab" (ribbon_instructions.md)
-                            // implies making it visible, not just switching
-                            // its mode while it might be collapsed.
+                            // Also show the sidebar.
                             st.update(cx, |state, _cx| {
                                 state.dispatch(crate::app::command::AppCommand::ToggleSidebarMode);
                                 state.show_sidebar();
@@ -827,15 +703,10 @@ impl FormattingRibbon {
                         }
                         FormatAction::Wikifi => {
                             st.update(cx, |state, _cx| {
-                                // Ok(_) => println!("Document exported to markdown"),
-                                // Err(e) => println!("Export failed: {}", e),
-                                let _ = state.wikify_current_tab();
+                                state.wikify_current_tab();
                             });
                             cx.notify();
                         }
-                        // Card styles: apply the shared AppState::apply_card_style,
-                        // also used by the configurable keybind actions (src/keybinds.rs)
-                        // so ribbon buttons and hotkeys behave identically.
                         FormatAction::Pocket
                         | FormatAction::Hat
                         | FormatAction::Block
@@ -854,28 +725,19 @@ impl FormattingRibbon {
                             });
                             cx.notify();
                         }
-                        // Analytic: Tag's weight and size in the configured
-                        // analytic color, without the heading marker — see
-                        // AppState::apply_analytic_style.
+                        // Tag styling in the analytic color, without the heading marker.
                         FormatAction::Analytic => {
                             st.update(cx, |state, _cx| {
                                 state.dispatch(crate::app::command::AppCommand::ApplyAnalyticStyle);
                             });
                             cx.notify();
                         }
-                        // Cite: apply the shared AppState::apply_cite_style,
-                        // also used by the `f8` keybind (main_window.rs) so
-                        // the ribbon button and hotkey behave identically.
                         FormatAction::Cite => {
                             st.update(cx, |state, _cx| {
                                 state.dispatch(crate::app::command::AppCommand::ApplyCiteStyle);
                             });
                             cx.notify();
                         }
-                        // Emphasis: applies whichever combination of
-                        // bold/underline/box Text Settings currently
-                        // configures, plus the configured size when that's
-                        // on — see AppState::apply_emphasis_style.
                         FormatAction::Emphasis => {
                             st.update(cx, |state, _cx| {
                                 state.dispatch(crate::app::command::AppCommand::ApplyEmphasisStyle);
@@ -910,10 +772,8 @@ impl FormattingRibbon {
                         _ => {
                             if let Some(op) = act.to_format_op() {
                                 st.update(cx, |state, _cx| {
-                                    // The generic Highlight button follows
-                                    // settings.conf's `highlight_color`; the
-                                    // explicit HighlightYellow/Green buttons
-                                    // keep naming their own color.
+                                    // Generic Highlight follows `highlight_color`; Yellow/Green
+                                    // name their own.
                                     let op = match (act, op) {
                                         (FormatAction::Highlight, FormatOp::Highlight(_)) => {
                                             FormatOp::Highlight(Some(
@@ -938,26 +798,7 @@ impl FormattingRibbon {
                 None => d.child(label),
             });
 
-        // The menu is a child of its own button's wrapper, and `anchored()`
-        // with no `.position()` resolves to the element's own laid-out origin
-        // (gpui's `AnchoredPositionMode::Window` falls back to
-        // `bounds.origin`). That's what makes the panel open under the button
-        // rather than under wherever inside the button the user happened to
-        // click.
-        //
-        // That origin is the anchored element's *own* slot in the wrapper —
-        // i.e. already below the button, since the button is the first child.
-        // The offset below is therefore only the gap, not a gap plus a button
-        // height: adding the latter put every menu one full button too low.
-        // It went unnoticed while Doc Menu / Card Menu had another row beneath
-        // them; once the ribbon dropped from four rows to three they became
-        // the last row and the menus opened into empty space below it.
-        // A split button (Bullets/Numbered): the button itself keeps its own
-        // click behavior (apply the last-picked style), and a small `▾`
-        // caret beside it — same compact sizing as the font-size steppers
-        // below — opens a gallery menu on its own `gallery` action,
-        // independent of the button's `action`. `popup_action` is whichever
-        // of the two this button's popup (if any) actually keys off.
+        // `anchored()` without a position resolves below the button, so the offset is only the gap.
         let gallery_caret = gallery.map(|gallery_action| {
             div()
                 .id(ElementId::named_usize(
@@ -1026,14 +867,9 @@ impl FormattingRibbon {
             .into_any_element()
     }
 
-    /// Word's font-size control: a typable box with a small up and a small down
-    /// stepper. Replaces the old single button that cycled 24 -> 32 -> 48pt,
-    /// which could neither show the current size nor reach any other value.
+    /// Typable font-size box with steppers.
     fn render_font_size_control(&self, p: Palette, cx: &mut Context<Self>) -> AnyElement {
-        // What the box shows: whatever the user is mid-typing, else the
-        // selection's actual size in points, else blank when the selection
-        // mixes sizes (same as Word). A run size of 0 carries no override, so
-        // it displays as the configured body size, which is what it paints at.
+        // Typed text, else the selection's size, else blank when mixed; size 0 shows the body size.
         let current_points = {
             let state = self.state.read(cx);
             let default_points = state.preferences().normal_text_size_half_points as f32 / 2.0;
@@ -1115,9 +951,7 @@ impl FormattingRibbon {
                         gpui::MouseButton::Left,
                         cx.listener(move |this, _ev, window, cx| {
                             cx.stop_propagation();
-                            // Start from empty so typing replaces the size
-                            // rather than appending to it, the way clicking
-                            // Word's box selects what's already there.
+                            // Start empty so typing replaces.
                             this.font_size_buffer = Some(String::new());
                             this.font_size_focus.clone().focus(window, cx);
                             cx.notify();
@@ -1137,9 +971,7 @@ impl FormattingRibbon {
             .into_any_element()
     }
 
-    /// Nudges the size by `delta` points, starting from whatever the selection
-    /// currently is (or the configured body size when it's mixed or unset).
-    /// Clamped to 1..=409pt, Word's own range.
+    /// Clamped to Word's 1..=409pt.
     fn step_font_size(&mut self, delta: i32, cx: &mut Context<Self>) {
         self.state.update(cx, |state, _cx| {
             let default_half = state.preferences().normal_text_size_half_points;
@@ -1372,11 +1204,7 @@ impl FormattingRibbon {
                             cx,
                             move |this, cx| {
                                 this.state.update(cx, |state, _cx| {
-                                    // Picking here is what makes a color "the
-                                    // current highlight" — it drives the
-                                    // Highlight button and keybind, Standardize
-                                    // Highlighting, and this button's own tint,
-                                    // not just the selection under the cursor.
+                                    // Also becomes the current highlight.
                                     state.set_highlight_color(name);
                                     state.apply_formatting_to_selection(FormatOp::Highlight(Some(
                                         name.to_string(),
@@ -1400,16 +1228,7 @@ impl FormattingRibbon {
                 ]
             }
             FormatAction::FontFamily => {
-                // Curated (`text_editor::CURATED_FONTS` plus whatever the
-                // user has imported via `font_import.rs`), not
-                // `cx.text_system().all_font_names()` (every font installed
-                // on the host): bug report, changing font silently did
-                // nothing — `apply_run_style` only renders a `run.font` this
-                // app can vouch for having a complete bold/italic face set
-                // bundled (`main.rs`'s `load_bundled_fonts`) or imported
-                // (`font_import::install_from_path`), so offering anything
-                // else here would let a selection look like it worked while
-                // never actually changing what's painted.
+                // Only curated and imported fonts: others don't render.
                 let mut rows = vec![div()
                     .id("font-family-add")
                     .px(px(space::SM))
@@ -1487,9 +1306,7 @@ impl FormattingRibbon {
                 p,
                 cx,
             ),
-            // Labels match Lists.docx's own example names for these exact
-            // seven styles verbatim, not the format string (which the
-            // row's own glyph preview already shows).
+            // Labels match Word's example names.
             FormatAction::NumberGallery => Self::list_gallery_rows(
                 &[
                     (crate::docx_parser::ListKind::NumberDecimalDot, "One Dot"),
@@ -1527,11 +1344,7 @@ impl FormattingRibbon {
 
         div()
             .id("ribbon-menu-panel")
-            // Dispatched in the *capture* phase, so it fires no matter who
-            // stops propagation later in the bubble phase — which is the whole
-            // point: `text_editor.rs` stops propagation on its own mouse-down,
-            // which is why the root-level handler in `main_window.rs` never
-            // sees editor clicks.
+            // Capture phase, so it sees editor clicks that stop propagation.
             .on_mouse_down_out(cx.listener(move |this, _ev: &MouseDownEvent, _window, cx| {
                 this.open_menu = None;
                 this.editing_custom = None;
@@ -1555,14 +1368,7 @@ impl FormattingRibbon {
             .into_any_element()
     }
 
-    /// The Switch Tab dropdown: a search box over the open tabs' titles, then
-    /// a scrollable list of whatever still matches. Clicking a row activates
-    /// that tab.
-    ///
-    /// Rows carry the tab's stable `id`, not its position in the filtered
-    /// list — filtering reorders nothing but does remove entries, so a
-    /// positional index would activate the wrong document as soon as the
-    /// search box had anything in it.
+    /// Switch Tab: search box plus matching tabs; rows carry tab ids, not filtered positions.
     fn switch_tab_rows(&self, p: Palette, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let query = self.tab_search_buffer.to_lowercase();
         let (tabs, active_tab) = {
@@ -1674,9 +1480,7 @@ impl FormattingRibbon {
         rows
     }
 
-    /// Keystrokes for the Switch Tab search box. Escape closes the menu,
-    /// Enter jumps to the single remaining match (the common case after
-    /// typing a few letters).
+    /// Escape closes; Enter picks a single match.
     fn handle_tab_search_key(
         &mut self,
         event: &KeyDownEvent,
@@ -1731,15 +1535,6 @@ impl FormattingRibbon {
         cx.notify();
     }
 
-    /// Rows for the Bullets/Numbered galleries — one per `ListKind`, with a
-    /// small preview of the style's own marker glyph/format. Clicking a row
-    /// applies that style immediately (Word's own gallery interaction, not
-    /// a separate pick-then-apply step) and remembers it as the button's
-    /// new "last style" via `is_bullet_gallery` (true = update
-    /// `last_bullet_kind`, false = `last_number_kind` — a plain bool
-    /// rather than a field-selector closure, since a closure returning
-    /// `&mut Self::field` needs higher-ranked lifetime bounds that aren't
-    /// worth the complexity here for two call sites).
     fn list_gallery_rows(
         items: &[(crate::docx_parser::ListKind, &'static str)],
         is_bullet_gallery: bool,
@@ -1799,13 +1594,7 @@ impl FormattingRibbon {
             .collect()
     }
 
-    /// Rows for the Doc Menu / Card Menu dropdowns.
-    ///
-    /// Each item carries the `AppState` method it runs, or `None` when the
-    /// command doesn't exist yet — those render red, so the menus stop
-    /// advertising things that silently do nothing. One field expresses both
-    /// the behaviour and the colour: giving an entry an action is what makes
-    /// it go black.
+    /// `None` means not implemented, shown red.
     fn text_menu_rows(
         _menu_label: &'static str,
         items: &[(&'static str, Option<fn(&mut AppState)>)],
@@ -1813,10 +1602,6 @@ impl FormattingRibbon {
         theme_mode: ThemeMode,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
-        // A warning red that stays legible on both palettes — the dark tone is
-        // unreadable on a light background, the same per-mode pairing the
-        // settings modal's keybind-conflict message and the editor's
-        // unsupported-document banner already use.
         let not_implemented = match theme_mode {
             ThemeMode::Dark => 0xf48771,
             ThemeMode::Light => 0xb02a15,
@@ -1880,16 +1665,8 @@ impl FormattingRibbon {
         }
     }
 
-    /// One row per saved custom color, oldest first, labelled by its hex —
-    /// there's no name for an arbitrary RGB value, and the hex is what the user
-    /// typed in the first place. Each row carries a delete button on its right
-    /// that drops the color from the list and from settings.conf.
-    /// One swatch in a color grid. Unlabelled — the color is the label.
-    ///
-    /// `on_delete` is `Some` only for user-added custom colors: it renders a
-    /// small × in the corner, invisible until the swatch is hovered so a full
-    /// grid isn't a field of delete buttons. The × is a sibling overlay rather
-    /// than a nested child, so clicking it cannot also apply the color.
+    /// One swatch; `on_delete` (custom colors) is a hover × sibling, so it can't also apply the
+    /// color.
     fn color_swatch(
         id: ElementId,
         hex: u32,
@@ -1947,21 +1724,14 @@ impl FormattingRibbon {
                             on_delete(this, cx);
                         }),
                     )
-                    // ponytail: `×`, not a trash can — no font on this system
-                    // covers U+1F5D1, and it matches every other delete in the
-                    // app. Swap once an emoji font ships with the build.
+                    // ponytail: `×`, since no bundled font covers a trash glyph.
                     .child("×"),
             );
         }
         swatch.into_any_element()
     }
 
-    /// Wraps swatches into a grid, as one panel row.
-    ///
-    /// Replaces the old column of full-width labelled bars: with six built-in
-    /// colors plus however many custom ones, that list was taller than the
-    /// ribbon it dropped out of, and the names added nothing the swatch itself
-    /// doesn't already say.
+    /// Swatches wrapped into a grid.
     fn color_grid(swatches: Vec<AnyElement>) -> AnyElement {
         div()
             .flex()
@@ -2068,9 +1838,7 @@ impl FormattingRibbon {
         cx.notify();
     }
 
-    /// Applies `hex` to the selection **and** saves it to the matching custom
-    /// color list, so it comes back as its own row next time — and after a
-    /// restart, since `add_custom_color` persists to settings.conf.
+    /// Applies and saves the custom color.
     fn apply_custom_color(&mut self, target: FormatAction, hex: u32, cx: &mut Context<Self>) {
         let Some(storage) = Self::custom_color_target(target) else {
             return;
@@ -2084,9 +1852,6 @@ impl FormattingRibbon {
                         .apply_formatting_to_selection(FormatOp::Color(Some(format!("{hex:06x}"))));
                 }
                 FormatAction::HighlightColorSelect => {
-                    // `highlight_color_hex` parses a bare 6-digit hex, so a
-                    // custom color can be the current highlight just like a
-                    // named one.
                     let hex_name = format!("{hex:06x}");
                     state.set_highlight_color(&hex_name);
                     state.apply_formatting_to_selection(FormatOp::Highlight(Some(hex_name)));
@@ -2333,9 +2098,7 @@ impl Render for FormattingRibbon {
         // field's doc comment) — this is the clear half of that contract.
         self.dismissed = None;
 
-        // The Switch Tab menu is search-first, so its box takes focus for as
-        // long as the menu is open — otherwise the first keystroke after
-        // opening it would go to the document instead.
+        // The search box holds focus while the menu is open.
         if self.open_menu == Some(FormatAction::SwitchTabMenu)
             && !self.tab_search_focus.is_focused(window)
         {
@@ -2452,11 +2215,6 @@ impl Render for FormattingRibbon {
                             RibbonBtn::secondary("Emphasis", FormatAction::Emphasis)
                                 .with_icon(crate::icons::Icon::Emphasis)
                                 .engaged(emphasis_active),
-                            // Put back per Bug fixes pre test 2.md — the Text
-                            // ribbon's HL Color button keeps its own separate
-                            // behavior (opens the color menu); this one just
-                            // applies settings.conf's configured highlight_color
-                            // directly, same as `KeybindAction::Highlight`.
                             RibbonBtn::secondary("Highlight", FormatAction::Highlight)
                                 .with_icon(crate::icons::Icon::Highlight),
                             RibbonBtn::secondary("Shrink", FormatAction::Shrink)
@@ -2475,11 +2233,6 @@ impl Render for FormattingRibbon {
                 "text",
                 "TEXT",
                 &[
-                    // The four character-formatting icons plus the size
-                    // spinner lead the group: they are the controls reached
-                    // most often, and four 38px icons alongside the spinner
-                    // still fit the width the three-label rows below already
-                    // need.
                     vec![
                         RibbonBtn::icon("Bold", FormatAction::Bold, RibbonIcon::Bold)
                             .engaged(bold_active),
@@ -2530,11 +2283,6 @@ impl Render for FormattingRibbon {
                 "document",
                 "DOCUMENT",
                 &[
-                    // All five icon buttons share one row: at 38px each they
-                    // fit in the width the Doc Menu / Card Menu row already
-                    // needs, and folding the old fourth row in here drops
-                    // DOCUMENT — the only four-row group — to three, which is
-                    // what sets the ribbon's height.
                     vec![
                             RibbonBtn::icon(
                                 "Bullets",
@@ -2564,14 +2312,6 @@ impl Render for FormattingRibbon {
                                 RibbonIcon::Align(Alignment::Right),
                             ),
                         ],
-                    // Para Integrity / Pilcrows buttons removed per checklist
-                    // — Settings -> Text Settings already has the equivalent
-                    // controls ("Condense by default" / "Mark collapsed
-                    // newlines with ¶", `settings_modal.rs:1145-1167`), which
-                    // are the same two settings these ribbon buttons drove
-                    // (`AppState::toggle_paragraph_integrity`/`toggle_pilcrows`
-                    // just call `set_paste_condense`/`set_paste_condense_pilcrow`
-                    // — one switch, not two that could disagree).
                     vec![
                             RibbonBtn::secondary("Doc Menu", FormatAction::DocMenu)
                                 .with_icon(crate::icons::Icon::DocMenu),
@@ -2634,14 +2374,8 @@ impl Render for FormattingRibbon {
                             RibbonBtn::icon("Split", FormatAction::WindowSplit, RibbonIcon::Split),
                             RibbonBtn::icon("Fold", FormatAction::FoldToggle, RibbonIcon::Fold)
                                 .engaged(any_folded),
-                            // Print Layout: deferred (checklist) — the toggle/state
-                            // (AppState.ui().print_layout, toggle_print_layout) and this
-                            // action's click-handler arm are left in place, inert,
-                            // for whenever the real wrap-width/hit-testing rework
-                            // lands. No button until then — one that visibly does
-                            // nothing is worse than no button.
-                            // RibbonBtn::secondary("Print Layout", FormatAction::PrintLayout)
-                            //     .engaged(print_layout),
+                            // Print Layout has no button while unimplemented (state and handler
+                            // remain, inert).
                         ],
                 ],
                 *self.collapsed.get("view").unwrap_or(&false),

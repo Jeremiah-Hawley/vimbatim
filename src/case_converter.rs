@@ -11,10 +11,7 @@ pub enum CaseType {
 
 pub fn apply_case(text: &str, case_type: CaseType) -> String {
     match case_type {
-        // A char scan, not `split_whitespace().join(" ")` — the split/join
-        // form drops leading/trailing whitespace and collapses runs of
-        // whitespace to a single space, which (applied per-run, as this is)
-        // silently glues adjacent runs' words together.
+        // Char scan: split/join would collapse whitespace and glue adjacent runs' words together.
         CaseType::Title => {
             let mut result = String::new();
             let mut capitalize_next = true;
@@ -24,10 +21,7 @@ pub fn apply_case(text: &str, case_type: CaseType) -> String {
                 } else {
                     result.push(ch);
                 }
-                // Whitespace-only boundary — same word definition
-                // `split_whitespace()` used, so `don't`/`o'brien` don't get
-                // capitalized mid-word the way a "non-alphanumeric" boundary
-                // would.
+                // Whitespace boundaries only, so `don't` isn't capitalized mid-word.
                 capitalize_next = ch.is_whitespace();
             }
             result

@@ -1,4 +1,5 @@
 use super::*;
+use crate::blocks::{BlockFile, Outline};
 
 impl AppState {
     /// Display-only: outlines runs and names their formatting on hover.
@@ -99,9 +100,7 @@ impl AppState {
     }
 
     pub fn open_find_bar(&mut self) {
-        // Mutually exclusive with the command palette — see
-        // `open_command_palette` for why this lives here and not at the call
-        // sites.
+        // Mutually exclusive with the palette.
         self.ui.command_palette = None;
         let selected = self.copy_selection().filter(|s| !s.contains('\n'));
         let bar = self.ui.find_bar.get_or_insert_with(FindBar::default);
@@ -109,19 +108,12 @@ impl AppState {
             bar.query = text;
         }
         bar.focus = FindField::Query;
-        // `FindBar` is app-wide and reused across opens, so a stale `list_mode`
-        // would otherwise survive into a plain Ctrl+F and leave the user in a
-        // panel with no query field.
+        // `FindBar` is reused, so clear a stale `list_mode`.
         bar.list_mode = false;
         self.refresh_find_matches();
     }
 
-    /// Opens the same panel in Search From List mode — the toolbar's "Search
-    /// From List" button.
-    ///
-    /// Opens even with an empty word list: the panel's readout is what tells
-    /// the user the list lives in Settings, so refusing to open would hide the
-    /// only signpost the feature has.
+    /// Opens even with an empty list; the panel says where to edit it.
     pub fn open_search_from_list(&mut self) {
         self.ui.command_palette = None;
         let bar = self.ui.find_bar.get_or_insert_with(FindBar::default);
@@ -135,9 +127,7 @@ impl AppState {
         self.workspace.pending_focus_editor = Some(self.workspace.focused_pane);
     }
 
-    /// Replaces the Search From List words from the settings box's raw text
-    /// (one word per line) and persists them. Re-runs the match count so an
-    /// open panel's readout follows the edit live.
+    /// One word per line; persisted.
     pub fn set_search_word_list(&mut self, text: &str) {
         self.search_word_list = parse_word_list(text);
         save_word_list(&search_word_list_path(), &self.search_word_list);
@@ -162,24 +152,118 @@ impl AppState {
         &self.autocorrect_entries
     }
 
-    // ── Feature toggles ─────────────────────────────────────────────────────
-    //
-    // Flip *and* persist, together, here rather than in `settings_modal.rs`.
-    // These used to live on `SettingsModal`, which meant the settings switch
-    // was the only thing that saved them — so any second caller (the command
-    // palette, which can run every one of these) would flip the flag in memory
-    // and silently lose it on restart, with nothing to fail. Keeping the write
-    // beside the flip is what makes a toggle correct from any caller.
+    // ── Feature toggles: flip and persist here so every caller saves ──
 
     pub fn open_command_palette(&mut self) {
         self.ui.find_bar = None;
         self.ui.command_palette = Some(CommandPaletteState::default());
     }
 
+    /// Opens Insert Block. The view then finds the files (`blocks_found`) and reads them
+    /// (`block_file_read`) in the background.
+    pub fn open_blocks(&mut self) {
+        self.open_command_palette();
+        self.workspace.pending_focus_editor = None;
+        if let Some(p) = &mut self.ui.command_palette {
+            p.blocks = Some(None);
+        }
+    }
+
+    /// Fills in the outlines that need no reading, and returns the files that do.
+    pub(crate) fn blocks_found(&mut self, mut files: Vec<BlockFile>) -> Vec<PathBuf> {
+        let mut unread: Vec<PathBuf> = Vec::new();
+        for f in files.iter_mut().filter(|f| f.outline == Outline::Reading) {
+            let mut tabs = self.workspace.tabs.iter();
+            let headings = match tabs.find(|t| t.file_path.as_ref() == Some(&f.path)) {
+                // An open tab wins: it has the unsaved edits.
+                Some(t) => Some(crate::outline_cache::headings(t.document.paragraphs())),
+                None => {
+                    let cached = self.outline_cache.get(&f.path, f.stamp);
+                    cached.map(|p| crate::outline_cache::headings(&p))
+                }
+            };
+            match headings {
+                Some(h) => f.outline = Outline::Ready(Arc::new(h)),
+                None if !unread.contains(&f.path) => unread.push(f.path.clone()),
+                None => {}
+            }
+        }
+        if let Some(blocks) = self.blocks_mut() {
+            *blocks = Some(files);
+        }
+        unread
+    }
+
+    /// Keeps the highlight on the row it was on; results may arrive while the user is choosing.
+    pub(crate) fn block_file_read(
+        &mut self,
+        path: &Path,
+        stamp: Option<crate::file_safety::DiskStamp>,
+        parsed: Result<Vec<Paragraph>, String>,
+    ) {
+        let read = self
+            .outline_cache
+            .get_or_parse_with(path, stamp, |_| parsed)
+            .map(|p| Arc::new(crate::outline_cache::headings(&p)));
+        let Some(palette) = &mut self.ui.command_palette else {
+            return;
+        };
+        let Some(Some(files)) = &mut palette.blocks else {
+            return;
+        };
+        let chosen = (palette.selected > 0)
+            .then(|| crate::blocks::rows(files, &palette.query))
+            .and_then(|rows| rows.into_iter().nth(palette.selected));
+        for f in files.iter_mut().filter(|f| f.path == path) {
+            f.outline = match &read {
+                Ok(headings) => Outline::Ready(headings.clone()),
+                Err(_) => Outline::Problem("couldn't be read"),
+            };
+        }
+        if let Some(chosen) = chosen {
+            let rows = crate::blocks::rows(files, &palette.query);
+            let same = |r: &crate::blocks::Row| r.pick == chosen.pick && r.label == chosen.label;
+            palette.selected = rows.iter().position(same).unwrap_or(0);
+        }
+    }
+
+    pub(crate) fn blocks_mut(&mut self) -> Option<&mut Option<Vec<BlockFile>>> {
+        self.ui.command_palette.as_mut()?.blocks.as_mut()
+    }
+
+    /// Changes the palette's query, which moves the highlight back to the best match. True when
+    /// this typed the `v ` that enters Insert Block.
+    pub(crate) fn edit_palette_query(&mut self, typed: Option<char>) -> bool {
+        let Some(p) = &mut self.ui.command_palette else {
+            return false;
+        };
+        p.selected = 0;
+        let Some(blocks) = &p.blocks else {
+            match typed {
+                Some(ch) => p.query.push(ch),
+                None => _ = p.query.pop(),
+            }
+            if p.dive.is_none() && p.query == "v " {
+                self.open_blocks();
+                return true;
+            }
+            return false;
+        };
+        let files = blocks.as_deref().unwrap_or_default();
+        p.query = match typed {
+            Some('/') => crate::blocks::accept_slash(files, &p.query)
+                .unwrap_or_else(|| format!("{}/", p.query)),
+            Some(ch) => format!("{}{ch}", p.query),
+            None => crate::blocks::step_back(files, &p.query),
+        };
+        false
+    }
+
     /// Enters a file's outline; the palette reads "Reading…" until `finish_dive`.
     pub fn begin_dive(&mut self, path: PathBuf, saved_query: String) {
         if let Some(p) = &mut self.ui.command_palette {
             p.query.clear();
+            p.selected = 0;
             p.dive = Some(DiveState {
                 path,
                 headings: None,
@@ -204,6 +288,7 @@ impl AppState {
         if let Some(p) = &mut self.ui.command_palette {
             if let Some(d) = p.dive.take() {
                 p.query = d.saved_query;
+                p.selected = 0;
             }
         }
     }
@@ -213,16 +298,10 @@ impl AppState {
         self.workspace.pending_focus_editor = Some(self.workspace.focused_pane);
     }
 
-    /// The word list as the settings box edits it: one word per line. The
-    /// inverse of `set_search_word_list`, since the stored form is already
-    /// trimmed and blank-free.
     pub fn search_word_list_text(&self) -> String {
         self.search_word_list.join("\n")
     }
 
-    /// Recomputes the "N of M" readout. Cheap enough to run on every
-    /// keystroke: it is one pass over the document with a byte comparison per
-    /// candidate position.
     pub fn refresh_find_matches(&mut self) {
         let Some(bar) = self.ui.find_bar.as_ref() else {
             return;
@@ -235,10 +314,7 @@ impl AppState {
         let whole_words = self.preferences.search_list_whole_words;
 
         let (count, current) = match self.workspace.tabs.get(self.workspace.active_tab) {
-            // List mode walks every word's matches merged into document order.
-            // Match *ends* come from the matcher rather than `query.len()` —
-            // list matches have differing lengths, which is exactly what the
-            // single-needle arithmetic below can't express.
+            // Match ends come from the matcher: list matches differ in length.
             Some(tab) if list_mode && !words.is_empty() => {
                 let matches = list_matches(&tab.document.content(), &words, whole_words);
                 let cursor = tab.cursor;
@@ -274,9 +350,7 @@ impl AppState {
         }
     }
 
-    /// Jumps to and selects the next (or previous) match, wrapping around the
-    /// document like the vim `/` search this shares its wraparound semantics
-    /// with. Returns false when there's nothing to find.
+    /// Wraps around like vim `/`.
     pub fn find_next(&mut self, forward: bool) -> bool {
         let Some(bar) = self.ui.find_bar.as_ref() else {
             return false;
@@ -302,10 +376,6 @@ impl AppState {
             Some((a, f)) => a.min(f),
             None => tab.cursor,
         };
-        // Both branches wrap the same way (retry from the far end of the
-        // document), the vim `/` semantics this already shared. List mode
-        // carries each match's own end, since a list's matches differ in
-        // length and `query.len()` can't stand in for them.
         let found = match (list_mode, forward) {
             (true, true) => find_list_from(&tab.document.content(), &words, whole_words, from)
                 .or_else(|| find_list_from(&tab.document.content(), &words, whole_words, 0)),
@@ -344,9 +414,7 @@ impl AppState {
         true
     }
 
-    /// Replaces the currently-selected match, then advances to the next one.
-    /// A no-op unless the selection actually *is* a match — otherwise Replace
-    /// pressed straight after opening the bar would overwrite arbitrary text.
+    /// No-op unless the selection is a match.
     pub fn replace_current(&mut self) {
         let Some(bar) = self.ui.find_bar.as_ref() else {
             return;
@@ -368,17 +436,22 @@ impl AppState {
             });
 
         if selection_is_match {
-            self.insert_str(&replacement);
+            self.replace_selected_match(&replacement);
         }
         self.find_next(true);
         self.refresh_find_matches();
     }
 
-    /// Replaces every match in the document, returning how many were changed.
-    ///
-    /// Walks forward from the start, resuming *past* each replacement so a
-    /// replacement containing the query (find "a", replace with "aa") can't
-    /// loop forever.
+    /// `insert_str` ignores empty text, so replacing with nothing is a delete.
+    fn replace_selected_match(&mut self, replacement: &str) {
+        if replacement.is_empty() {
+            self.delete_selection();
+        } else {
+            self.insert_str(replacement);
+        }
+    }
+
+    /// Resume past each replacement so "a" -> "aa" terminates.
     pub fn replace_all(&mut self) -> usize {
         let Some(bar) = self.ui.find_bar.as_ref() else {
             return 0;
@@ -394,11 +467,15 @@ impl AppState {
             let Some(pos) = find_from(&tab.document.content(), &query, at) else {
                 break;
             };
+            if tab.document.has_table_in(pos, pos) {
+                at = pos + query.len(); // read-only
+                continue;
+            }
             if let Some(tab) = self.workspace.tabs.get_mut(self.workspace.active_tab) {
                 tab.selection = Some((pos, pos + query.len()));
                 tab.cursor = pos + query.len();
             }
-            self.insert_str(&replacement);
+            self.replace_selected_match(&replacement);
             replaced += 1;
             at = pos + replacement.len();
         }
@@ -406,10 +483,7 @@ impl AppState {
         replaced
     }
 
-    /// Resolves the active theme's colors, custom or built-in — every view
-    /// should call this instead of the bare `theme::palette()` free function,
-    /// which is a `const fn` with no access to `custom_theme` and would
-    /// silently fall back to a placeholder for `ThemeKind::Custom`.
+    /// Use this, not `theme::palette()`, which can't see the custom theme.
     pub fn theme_palettes(&self) -> (crate::theme::Palette, crate::theme::Palette) {
         if self.preferences.theme == crate::theme::ThemeKind::Custom {
             if let Some(pair) = self.custom_theme {
@@ -434,13 +508,7 @@ impl AppState {
         crate::theme::palette(self.preferences.theme, self.preferences.theme_mode)
     }
 
-    /// Settings -> Themes -> Import Theme: parses `content` (the picked
-    /// file's own text) as a custom theme, and if it's valid, adopts it —
-    /// replacing any previously imported one — copies it to
-    /// `custom_theme_path()` so it survives a restart even if the original
-    /// file moves, switches `theme` to `Custom`, and persists that choice.
-    /// Returns whether the import succeeded; a caller can show an error on
-    /// `false` without touching any existing custom theme still in effect.
+    /// Adopts and persists a valid custom theme; `false` leaves the current one.
     pub fn import_custom_theme(&mut self, content: &str) -> bool {
         let Some(parsed) = crate::theme::parse_custom_theme_toml(content) else {
             return false;
@@ -462,10 +530,7 @@ impl AppState {
     }
 
     pub fn toggle_invisibility_mode(&mut self) {
-        /*
-         * Toggles invisibility mode. When on, only highlighted text,
-         * tags, and citations are shown.
-         */
+        // Shows only highlighted text, tags and citations.
         self.ui.invisibility_mode = !self.ui.invisibility_mode;
     }
 

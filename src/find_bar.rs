@@ -4,18 +4,7 @@ use gpui::*;
 use crate::state::{AppState, FindBar as FindBarState, FindField};
 use crate::theme::{radius, space, Palette};
 
-/// The find/replace panel (spec 4.6), floating under the ribbon at the top
-/// right of the editor area whenever `AppState.find_bar` is `Some`.
-///
-/// Two text fields (Find, Replace) and four buttons (Next, Previous, Replace,
-/// Replace All), plus an "N of M" match readout.
-///
-/// The fields are not real text inputs — GPUI ships none, and this codebase
-/// has no reusable one (the settings modal captures raw keystrokes for keybind
-/// capture, vim's `:`/`/` line captures its own). So this view claims focus and
-/// interprets key-down itself, the same approach both of those already take.
-/// Tab switches fields, Enter finds the next match, Shift+Enter the previous,
-/// Escape closes and hands focus back to the editor.
+/// Find/replace panel. GPUI has no text input, so it claims focus and handles key-down itself.
 pub struct FindBarView {
     state: Entity<AppState>,
     focus_handle: FocusHandle,
@@ -46,7 +35,7 @@ impl FindBarView {
             return;
         }
 
-        // Repair Paragraph Integrity (D7) borrows this panel: one phrase field.
+        // Repair Paragraph Integrity borrows this panel: one phrase field.
         if self.state.read(cx).ui().repair_integrity.is_some() {
             match key {
                 "escape" => self.state.update(cx, |s, _| s.close_repair_integrity()),
@@ -70,12 +59,7 @@ impl FindBarView {
             return;
         }
 
-        // Search From List mode has no text field: the words live in Settings.
-        // The panel still claims focus every frame (below, in `render`) so
-        // Enter/Shift+Enter reach it the way they do for a normal find — which
-        // means without this guard the catch-all arm would push every
-        // keystroke into the now-hidden `bar.query`, and typing into the
-        // document would silently stop working while the panel is open.
+        // List mode has no field; without this, keystrokes would go into the hidden query.
         if self
             .state
             .read(cx)
@@ -147,11 +131,7 @@ impl FindBarView {
                 });
             }
             _ => {
-                // `vim_find_target_char` is this codebase's proven
-                // keystroke-to-character resolver (it handles shifted
-                // punctuation correctly on this GPUI backend, where `key`
-                // alone doesn't) and returns `None` for named keys like
-                // "left"/"f1", which simply do nothing here.
+                // `vim_find_target_char` handles shifted punctuation; named keys return `None`.
                 let Some(ch) =
                     crate::state::vim_find_target_char(key, shift, ks.key_char.as_deref())
                 else {
@@ -325,10 +305,7 @@ impl Render for FindBarView {
             list_mode,
         } = bar;
         let word_count = self.state.read(cx).search_word_list().len();
-        // What "there is something to search for" means differs by mode — and
-        // four separate things below key off it (both fields' visibility, the
-        // buttons' enabled styling, the readout, and the Replace pair). One
-        // guard so they can't disagree.
+        // One guard for everything that depends on having something to search for.
         let active = if list_mode {
             word_count > 0
         } else {
@@ -367,11 +344,7 @@ impl Render for FindBarView {
                     .items_center()
                     .justify_between()
                     .gap(px(space::SM))
-                    // List mode has nothing to type into — the words live in
-                    // Settings — so the query field is replaced by a label
-                    // naming what's being searched. When the list is empty
-                    // that label is also the only signpost pointing at where
-                    // to write one, which is why the panel opens anyway.
+                    // List mode shows a label instead of the query field.
                     .child(if list_mode {
                         div()
                             .flex()
@@ -438,11 +411,7 @@ impl Render for FindBarView {
                             )),
                     ),
             )
-            // Replace has no meaning against a word list — replacing every hit
-            // of any of N words with one string was not asked for and is
-            // destructive — so the field and both buttons are list-mode-hidden.
-            // `replace_current`/`replace_all` already early-return on an empty
-            // query, so hiding is enough; they need no extra guard.
+            // No Replace in list mode.
             .when(!list_mode, |d| {
                 d.child(self.field(
                     "Replace",

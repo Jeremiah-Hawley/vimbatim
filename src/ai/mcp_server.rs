@@ -50,9 +50,8 @@ impl McpServer {
             while !st.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((s, _)) => {
-                        // Windows hands out accepted sockets that inherit the
-                        // listener's non-blocking mode, so a request still in
-                        // flight would read as WouldBlock and get dropped.
+                        // Windows accepted sockets inherit the listener's non-blocking mode; a slow
+                        // request would be dropped.
                         if s.set_nonblocking(false).is_err() {
                             continue;
                         }

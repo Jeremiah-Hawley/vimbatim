@@ -211,12 +211,8 @@ impl AppState {
         Self::ai_splice(tab, after, new);
         Ok(())
     }
-    /// Inserts `new` at the end of `heading`'s section, outside the undo
-    /// history: instead of a snapshot of its own, every undo and redo
-    /// snapshot gets the same paragraphs under the same heading, so the
-    /// user's undo steps through their own edits and the card stays. A
-    /// snapshot without that heading gets nothing. Returns the first new
-    /// paragraph's number.
+    /// Inserts at the end of `heading`'s section, outside undo: every undo/redo snapshot gets the
+    /// same paragraphs, so the card survives the user's undo.
     pub(crate) fn ai_deliver(
         &mut self,
         id: TabId,
@@ -276,6 +272,15 @@ impl AppState {
         }
         title
     }
+    fn ai_refuse_table(tab: &super::Tab, paragraph: usize) -> Result<(), String> {
+        let row = tab.document.paragraphs().get(paragraph.wrapping_sub(1));
+        match row.is_some_and(|p| p.table.is_some()) {
+            true => Err(format!(
+                "Paragraph {paragraph} is a table row, and tables can't be edited"
+            )),
+            false => Ok(()),
+        }
+    }
     /// Swaps in rewritten paragraphs (1-based numbers) as one undo step.
     pub(crate) fn ai_set_paragraphs(
         &mut self,
@@ -286,6 +291,9 @@ impl AppState {
         let len = tab.document.paragraphs().len();
         if new.iter().any(|(n, _)| *n == 0 || *n > len) {
             return Err("Paragraph number is out of range".into());
+        }
+        for (n, _) in &new {
+            Self::ai_refuse_table(tab, *n)?;
         }
         Self::ai_snapshot(tab);
         tab.document.edit_structure(|p| {
@@ -316,6 +324,7 @@ impl AppState {
         ) else {
             return Err("Paragraph number is out of range".into());
         };
+        Self::ai_refuse_table(tab, paragraph)?;
         let text: String = p.runs.iter().map(|r| r.text.as_str()).collect();
         let mut matches = text.match_indices(old);
         let Some((start, _)) = matches.next() else {
@@ -397,9 +406,7 @@ impl AppState {
     ) -> Result<(), String> {
         self.ai_apply_style_at(id, paragraph, style, text, None, false)
     }
-    /// `ai_apply_style` where `occurrence` (1-based) picks one of several
-    /// matches of `text`; without it the match must be unique. `remove`
-    /// takes underline, highlight or emphasis off the match instead.
+    /// `occurrence` (1-based) picks among matches; otherwise the match must be unique.
     pub(crate) fn ai_apply_style_at(
         &mut self,
         id: TabId,
@@ -421,6 +428,7 @@ impl AppState {
         if paragraph == 0 || paragraph > tab.document.paragraphs().len() {
             return Err("Paragraph number is out of range".into());
         }
+        Self::ai_refuse_table(tab, paragraph)?;
         if text.is_some_and(str::is_empty) {
             return Err("Text match must not be empty".into());
         }

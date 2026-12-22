@@ -2,14 +2,21 @@ use crate::document::TabId;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-/// Per-OS base directory for everything Vimbatim writes outside the user's
-/// documents: `~/.vimbatim` on macOS/Linux, `%APPDATA%\vimbatim` on Windows
-/// (`closed_beta_plan.md` §5). Both are writable without extra permissions,
-/// unlike the install directory a packaged `.app`/`.exe` may live in.
-///
-/// Extracted from `state::crash_log_path`, which now calls this rather than
-/// duplicating the per-OS branch.
+/// `~/.vimbatim`, or `%APPDATA%\vimbatim` on Windows.
 pub fn app_data_dir() -> PathBuf {
+    // Unit tests get a throwaway folder: they save settings, sessions and versions.
+    #[cfg(test)]
+    {
+        let dir = std::env::temp_dir().join(format!("vimbatim-test-data-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        dir
+    }
+    #[cfg(not(test))]
+    real_app_data_dir()
+}
+
+/// `app_data_dir` outside tests.
+pub(crate) fn real_app_data_dir() -> PathBuf {
     let base = if cfg!(target_os = "windows") {
         std::env::var_os("APPDATA")
             .map(PathBuf::from)
@@ -28,16 +35,7 @@ pub fn recovery_dir() -> PathBuf {
     app_data_dir().join("recovery")
 }
 
-/// Unix seconds at which this process started snapshotting, sampled once.
-///
-/// The pid alone does not identify a run: pids recycle (`pid_max` is 32768 on
-/// many Linux installs, and containers hand out low numbers immediately), so
-/// a relaunch that lands on a crashed instance's pid would write tab 0's
-/// snapshot straight over that instance's pending recovery entry — and tab 0
-/// exists in every session, which makes that the likely collision rather than
-/// an exotic one. Pairing the pid with the launch time makes the stem unique
-/// per run, and lets `scan_recovery_dir` tell "my own live snapshot" apart
-/// from "a dead predecessor that happened to share my pid".
+/// Pids recycle, so pid plus launch time identifies a run.
 fn launch_secs() -> u64 {
     static LAUNCH_SECS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *LAUNCH_SECS.get_or_init(|| {
@@ -48,46 +46,49 @@ fn launch_secs() -> u64 {
     })
 }
 
-/// Filename stem for one tab's snapshot pair: `<pid>-<launch_secs>-<tab_id>`.
-///
-/// Takes its parts as arguments rather than reading the process globals so
-/// the format and its inverse, `parse_stem`, can be tested against runs other
-/// than the current one.
+/// `<pid>-<launch_secs>-<tab_id>`
 fn stem_for(pid: u32, launch_secs: u64, tab_id: impl Into<TabId>) -> String {
     let tab_id = tab_id.into();
     format!("{pid}-{launch_secs}-{}", tab_id.0)
 }
 
-/// Reads the pid and launch time back out of a filename stem produced by
-/// `stem_for`. `None` for anything else in the directory.
-///
-/// Deliberately ignores everything after the second segment, so it also
-/// parses the stem of an in-flight temp file (`<stem>.docx.<pid>.<n>.tmp`,
-/// whose `file_stem()` is `<stem>.docx.<pid>.<n>`).
+/// Pid and launch time from a stem; also parses in-flight temp files.
 fn parse_stem(stem: &str) -> Option<(u32, u64)> {
     let mut parts = stem.split('-');
     Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
 }
 
-/// Whether the run that wrote `stem` is still running, i.e. whether its
-/// snapshot is a live working file rather than the leftovers of a crash.
-///
-/// Linux only: it tests for `/proc/<pid>`. Every other platform reports
-/// `false`, meaning every snapshot on disk is treated as abandoned — the
-/// behaviour before this check existed. A real cross-platform liveness test
-/// needs a syscall crate, which this project does not depend on; on macOS and
-/// Windows a second running instance can therefore still consume the first
-/// one's snapshots, as it always could.
-fn stem_is_live(stem: &str) -> bool {
+/// `<pid>-<launch_secs>.lock`, locked for as long as that process runs.
+fn lock_path(dir: &Path, pid: u32, launch: u64) -> PathBuf {
+    dir.join(format!("{pid}-{launch}.lock"))
+}
+
+/// Marks this process's snapshots as in use; the OS drops the lock however the process ends.
+fn hold_lock(dir: &Path) {
+    static LOCK: std::sync::OnceLock<Option<std::fs::File>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| {
+        let file = std::fs::File::create(lock_path(dir, std::process::id(), launch_secs())).ok()?;
+        file.lock().ok()?;
+        Some(file)
+    });
+}
+
+fn stem_is_live(dir: &Path, stem: &str) -> bool {
     let Some((pid, launch)) = parse_stem(stem) else {
         return false;
     };
     if pid == std::process::id() {
-        // Our own pid proves nothing on its own — we may have inherited it
-        // from the very instance whose snapshot this is. Only a matching
-        // launch stamp makes it ours.
+        // Our own pid may be inherited; only a matching launch stamp makes it ours.
         return launch == launch_secs();
     }
+    if let Ok(file) = std::fs::File::open(lock_path(dir, pid, launch)) {
+        match file.try_lock() {
+            Ok(()) => return false,
+            Err(std::fs::TryLockError::WouldBlock) => return true,
+            Err(std::fs::TryLockError::Error(_)) => {} // no locking on this filesystem
+        }
+    }
+    // No usable lock file: an older version, or a filesystem without locks.
     cfg!(target_os = "linux") && Path::new("/proc").join(pid.to_string()).exists()
 }
 
@@ -108,22 +109,14 @@ pub fn snapshot_paths(tab_id: impl Into<TabId>) -> (PathBuf, PathBuf) {
 pub struct RecoveryEntry {
     pub snapshot: PathBuf,
     pub meta: PathBuf,
-    /// The file the tab was editing, or `None` for a tab that had never been
-    /// saved. `None` makes Resume open an untitled modified tab and makes
-    /// Save As the only way to give it a home.
+    /// `None` for a never-saved tab.
     pub original_path: Option<PathBuf>,
     pub title: String,
-    /// Unix seconds. Used only to sort entries newest-first — deliberately
-    /// not rendered as a date, since that would need a date-formatting
-    /// dependency and the title plus original path already identify the
-    /// document.
+    /// Unix seconds, only for sorting.
     pub saved_at: u64,
 }
 
-/// Serialises snapshot metadata as flat `key=value` lines, the same shape
-/// settings.conf uses. `original_path` is omitted entirely (rather than
-/// written empty) for a never-saved tab, so `parse_meta` can distinguish
-/// "no path" from "empty path".
+/// `original_path` is omitted when absent, unlike empty.
 pub fn format_meta(original_path: Option<&Path>, title: &str, saved_at: u64) -> String {
     let mut out = String::new();
     if let Some(path) = original_path {
@@ -134,11 +127,7 @@ pub fn format_meta(original_path: Option<&Path>, title: &str, saved_at: u64) -> 
     out
 }
 
-/// Tolerant `key=value` scan mirroring `state::load_working_directory`:
-/// unknown keys and blank lines are ignored so a future key can be added
-/// without invalidating existing snapshots. Returns `None` when a required
-/// key is missing or `saved_at` doesn't parse — the caller treats that as a
-/// corrupt entry and deletes it.
+/// Unknown keys are ignored; `None` means a corrupt entry.
 pub fn parse_meta(contents: &str) -> Option<(Option<PathBuf>, String, u64)> {
     let mut original_path = None;
     let mut title = None;
@@ -158,24 +147,15 @@ pub fn parse_meta(contents: &str) -> Option<(Option<PathBuf>, String, u64)> {
     Some((original_path, title?, saved_at?))
 }
 
-/// A snapshot may consume at most `1/SNAPSHOT_TIME_BUDGET` of wall time, so
-/// an expensive document snapshots proportionally less often than a cheap
-/// one. 20 means 5%.
+/// Snapshots may use at most 1/20 (5%) of wall time.
 const SNAPSHOT_TIME_BUDGET: u32 = 20;
 /// Never snapshot more often than this, however cheap the write is — below
 /// a few seconds the writes stop buying meaningfully less data loss.
 pub const MIN_SNAPSHOT_INTERVAL: Duration = Duration::from_secs(3);
-/// Never snapshot less often than this, however expensive the write is.
-/// Caps worst-case loss (to `kill -9` or power loss only — the panic hook
-/// ignores this interval entirely and always snapshots).
+/// Caps loss from kill -9 or power loss.
 pub const MAX_SNAPSHOT_INTERVAL: Duration = Duration::from_secs(60);
 
-/// How long a tab must sit idle before its next snapshot, derived from what
-/// its previous snapshot actually cost.
-///
-/// Self-tuning: any change that makes writes cheaper (e.g. switching the
-/// snapshot to `CompressionMethod::Stored`) feeds straight back in here and
-/// pulls the interval down toward the floor with no constant to retune.
+/// Interval derived from the last snapshot's cost.
 pub fn snapshot_interval(last_cost: Option<Duration>) -> Duration {
     match last_cost {
         // Nothing measured yet: assume cheap. One write corrects it.
@@ -186,12 +166,7 @@ pub fn snapshot_interval(last_cost: Option<Duration>) -> Duration {
     }
 }
 
-/// Whether this tab is due for a snapshot: it has unsaved changes, those
-/// changes are newer than what is already on disk, and the user has stopped
-/// typing for at least `interval`.
-///
-/// Takes loose fields rather than `&Tab` so this module needs no `state`
-/// import and the predicate can be tested without building a whole `Tab`.
+/// Due when modified, newer than disk, and idle for `interval`.
 pub fn needs_snapshot(
     is_modified: bool,
     content_version: u64,
@@ -203,71 +178,49 @@ pub fn needs_snapshot(
     if !is_modified || content_version == last_snapshot_version {
         return false;
     }
-    /*
-     * `None` means "no open idle window", not "no work to save". The
-     * `is_modified` guard above has already excluded every never-edited tab,
-     * so the only tabs that reach here with `None` are the ones `undo()` and
-     * `redo()` produce: they clear `last_edit_at` on purpose to break the
-     * undo-coalescing window, while leaving the tab modified with a bumped
-     * `content_version`. Defaulting those to "not due" disabled snapshotting
-     * for that tab permanently — one Ctrl+Z and nothing was ever written
-     * again, so a later crash restored the pre-undo content.
-     */
+    // `last_edit_at` is `None` after undo/redo, which must still count as due.
     last_edit_at
         .map(|t| now.duration_since(t) >= interval)
         .unwrap_or(true)
 }
 
-/// Enumerates every recoverable document in `dir`, newest first.
-///
-/// Snapshots belonging to a process that is still running are skipped
-/// entirely — neither surfaced nor deleted (see `stem_is_live`). A second
-/// instance launched while the first is editing would otherwise list the
-/// first instance's live snapshot, and since the recovery prompt has no
-/// dismiss, every one of its three buttons ends in `delete_entry` — wiping
-/// the working snapshot of a session that is still going. The first instance
-/// never notices: it believes that version is safely on disk and will not
-/// rewrite it until the user edits that tab again. Skipping also closes the
-/// window where a scan lands between another instance's `.docx` and `.meta`
-/// writes and deletes the half-written pair out from under it.
-///
-/// Self-healing otherwise: a `.docx` with no `.meta` (or vice versa), a pair
-/// whose `.meta` fails to parse, and a `.tmp` file abandoned by a write that
-/// was killed mid-flight are all deleted rather than surfaced — an entry the
-/// prompt cannot describe or restore is worse than no entry. Anything that
-/// isn't a `.docx`/`.meta`/`.tmp` file is left alone.
-///
-/// Takes `dir` as a parameter so tests can point it at a temp directory;
-/// production callers pass `&recovery_dir()`.
+/// Recoverable entries, newest first. Skips live processes' snapshots (the prompt would delete
+/// them); deletes orphaned, corrupt and `.tmp` files.
 pub fn scan_recovery_dir(dir: &Path) -> Vec<RecoveryEntry> {
     let Ok(read_dir) = std::fs::read_dir(dir) else {
         return Vec::new(); // no recovery dir yet — nothing to recover
     };
 
     let mut stems: Vec<String> = Vec::new();
+    let mut stale_locks = Vec::new();
     for entry in read_dir.flatten() {
         let path = entry.path();
         let extension = path.extension().and_then(|e| e.to_str());
-        if !matches!(extension, Some("docx") | Some("meta") | Some("tmp")) {
+        if !matches!(extension, Some("docx" | "meta" | "tmp" | "lock")) {
             continue;
         }
         let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
             continue;
         };
-        if stem_is_live(stem) {
+        if stem_is_live(dir, stem) {
             continue; // another instance is using this — hands off
         }
+        if extension == Some("lock") {
+            stale_locks.push(path); // still needed to judge its other files
+            continue;
+        }
         if extension == Some("tmp") {
-            // Leftover from a write that never reached its rename. Its owner
-            // is gone, so nothing will ever finish or clean it up, and the
-            // pair-scan below cannot see it — without this it accumulates
-            // forever.
+            // Abandoned temp file.
             let _ = std::fs::remove_file(&path);
             continue;
         }
         if !stems.iter().any(|s| s == stem) {
             stems.push(stem.to_string());
         }
+    }
+
+    for lock in stale_locks {
+        let _ = std::fs::remove_file(lock);
     }
 
     let mut entries = Vec::new();
@@ -300,9 +253,7 @@ pub fn scan_recovery_dir(dir: &Path) -> Vec<RecoveryEntry> {
     entries
 }
 
-/// Removes both files of a snapshot pair. Missing files are not an error —
-/// this is called on every clean-exit path, most of which have no snapshot
-/// to remove.
+/// Missing files are fine.
 pub fn delete_snapshot(tab_id: impl Into<TabId>) {
     let tab_id = tab_id.into();
     let (docx, meta) = snapshot_paths(tab_id);
@@ -317,28 +268,20 @@ pub fn delete_entry(entry: &RecoveryEntry) {
     let _ = std::fs::remove_file(&entry.meta);
 }
 
-/// Writes one tab's snapshot pair and returns how long the whole operation
-/// took. The caller feeds that duration back into `snapshot_interval`.
-///
-/// The measurement deliberately spans the entire write, not just the zip
-/// call, so any future cost added here is automatically budgeted for.
-///
-/// Errors are the caller's to swallow: snapshotting is best-effort and must
-/// never interrupt editing.
+/// Returns the whole write's duration, fed back into `snapshot_interval`.
 pub fn write_snapshot(
     tab_id: impl Into<TabId>,
     paragraphs: &[crate::docx_parser::Paragraph],
     origin: Option<&crate::docx_parser::DocxOrigin>,
     original_path: Option<&Path>,
     title: &str,
-    // Only consulted on the no-origin branch below, but threaded through
-    // regardless: a recovered document should carry the same styles a normal
-    // save would, not silently fall back to the built-in defaults.
+    // Used only without an origin.
     doc_style: crate::docx_parser::NewDocStyle,
 ) -> std::io::Result<Duration> {
     let started = Instant::now();
     let (docx, meta) = snapshot_paths(tab_id);
     std::fs::create_dir_all(recovery_dir())?;
+    hold_lock(&recovery_dir());
 
     let written = match origin {
         Some(origin) => origin.save_snapshot(paragraphs, &docx),
@@ -354,35 +297,18 @@ pub fn write_snapshot(
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    // Meta is written second: a crash between the two leaves an orphaned
-    // .docx, which `scan_recovery_dir` cleans up. The reverse order would
-    // leave a .meta promising content that was never written.
+    // Meta last: a crash leaves an orphan .docx, never a .meta without content.
     std::fs::write(&meta, format_meta(original_path, title, saved_at))?;
 
     Ok(started.elapsed())
 }
 
-/// Flattened copy of the dirty tabs, refreshed by the background snapshot
-/// task, read by the panic hook on the way down.
-///
-/// A `Mutex` rather than a channel because the hook runs on the panicking
-/// thread and must finish its writes before the process dies — there is no
-/// receiver left to drain a queue.
-///
-/// ponytail: a global. The alternative is threading a handle through GPUI's
-/// startup path into a hook installed before GPUI exists, which is more
-/// plumbing than this is worth.
+/// ponytail: a global copy of dirty tabs for the panic hook, which is installed before GPUI exists.
 pub static PANIC_SNAPSHOT: std::sync::OnceLock<
     std::sync::Arc<std::sync::Mutex<Vec<crate::state::TabSnapshot>>>,
 > = std::sync::OnceLock::new();
 
-/// Snapshots every tab in `tabs` immediately, ignoring the adaptive
-/// interval entirely.
-///
-/// The debounce exists to bound the cost of writes that happen
-/// continuously, which does not apply to a write that happens once as the
-/// process dies. Every failure is swallowed: a panicking process has no way
-/// to report one, and a partial recovery beats none.
+/// Snapshot everything now; failures are ignored since we're panicking.
 pub fn write_all_snapshots(tabs: &[crate::state::TabSnapshot]) {
     for tab in tabs {
         let _ = write_snapshot(
@@ -400,10 +326,7 @@ pub fn write_all_snapshots(tabs: &[crate::state::TabSnapshot]) {
 mod tests {
     use super::*;
 
-    /// A pid no live process can hold: above `pid_max`'s 4194304 ceiling on
-    /// 64-bit Linux. Test stems use it so the liveness check in
-    /// `scan_recovery_dir` always classes them as abandoned — a small literal
-    /// pid like `111` really can be running inside a container.
+    /// Above Linux's pid ceiling, so test stems count as dead.
     const DEAD_PID: u32 = u32::MAX;
 
     #[test]
@@ -626,9 +549,6 @@ mod tests {
 
     #[test]
     fn needs_snapshot_is_false_when_no_edit_has_ever_happened() {
-        // A freshly constructed tab has last_edit_at == None, but it is also
-        // clean — `is_modified` is what excludes it, not the missing edit
-        // stamp. Nothing here is worth writing.
         let now = Instant::now();
         assert!(!needs_snapshot(
             false,
@@ -642,18 +562,14 @@ mod tests {
 
     #[test]
     fn needs_snapshot_is_true_for_a_tab_whose_last_edit_was_an_undo() {
-        // undo()/redo() clear last_edit_at to break the coalescing window
-        // while leaving the tab modified with a bumped version. Such a tab
-        // has unwritten work and must still be due.
+        // undo/redo clear `last_edit_at` but the tab is still due.
         let now = Instant::now();
         assert!(needs_snapshot(true, 2, 0, None, now, MIN_SNAPSHOT_INTERVAL));
     }
 
     #[test]
     fn a_recovery_entry_from_a_dead_predecessor_with_our_pid_is_not_overwritten() {
-        // A relaunch can be handed the pid of a crashed instance. If the stem
-        // were the pid alone, this session's tab 0 would write straight over
-        // that instance's pending recovery snapshot.
+        // A relaunch can reuse a crashed instance's pid.
         let predecessor = format!("{}-0.docx", std::process::id());
         assert_ne!(
             snapshot_paths(0).0.file_name().unwrap().to_str().unwrap(),
@@ -682,6 +598,22 @@ mod tests {
             "and must not be deleted"
         );
         assert!(dir.join(format!("{stem}.meta")).exists());
+    }
+
+    #[test]
+    fn a_held_lock_file_protects_another_instances_snapshots() {
+        let dir = temp_dir("lock");
+        let stem = format!("{DEAD_PID}-7-0");
+        write_pair(&dir, &stem, None, "other", 1);
+        let lock = lock_path(&dir, DEAD_PID, 7);
+        let held = std::fs::File::create(&lock).unwrap();
+        held.lock().unwrap();
+        assert!(scan_recovery_dir(&dir).is_empty());
+        assert!(lock.exists() && dir.join(format!("{stem}.docx")).exists());
+
+        drop(held); // that instance crashed
+        assert_eq!(scan_recovery_dir(&dir).len(), 1);
+        assert!(!lock.exists());
     }
 
     #[test]
@@ -740,9 +672,7 @@ mod tests {
         ));
     }
 
-    /// Not a pass/fail test — prints measured snapshot cost so the recovery
-    /// spec's "measure before optimising" step has a real number. Run with:
-    ///   cargo test --bin vimbatim recovery::tests::bench_diagnostic_snapshot_cost -- --nocapture
+    /// Prints snapshot cost; not pass/fail.
     #[test]
     fn bench_diagnostic_snapshot_cost() {
         use crate::docx_parser::{create_new_docx, parse_docx, Paragraph, Run};
@@ -800,9 +730,6 @@ mod tests {
         }
     }
 
-    /// Makes a unique temp dir for one test. Avoids a `tempfile` dependency —
-    /// the process id plus the test-supplied tag is enough to keep concurrent
-    /// tests from colliding.
     fn temp_dir(tag: &str) -> PathBuf {
         let dir =
             std::env::temp_dir().join(format!("vimbatim-rec-test-{}-{tag}", std::process::id()));
@@ -811,9 +738,6 @@ mod tests {
         dir
     }
 
-    /// Writes a well-formed `.docx` + `.meta` pair into `dir`. The `.docx`
-    /// content is not a real zip — `scan_recovery_dir` never opens it, it only
-    /// checks the pair exists.
     fn write_pair(dir: &Path, stem: &str, original: Option<&str>, title: &str, saved_at: u64) {
         std::fs::write(dir.join(format!("{stem}.docx")), b"not-a-real-zip").unwrap();
         std::fs::write(

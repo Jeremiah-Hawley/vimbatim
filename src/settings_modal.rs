@@ -5,21 +5,12 @@ use crate::keybinds::{rebuild_keymap, KeyCombo, KeybindAction, KeybindCategory, 
 use crate::state::{bundled_default_settings_path, settings_conf_path, AppState, CardStyleKind};
 use crate::theme::{palette, ThemeColorMode, ThemeKind, ThemeMode};
 
-/// Where this modal *writes* every setting it changes.
-///
-/// Must stay `settings_conf_path()` — the exact path `AppState::new()` uses to
-/// *read* settings at startup. This was previously a bare relative
-/// `"settings.conf"`, resolved against the process's current working
-/// directory, while startup read from next to the executable: the modal wrote
-/// one file and startup read another, so every change made here — vim toggle,
-/// theme, Reset to Defaults — silently reverted on the next launch.
+/// Must be the same path `AppState::new` reads.
 fn settings_path() -> std::path::PathBuf {
     settings_conf_path()
 }
 
-/// The pristine copy `Reset to Defaults` restores from — the read-only one
-/// shipped with the build, not a sibling of the user's settings.conf (which
-/// now lives in the user data directory and has no defaults file beside it).
+/// The read-only defaults shipped with the build.
 fn default_settings_path() -> std::path::PathBuf {
     bundled_default_settings_path()
 }
@@ -112,18 +103,8 @@ const TEXT_WIDTH_CHOICES: [(u32, &str); 4] = [
 const AUTOSAVE_CHOICES: [(u32, &str); 4] =
     [(0, "Off"), (30, "30 s"), (60, "1 min"), (300, "5 min")];
 
-/// Underline colors offered for spellcheck, as `(settings.conf value, swatch
-/// hex)`. The names are Word highlight-color names, which is what
-/// `text_editor::highlight_color_hex` resolves at paint time — so what's
-/// written here stays hand-editable in settings.conf rather than becoming an
-/// opaque hex blob.
-///
-/// ponytail: a fixed set, not the ribbon's full HSL picker. Reusing that would
-/// mean generifying `color_picker::render_picker`, which is hardcoded to
-/// `Context<FormattingRibbon>` and whose drag listeners reach back into that
-/// view's own `picker` field — real work, for a setting nobody changes twice.
-/// `highlight_color_hex` already accepts a raw 6-digit hex, so anyone who
-/// wants an exact shade can still type it into settings.conf directly.
+/// ponytail: fixed swatches, not the ribbon's HSL picker (it is tied to `FormattingRibbon`);
+/// settings.conf accepts any 6-digit hex.
 const SPELLCHECK_COLORS: [(&str, u32); 5] = [
     ("red", 0xFF0000),
     ("darkRed", 0x8B0000),
@@ -132,13 +113,7 @@ const SPELLCHECK_COLORS: [(&str, u32); 5] = [
     ("magenta", 0xFF00FF),
 ];
 
-/// Which pane the settings sidebar is showing.
-///
-/// The sidebar switches panes rather than scrolling one long page to an
-/// anchor: GPUI has no scroll-to-element primitive, so a true jump would mean
-/// measuring every section's laid-out offset and driving the scroll handle by
-/// hand. Switching panes is what VS Code and macOS System Settings do anyway,
-/// and it keeps each pane short enough to not need scrolling at all.
+/// GPUI has no scroll-to-element, so the sidebar switches panes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SettingsSection {
     Appearance,
@@ -281,7 +256,7 @@ pub const SETTINGS_INDEX: &[(&str, SettingsSection)] = &[
     ("Ribbon buttons", SettingsSection::SpeechDocs),
     ("Autosave after idle", SettingsSection::Files),
     ("Reopen Last Session", SettingsSection::Files),
-    ("Tub files", SettingsSection::Files),
+    ("Block groups", SettingsSection::Files),
     ("Keep versions", SettingsSection::Files),
     ("Auto-open folder", SettingsSection::Files),
     ("Quick Card profile", SettingsSection::Files),
@@ -304,11 +279,7 @@ pub fn search_settings(q: &str) -> Vec<(&'static str, SettingsSection)> {
         .collect()
 }
 
-/// `{version} ({git_sha})`, e.g. `0.1.0-beta.1 (a1b2c3d)` — both baked in at
-/// compile time (`Cargo.toml`'s version, and `build.rs`'s
-/// `VIMBATIM_GIT_SHA`). Shown in the settings modal so a beta tester can
-/// read off exactly what build a bug report came from
-/// (`closed_beta_plan.md` §3).
+/// `version (git sha)`
 fn build_version_string() -> String {
     format!(
         "{} ({})",
@@ -317,61 +288,31 @@ fn build_version_string() -> String {
     )
 }
 
-/// The floating settings modal. Renders as a centred overlay on top of the
-/// main window whenever `AppState.settings_visible` is true.
-///
-/// Lets the user toggle vim mode and remap every configurable, non-vim
-/// keybinding (`src/keybinds.rs`) by pressing a new key combination.
-/// Changes take effect immediately (the GPUI keymap is rebuilt on the spot)
-/// and are persisted to settings.conf right away — there's no separate
-/// "Save" step for keybind changes.
+/// The settings modal; changes apply and persist immediately.
 pub struct SettingsModal {
     state: Entity<AppState>,
     /// Needed so this view can claim keyboard focus while capturing a key
     /// combination — see `start_capture`.
     focus_handle: FocusHandle,
-    /// The action (and slot) currently awaiting a keypress, if any. The slot
-    /// is `Some(index)` when re-capturing an existing combo (clicking its
-    /// chip), or `None` when adding a brand new one (the "+" button) —
-    /// `handle_capture_key` routes to `Keybinds::set_at` or `Keybinds::add`
-    /// accordingly.
+    /// `Some(index)` re-captures a combo, `None` adds one.
     capturing: Option<(KeybindAction, Option<usize>)>,
-    /// Set when a captured combo collides with another action's existing
-    /// binding — shown inline on the capturing row. Capture stays active
-    /// (rather than closing) so the user can just try a different key.
+    /// Capture stays active on conflict.
     conflict_message: Option<String>,
     /// Per-category collapse state for the keybind list, mirroring
     /// `formatting_ribbon.rs`'s own collapsible-group pattern.
     collapsed: std::collections::HashMap<KeybindCategory, bool>,
-    /// The Vim Keybinds sub-list's own collapse state — kept separate from
-    /// `collapsed` above so collapsing "General" in one list doesn't also
-    /// collapse it in the other.
     vim_collapsed: std::collections::HashMap<KeybindCategory, bool>,
-    /// The vim-keybind counterpart of `capturing` — checklist: Settings ->
-    /// Vim Mode. The second element is the *existing sequence being
-    /// replaced*, if any (re-capturing a chip), rather than an index: a
-    /// `VimKeybinds` binding is keyed by its sequence string, not by
-    /// position, so there's no natural slot index the way `Keybinds`' own
-    /// `Vec<KeyCombo>` has one.
+    /// The second element is the sequence being replaced.
     vim_capturing: Option<(KeybindAction, Option<String>)>,
-    /// What's been typed so far this capture — a vim sequence can be
-    /// several keystrokes (unlike a Ctrl+key combo, which resolves in one),
-    /// so this accumulates until Enter commits or Escape cancels.
+    /// A vim sequence accumulates until Enter.
     vim_capture_buffer: String,
     /// The vim-keybind counterpart of `conflict_message`.
     vim_conflict_message: Option<String>,
     /// Lightweight mode for cycling themes against the real app chrome
     /// without the dimmed backdrop or the full keybind settings list.
     theme_preview: bool,
-    /// Set when Import Theme's picked file fails to parse as a valid
-    /// custom-theme TOML — shown inline under the Import Theme button,
-    /// mirroring `conflict_message`'s pattern. Cleared on the next attempt.
     theme_import_error: Option<String>,
-    /// True while the Search From List word box is accepting typing — the
-    /// third mode `handle_capture_key` routes between (see its doc comment).
-    ///
-    /// The buffer is the box's live text, one word per line, only written back
-    /// to `AppState` (and disk) on each keystroke via `set_search_word_list`.
+    /// The word-list box being typed into.
     editing_word_list: Option<WordListTarget>,
     word_list_buffer: String,
     /// Which sidebar pane is showing. See `SettingsSection`.
@@ -386,11 +327,6 @@ pub struct SettingsModal {
 
 impl SettingsModal {
     pub fn new(state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
-        /*
-         * Constructs the SettingsModal. Visibility is controlled externally via
-         * `AppState.settings_visible`; the modal itself is always fully constructed
-         * and only conditionally rendered by MainWindow.
-         */
         SettingsModal {
             state,
             focus_handle: cx.focus_handle(),
@@ -413,9 +349,7 @@ impl SettingsModal {
         }
     }
 
-    /// Enters the Search From List word box, seeding the buffer from the saved
-    /// list. Cancels both keybind captures — all three modes share one
-    /// `on_key_down`, so only one may be live at a time.
+    /// All three typing modes share one `on_key_down`, so only one may be live.
     fn start_word_list_edit(
         &mut self,
         target: WordListTarget,
@@ -446,14 +380,7 @@ impl SettingsModal {
         self.quick_card_profile_error = false;
     }
 
-    /// Applies one keystroke to the word box. Enter inserts a real newline —
-    /// this is a multi-line list, and separating words is the box's whole
-    /// purpose — so it is not a commit key here; Escape leaves the box, and
-    /// Tab leaves it rather than inserting an indent nothing would read.
-    ///
-    /// Every edit writes straight through to `AppState` (and the word-list
-    /// file), so there is no unsaved-buffer state to lose and an open Search
-    /// From List panel's readout follows the typing live.
+    /// Enter inserts a newline (one word per line); every edit is saved.
     fn handle_word_list_key(
         &mut self,
         event: &KeyDownEvent,
@@ -521,12 +448,7 @@ impl SettingsModal {
     }
 
     fn close(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        /*
-         * Hides the modal by setting `AppState.settings_visible` to false.
-         * Both the backdrop click and the explicit Close / × buttons call this.
-         * Also cancels any in-progress key capture so closing the modal
-         * never leaves the keymap cleared.
-         */
+        // Also cancels capture so the keymap is never left cleared.
         self.cancel_capture(cx);
         self.cancel_vim_capture();
         self.cancel_word_list_edit();
@@ -538,25 +460,8 @@ impl SettingsModal {
         cx.notify();
     }
 
-    /// Arms capture mode for `action`: the next keystroke (after this call)
-    /// is interpreted as the candidate new binding by `handle_capture_key`.
-    ///
-    /// Clears every registered keybinding for the duration of the capture
-    /// (`cancel_capture`/successful capture restores them via
-    /// `rebuild_keymap`), so an already-bound combo still reaches
-    /// `handle_capture_key` below instead of firing whatever it's currently
-    /// bound to. Two other approaches were tried and don't work: (1)
-    /// stop-propagation inside `App::intercept_keystrokes` — GPUI's raw-key
-    /// dispatch checks the same propagate-event flag an interceptor sets,
-    /// so suppressing an action that way also suppresses the raw event this
-    /// view depends on; (2) a `KeyContext` predicate requiring this panel's
-    /// tag to be *absent* — GPUI's context-predicate evaluator treats a
-    /// dispatch path with no context tags on it as an automatic non-match
-    /// for every predicate (including negations), and not every focus state
-    /// in this app's tree guarantees a tagged ancestor is on the path.
-    /// Clearing the keymap outright sidesteps both problems: with nothing
-    /// registered, there's nothing for any keystroke to match, regardless
-    /// of focus or context.
+    /// Clears all keybindings so a bound combo reaches the capture handler. Stop-propagation and
+    /// KeyContext predicates both failed in GPUI.
     fn start_capture(
         &mut self,
         action: KeybindAction,
@@ -579,17 +484,8 @@ impl SettingsModal {
         rebuild_keymap(cx, &keybinds);
     }
 
-    /// Resolves a captured keystroke into a candidate `KeyCombo`, applying
-    /// it (and persisting + rebuilding the live keymap) if it doesn't
-    /// The panel's single `on_key_down` entry point — routes to whichever of
-    /// its **three** typing modes is active: the Search From List word box,
-    /// vim-sequence capture, or Ctrl-combo capture.
-    ///
-    /// All three are mutually exclusive by construction — starting any one
-    /// cancels the other two, and the section-switch / close / reset-to-
-    /// defaults call sites cancel all three — so this ordered fall-through is
-    /// unambiguous. **Any future mode must be cancelled in those same places**;
-    /// that invariant is the only thing keeping this router honest.
+    /// Single key router for three exclusive modes; any new mode must be cancelled wherever these
+    /// are.
     fn handle_capture_key(
         &mut self,
         event: &KeyDownEvent,
@@ -607,10 +503,7 @@ impl SettingsModal {
         self.handle_ctrl_capture_key(event, window, cx);
     }
 
-    /// Resolves a captured keystroke into a candidate `KeyCombo`, applying
-    /// it (and persisting + rebuilding the live keymap) if it doesn't
-    /// collide with another action, or showing an inline conflict message
-    /// and staying in capture mode if it does.
+    /// Applies the combo unless it conflicts.
     fn handle_ctrl_capture_key(
         &mut self,
         event: &KeyDownEvent,
@@ -654,14 +547,6 @@ impl SettingsModal {
         cx.notify();
     }
 
-    /// Arms vim-keybind capture for `action`. Unlike `start_capture`, this
-    /// does *not* call `cx.clear_key_bindings()` — a raw, unmodified
-    /// letter keystroke never matches any GPUI `KeyBinding` (those are all
-    /// registered as Ctrl/Cmd combos or F-keys via `to_gpui_keystroke()`),
-    /// so there's nothing here for a plain "s" or "z" to collide with.
-    /// `existing` is the sequence being replaced, if any — `None` means
-    /// adding a fresh one via the "+" button, same distinction
-    /// `start_capture`'s `slot` makes for the Ctrl+key system.
     fn start_vim_capture(
         &mut self,
         action: KeybindAction,
@@ -683,12 +568,8 @@ impl SettingsModal {
         self.vim_conflict_message = None;
     }
 
-    /// Accumulates keystrokes into `vim_capture_buffer` until Enter commits
-    /// it (after both capture-time hard-block checks — see
-    /// `VimKeybinds::is_reserved_first_key`/`find_overlap_conflict`) or
-    /// Escape cancels. Unlike `handle_capture_key`'s single-keystroke
-    /// combo, a vim sequence is typed over several keystrokes, so this
-    /// can't resolve on the first one.
+    /// A vim sequence spans several keystrokes; Enter commits, after the reserved-key and overlap
+    /// checks.
     fn handle_vim_capture_key(
         &mut self,
         event: &KeyDownEvent,
@@ -763,10 +644,7 @@ impl SettingsModal {
                 cx.notify();
             }
             _ => {
-                // `vim_find_target_char` handles the same shift/key_char
-                // normalization the real vim dispatcher uses, so what's
-                // typed here matches exactly what `VimKeybinds` will later
-                // be asked to look up at runtime.
+                // Same normalization as the runtime vim dispatcher.
                 if let Some(c) = crate::state::vim_find_target_char(
                     &ks.key,
                     ks.modifiers.shift,
@@ -780,11 +658,7 @@ impl SettingsModal {
         }
     }
 
-    // Each of these delegates to the `AppState` method that flips *and*
-    // persists. The write used to live here, which made this modal the only
-    // thing that could save a toggle — so the command palette, which can run
-    // every one of them, would have flipped the flag and silently lost it on
-    // restart.
+    // Go through `AppState` so the toggle persists.
     fn toggle_vim(&mut self, cx: &mut Context<Self>) {
         self.state.update(cx, |s, cx| {
             s.toggle_vim();
@@ -906,10 +780,7 @@ impl SettingsModal {
         cx.notify();
     }
 
-    /// The Search From List word box: a click-to-focus multi-line text area,
-    /// built the same way every other text input in this app is (no GPUI text
-    /// input exists — see `find_bar.rs`'s own note), with the panel's shared
-    /// `focus_handle` and `handle_word_list_key` doing the typing.
+    /// Multi-line word box; no GPUI text input.
     fn render_word_list_box(
         &self,
         target: WordListTarget,
@@ -948,9 +819,7 @@ impl SettingsModal {
             _ => Vec::new(),
         };
         let editing = self.editing_word_list == Some(target);
-        // While editing, paint the live buffer (which can hold a trailing
-        // blank line the saved list deliberately drops); otherwise the saved
-        // list, so the box still shows its contents after focus moves away.
+        // While editing show the buffer, which may hold a trailing blank line.
         let lines: Vec<String> = if editing {
             self.word_list_buffer
                 .split('\n')
@@ -983,10 +852,10 @@ impl SettingsModal {
                             "One \"phrase = LETTERS\" per line. Enter starts a new line; Esc when you're done."
                         }
                         (WordListTarget::Tub, true) => {
-                            "One file path per line. Enter starts a new line; Esc when you're done."
+                            "One \"group = file or folder\" per line. Enter starts a new line; Esc when you're done."
                         }
                         (WordListTarget::Tub, false) => {
-                            "Virtual tub: .docx files the \"v \" palette search reads blocks from, one path per line. Click to edit."
+                            "Block groups for Insert Block, one \"group = file or folder\" per line (e.g. theory = ~/Dropbox/Condo.docx). Right-click a file in the sidebar to add it here. Click to edit."
                         }
                         (WordListTarget::Header, true) => {
                             "Your name on the first line, your school on the second. Esc when you're done."
@@ -1036,9 +905,6 @@ impl SettingsModal {
                         )
                     })
                     .children(lines.into_iter().enumerate().map(|(i, line)| {
-                        // A block caret on the last line while editing, so an
-                        // empty box still shows where typing lands — the same
-                        // stand-in the find bar's fields use.
                         div().flex().flex_row().items_center().child(line).when(
                             editing && i + 1 == self.word_list_buffer.split('\n').count(),
                             |d| d.child(div().w(px(1.0)).h(px(14.0)).ml(px(1.0)).bg(rgb(p.text))),
@@ -1123,14 +989,7 @@ impl SettingsModal {
         cx.notify();
     }
 
-    /// Nudges the spreading rate by `delta` wpm, clamped and persisted.
-    ///
-    /// A stepper rather than a text field: GPUI has no text input, and a
-    /// hand-rolled numeric one would be more code than the setting is worth
-    /// (typing an exact value is still possible — settings.conf is plain text).
-    /// Nudges the shrink size by `delta` points, clamped and persisted. Same
-    /// stepper reasoning as `adjust_spreading_wpm` — no text input exists, and
-    /// settings.conf stays hand-editable for an exact value.
+    /// Nudges by `delta` points, clamped and persisted.
     fn adjust_shrink_size(&mut self, delta: i32, cx: &mut Context<Self>) {
         self.state.update(cx, |s, cx| {
             let current = (s.preferences().small_size_half_points / 2) as i32;
@@ -1140,9 +999,7 @@ impl SettingsModal {
         cx.notify();
     }
 
-    /// One stepper click on a card style's size. `None` means Cite, which
-    /// isn't a `CardStyleKind` (it targets the selection, not the whole line)
-    /// and so has its own setter — see `AppState::set_cite_size_points`.
+    /// `None` means Cite, which has its own setter.
     fn adjust_card_size(
         &mut self,
         kind: Option<CardStyleKind>,
@@ -1213,10 +1070,6 @@ impl SettingsModal {
         cx.notify();
     }
 
-    /// Settings -> Appearance -> Download Theme Template: native save dialog
-    /// (same `prompt_for_new_path` gpui uses for the app's own Save As, see
-    /// `main_window.rs`), writes `theme::custom_theme_template()` verbatim —
-    /// a blank starting point the user edits and re-imports.
     fn download_theme_template(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let dir = self.state.read(cx).workspace().working_directory.clone();
         let path_rx = cx.prompt_for_new_path(&dir, Some("theme_template.toml"));
@@ -1246,9 +1099,7 @@ impl SettingsModal {
         .detach();
     }
 
-    /// Settings -> Appearance -> Import Theme: native open dialog, then
-    /// `AppState::import_custom_theme` parses+adopts it. Invalid TOML shows
-    /// `theme_import_error` inline rather than silently doing nothing.
+    /// Invalid TOML shows `theme_import_error`.
     fn import_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let paths_rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
@@ -1397,9 +1248,6 @@ impl SettingsModal {
         cx.notify();
     }
 
-    /// One selectable pill in the Theme Color / Mode rows. Both groups render
-    /// identically and differ only in what their click writes, so the styling
-    /// lives here once.
     fn mode_pill(
         id: ElementId,
         label: &'static str,
@@ -1452,9 +1300,7 @@ impl SettingsModal {
         cx.notify();
     }
 
-    /// Copies default_settings.conf over settings.conf, reloads both the
-    /// keybind registry and the vim flag from the now-reset file, rebuilds
-    /// the live keymap, and cancels any in-progress capture.
+    /// Copies default_settings.conf over settings.conf and reloads.
     fn reset_to_defaults(&mut self, cx: &mut Context<Self>) {
         if std::fs::copy(default_settings_path(), settings_path()).is_err() {
             return;
@@ -1479,10 +1325,6 @@ impl SettingsModal {
         cx.notify();
     }
 
-    /// One bound combo's own chip: the combo pill, a "Change" link that
-    /// re-captures that exact slot, and a "×" that removes it outright (no
-    /// capture needed for a removal). Replaced by the live capture prompt
-    /// while this specific slot is the one being captured.
     fn render_combo_chip(
         &self,
         action: KeybindAction,
@@ -1495,9 +1337,7 @@ impl SettingsModal {
         if self.capturing == Some((action, Some(index))) {
             return self.capture_prompt(p, theme_mode).into_any_element();
         }
-        // `action as usize` alone collides across an action's own slots — a
-        // wide stride (any single action realistically has a handful of
-        // combos at most) keeps `(action, index)` pairs unique per element.
+        // Stride keeps `(action, index)` element ids unique.
         let base_id = (action as usize) * 64 + index;
         div()
             .flex()
@@ -1555,15 +1395,8 @@ impl SettingsModal {
             .into_any_element()
     }
 
-    /// The live "press a key…" prompt (or an inline conflict message),
-    /// shared by whichever slot — an existing chip being re-captured, or the
-    /// "+" add slot — is the one currently active.
     fn capture_prompt(&self, p: crate::theme::Palette, theme_mode: ThemeMode) -> AnyElement {
         match &self.conflict_message {
-            // A conflict warning keeps its own red identity rather than
-            // becoming palette chrome, but the dark red is illegible on a
-            // light background — same per-mode pairing the editor's
-            // unsupported-document banner uses (`text_editor.rs`).
             Some(msg) => div()
                 .text_xs()
                 .text_color(rgb(match theme_mode {
@@ -1581,9 +1414,6 @@ impl SettingsModal {
         }
     }
 
-    /// Renders one action's row: its label on the left, and on the right one
-    /// chip per bound combo plus a small square "+" to add another — or,
-    /// while a specific slot is being captured, the live prompt in its place.
     fn render_action_row(
         &self,
         action: KeybindAction,
@@ -1598,10 +1428,6 @@ impl SettingsModal {
             .map(|(i, combo)| self.render_combo_chip(action, i, combo, p, theme_mode, cx))
             .collect();
 
-        // The "add another" slot: the capture prompt while adding, else the
-        // small square "+" button that starts it. `None` as the slot marks
-        // this as an addition (not a re-capture of an existing index) to
-        // `start_capture`/`handle_capture_key`.
         slots.push(if self.capturing == Some((action, None)) {
             self.capture_prompt(p, theme_mode)
         } else {
@@ -1647,14 +1473,6 @@ impl SettingsModal {
                             .text_color(rgb(p.text))
                             .child(action.label()),
                     )
-                    .when(action.is_stub(), |d| {
-                        d.child(
-                            div()
-                                .text_xs()
-                                .text_color(rgb(p.text_faint))
-                                .child("(not yet implemented)"),
-                        )
-                    })
                     .when(
                         combos.is_empty() && self.capturing != Some((action, None)),
                         |d| {
@@ -1677,9 +1495,6 @@ impl SettingsModal {
             )
     }
 
-    /// Renders one collapsible category section (its header + every action
-    /// row belonging to it), mirroring `formatting_ribbon.rs`'s own
-    /// collapse-arrow convention.
     fn render_category(
         &self,
         category: KeybindCategory,
@@ -1745,12 +1560,7 @@ impl SettingsModal {
             })
     }
 
-    // ── Vim Keybinds (checklist: Settings -> Vim Mode) ────────────────────
-    // Mirrors render_combo_chip/capture_prompt/render_action_row/
-    // render_category above closely, but keyed by sequence string (a
-    // `VimKeybinds` binding has no `Vec`-index slot the way a `KeyCombo`
-    // does) and without any `cx.clear_key_bindings()` dance, since a raw
-    // vim keystroke never collides with a registered GPUI `KeyBinding`.
+    // ── Vim Keybinds: keyed by sequence string; no keymap clearing needed ──
 
     fn render_vim_combo_chip(
         &self,
@@ -1999,12 +1809,7 @@ impl SettingsModal {
             })
     }
 
-    /// The Vim Keybinds sub-list — appended to the Keybindings pane, gated
-    /// on `vim_enabled` at the call site, rather than a whole separate
-    /// `SettingsSection`: that would need `SettingsSection::all()` to
-    /// become conditional, plus handling "what's the active section when
-    /// vim gets toggled off while it's showing" — real state-machine
-    /// surface a plain `when(vim_enabled, ...)` block doesn't need at all.
+    /// Part of the Keybindings pane, not its own section.
     fn render_vim_keybinds_section(
         &self,
         vim_keybinds: &crate::vim_keybinds::VimKeybinds,

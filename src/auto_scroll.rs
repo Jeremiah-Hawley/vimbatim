@@ -19,14 +19,7 @@ fn auto_scroll_delta(
     edge_margin: f32,
     scroll_step: f32,
 ) -> f32 {
-    /*
-     * Returns how much to adjust the scroll offset by this tick, when a
-     * drag's mouse position sits within `edge_margin` pixels of the top or
-     * bottom of the viewport: `scroll_step` (scroll up, i.e. reveal content
-     * above) near the top edge, `-scroll_step` (scroll down) near the
-     * bottom edge, or 0.0 outside both trigger zones. The caller adds this
-     * to the current scroll offset and clamps it with `clamp_scroll_offset`.
-     */
+    // Scroll delta for a drag near the top (positive) or bottom (negative) edge; 0 elsewhere.
     if viewport_height <= 0.0 {
         return 0.0;
     }
@@ -41,28 +34,11 @@ fn auto_scroll_delta(
 }
 
 fn clamp_scroll_offset(offset_y: f32) -> f32 {
-    /*
-     * Clamps a proposed scroll offset to GPUI's valid range for
-     * `ScrollHandle::set_offset`: never positive (that would scroll past
-     * the top of the document). GPUI's UniformList does not reliably populate
-     * `max_offset` on its scroll handle, so we only clamp the top edge.
-     */
+    // Only the top is clamped: UniformList doesn't reliably populate `max_offset`.
     offset_y.min(0.0)
 }
 
-/// Drives auto-scroll for a click-drag selection that sits near the top or
-/// bottom edge of the editor's viewport.
-///
-/// `on_mouse_move` alone isn't enough: it only fires while the mouse is
-/// actually moving, but the natural "keep scrolling" gesture is to drag to
-/// the edge and hold still. `AutoScroller` re-arms itself once per frame via
-/// `Window::on_next_frame` while a drag is parked in the trigger zone, so
-/// scrolling continues independent of further mouse movement, and stops the
-/// instant the mouse leaves the zone or `stop()` is called (drag ended).
-///
-/// All fields are shared handles (`Rc`/`ScrollHandle`/`Entity`), so cloning
-/// an `AutoScroller` — which the internal frame-rescheduling does — doesn't
-/// duplicate any state; every clone drives the same underlying editor.
+/// Keeps scrolling while a drag is held still in an edge zone (`on_mouse_move` alone stops firing).
 #[derive(Clone)]
 pub struct AutoScroller {
     scroll_handle: ScrollHandle,
@@ -73,16 +49,7 @@ pub struct AutoScroller {
 
 impl AutoScroller {
     pub fn new(scroll_handle: ScrollHandle, on_tick: TickHandler) -> Self {
-        /*
-         * Constructs an idle AutoScroller. `scroll_handle` should be the
-         * same handle the owning TextEditor tracks via `.track_scroll()`,
-         * so `.bounds()`/`.offset()` here always reflect the editor's real,
-         * current viewport and scroll position rather than a stale copy —
-         * and, since `.bounds()` is GPUI's own layout bounds for that div
-         * (computed before scroll translation, not a hand-rolled capture),
-         * it can't drift with scroll position the way a separately tracked
-         * bounds value could.
-         */
+        // `scroll_handle` must be the one the editor tracks with `.track_scroll()`.
         AutoScroller {
             scroll_handle,
             on_tick,
@@ -92,14 +59,6 @@ impl AutoScroller {
     }
 
     pub fn notify(&self, position: Point<Pixels>, window: &mut Window) {
-        /*
-         * Call on every `on_mouse_move` while a drag is active. Records the
-         * latest mouse position (used by ticks that fire with no new mouse
-         * event), and starts the per-frame tick loop if the position is
-         * within the edge trigger zone and a loop isn't already running —
-         * an already-running loop picks up the new position on its own on
-         * the next tick, so this doesn't re-arm.
-         */
         self.last_mouse_position.set(position);
         if self.running.get() {
             return;
@@ -119,13 +78,7 @@ impl AutoScroller {
     }
 
     pub fn stop(&self) {
-        /*
-         * Stops any active tick loop. Call on mouse-up (both the "released
-         * over the editor" and "released elsewhere" cases — see the
-         * on_mouse_up/on_mouse_up_out wiring in text_editor.rs) so a drag
-         * that ends while parked in the edge zone doesn't keep scrolling
-         * forever with no way to stop it.
-         */
+        // Call on mouse-up, including release outside the editor.
         self.running.set(false);
     }
 
@@ -135,14 +88,6 @@ impl AutoScroller {
     }
 
     fn tick(&self, window: &mut Window, cx: &mut App) {
-        /*
-         * Runs once per animation frame while active. Recomputes the
-         * auto-scroll delta fresh from the last known mouse position each
-         * time (rather than trusting a stored value), so a scroll that
-         * carries the mouse out of the trigger zone — or a `stop()` call —
-         * is picked up on the very next tick without needing a separate
-         * signal. Re-arms itself for the next frame only if still active.
-         */
         if !self.running.get() {
             return;
         }
@@ -172,10 +117,7 @@ impl AutoScroller {
 
 #[cfg(test)]
 mod tests {
-    // Import only the functions under test, not `super::*` — this module
-    // pulls in gpui types, and gpui exports its own `test` attribute macro
-    // that shadows std's `#[test]` if brought into scope here (see the same
-    // note in text_editor.rs's test module).
+    // Not `super::*`: gpui's `test` macro would shadow std's `#[test]`.
     use super::{auto_scroll_delta, clamp_scroll_offset};
 
     // ── auto_scroll_delta ────────────────────────────────────────────────────

@@ -412,9 +412,6 @@ fn plain_paragraphs(content: &str) -> Vec<Paragraph> {
         .collect()
 }
 
-/// Build a minimal AppState with one tab whose content, cursor, and
-/// selection are set to the given values. Avoids touching the filesystem
-/// or GPUI context.
 pub(crate) fn make_state(
     content: &str,
     cursor: usize,
@@ -431,7 +428,7 @@ pub(crate) fn make_state(
                 disk_stamp: None,
                 document: DocumentBuffer::new(plain_paragraphs(content)),
                 docx_origin: None,
-                pending_format: None,
+                pending_formats: Vec::new(),
                 autocorrect_version: None,
                 cursor,
                 selection,
@@ -441,6 +438,8 @@ pub(crate) fn make_state(
                 vim_command_buf: String::new(),
                 last_find: None,
                 vim_pending_operator: None,
+                vim_operator_count: None,
+                vim_replaced: Vec::new(),
                 vim_pending_text_object_prefix: None,
                 vim_command_line: String::new(),
                 vim_command_error: None,
@@ -456,7 +455,6 @@ pub(crate) fn make_state(
                 folded_para_count: 0,
                 fold_version: 0,
                 similar_ranges: Vec::new(),
-                has_unsupported_blocks: false,
                 opened_detached: false,
                 damaged_path: None,
                 banner_dismissed: false,
@@ -529,10 +527,7 @@ fn test_switch_active_pane_toggles_and_no_ops_while_unsplit() {
     assert_eq!(state.workspace.focused_pane, Pane::Secondary);
 }
 
-/// Mirrors `text_editor.rs`'s `process_key`: records the keystroke
-/// into `vim_change_recording` (if active) *before* dispatching it —
-/// needed since plain `handle_vim_key` calls in tests bypass that
-/// capture step entirely (it's normally done one layer up).
+/// Records for `.` before dispatch, as `process_key` does.
 fn vim_key_recorded(state: &mut AppState, key: &str, shift: bool, key_char: Option<&str>) {
     if state.vim_is_recording_change() {
         state.record_change_key(key, shift, key_char);
@@ -640,7 +635,7 @@ fn outline() -> Vec<Paragraph> {
         }],
         heading,
         alignment: Alignment::default(),
-        unsupported_xml: None,
+        ..Default::default()
     };
     vec![
         card("pocket A", 1),  // 0
@@ -763,9 +758,7 @@ fn fold_state_is_dropped_when_the_paragraph_count_changes() {
     );
 }
 
-// ── Text settings ──────────────────────────────────────────────────────
-// ── Standardize highlighting ───────────────────────────────────────────
-// ── Analytic style ─────────────────────────────────────────────────────
+// ── Text settings, standardize highlighting, analytic style ──
 fn analytic_para(text: &str, size: u16, color: &str) -> Paragraph {
     Paragraph {
         list: None,
@@ -778,7 +771,7 @@ fn analytic_para(text: &str, size: u16, color: &str) -> Paragraph {
         }],
         heading: 0,
         alignment: Alignment::default(),
-        unsupported_xml: None,
+        ..Default::default()
     }
 }
 
@@ -897,7 +890,7 @@ fn a_marked_analytic_is_recognised_regardless_of_its_formatting() {
         }],
         heading: 0,
         alignment: Alignment::default(),
-        unsupported_xml: None,
+        ..Default::default()
     }];
     let mut state = make_state_with_paragraphs(paragraphs, 0);
     state.set_analytic_color("0000ff");
@@ -907,9 +900,6 @@ fn a_marked_analytic_is_recognised_regardless_of_its_formatting() {
     assert_eq!(state.workspace.tabs[0].document.paragraphs()[0].heading, 4);
 }
 
-/// ...and the converse: text that coincidentally matches the old
-/// signature but is marked as something else is left alone. This is the
-/// misidentification the marker exists to prevent.
 #[test]
 fn a_marked_cite_is_not_mistaken_for_an_analytic() {
     let paragraphs = vec![Paragraph {
@@ -924,7 +914,7 @@ fn a_marked_cite_is_not_mistaken_for_an_analytic() {
         }],
         heading: 0,
         alignment: Alignment::default(),
-        unsupported_xml: None,
+        ..Default::default()
     }];
     let mut state = make_state_with_paragraphs(paragraphs, 0);
     state.preferences.tag_size_half_points = 26;
@@ -1093,10 +1083,6 @@ fn analytic_applies_tag_weight_and_size_in_the_configured_color() {
     assert_eq!(run.color.as_deref(), Some("c00000"));
 }
 
-/// The whole point of Analytic over Tag: it is the debater's own argument,
-/// not a structural marker, so it must stay out of the Nav outline, the
-/// fold hierarchy, and Wikifi's heading levels — all of which read
-/// `Paragraph.heading`.
 #[test]
 fn analytic_is_not_a_heading() {
     let mut state = make_state("an analytic", 0, None);
@@ -1104,9 +1090,6 @@ fn analytic_is_not_a_heading() {
     assert_eq!(state.workspace.tabs[0].document.paragraphs()[0].heading, 0);
 }
 
-/// Converting a Tag line to an Analytic has to clear the heading it
-/// already carried, or the line stays in the outline while no longer
-/// looking like a card style.
 #[test]
 fn analytic_clears_an_existing_card_style_heading() {
     let mut state = make_state("was a tag", 0, None);
@@ -1132,9 +1115,6 @@ fn setting_the_highlight_color_is_what_later_operations_read() {
     assert_eq!(state.preferences.highlight_color, "86f2ef");
 }
 
-/// Picking a color and then standardizing must use the picked one — the
-/// two features share `highlight_color` rather than each having their own
-/// idea of "current".
 #[test]
 fn standardize_follows_the_most_recently_picked_color() {
     let paragraphs = vec![Paragraph {
@@ -1142,7 +1122,7 @@ fn standardize_follows_the_most_recently_picked_color() {
         runs: vec![hl("marked", "green")],
         heading: 0,
         alignment: Alignment::default(),
-        unsupported_xml: None,
+        ..Default::default()
     }];
     let mut state = make_state_with_paragraphs(paragraphs, 0);
 
@@ -1176,14 +1156,14 @@ fn standardize_repaints_every_highlight_to_the_current_color() {
             ],
             heading: 0,
             alignment: Alignment::default(),
-            unsupported_xml: None,
+            ..Default::default()
         },
         Paragraph {
             list: None,
             runs: vec![hl("magenta bit", "magenta")],
             heading: 0,
             alignment: Alignment::default(),
-            unsupported_xml: None,
+            ..Default::default()
         },
     ];
     let mut state = make_state_with_paragraphs(paragraphs, 0);
@@ -1213,7 +1193,7 @@ fn standardize_leaves_unhighlighted_text_alone() {
         ],
         heading: 0,
         alignment: Alignment::default(),
-        unsupported_xml: None,
+        ..Default::default()
     }];
     let mut state = make_state_with_paragraphs(paragraphs, 0);
     let content_before = state.workspace.tabs[0].document.content().to_owned();
@@ -1231,9 +1211,6 @@ fn standardize_leaves_unhighlighted_text_alone() {
     assert!(!runs.last().unwrap().highlight);
 }
 
-/// Runs that differed only by highlight color are identical afterwards, so
-/// they fuse rather than leaving the document split on a distinction that
-/// no longer exists.
 #[test]
 fn standardize_merges_runs_that_now_match() {
     let paragraphs = vec![Paragraph {
@@ -1241,7 +1218,7 @@ fn standardize_merges_runs_that_now_match() {
         runs: vec![hl("one ", "green"), hl("two", "cyan")],
         heading: 0,
         alignment: Alignment::default(),
-        unsupported_xml: None,
+        ..Default::default()
     }];
     let mut state = make_state_with_paragraphs(paragraphs, 0);
     state.preferences.highlight_color = "yellow".to_string();
@@ -1271,7 +1248,7 @@ fn standardize_with_exception_spares_the_chosen_color() {
         ],
         heading: 0,
         alignment: Alignment::default(),
-        unsupported_xml: None,
+        ..Default::default()
     }];
     let mut state = make_state_with_paragraphs(paragraphs, 0);
     state.set_highlight_color("yellow");
@@ -1296,7 +1273,7 @@ fn standardize_with_no_exception_repaints_everything() {
         runs: vec![hl("a", "green"), hl("b", "cyan")],
         heading: 0,
         alignment: Alignment::default(),
-        unsupported_xml: None,
+        ..Default::default()
     }];
     let mut state = make_state_with_paragraphs(paragraphs, 0);
     state.set_highlight_color("yellow");
@@ -1324,7 +1301,7 @@ fn standardize_with_exception_is_a_no_op_when_only_the_exception_differs() {
         runs: vec![hl("kept", "cyan"), hl(" done", "yellow")],
         heading: 0,
         alignment: Alignment::default(),
-        unsupported_xml: None,
+        ..Default::default()
     }];
     let mut state = make_state_with_paragraphs(paragraphs, 0);
     state.set_highlight_color("yellow");
@@ -1347,7 +1324,7 @@ fn standardize_is_undoable() {
         runs: vec![hl("marked", "green")],
         heading: 0,
         alignment: Alignment::default(),
-        unsupported_xml: None,
+        ..Default::default()
     }];
     let mut state = make_state_with_paragraphs(paragraphs, 0);
     state.preferences.highlight_color = "yellow".to_string();
@@ -1371,7 +1348,7 @@ fn standardize_is_a_no_op_when_already_uniform() {
         runs: vec![hl("marked", "yellow")],
         heading: 0,
         alignment: Alignment::default(),
-        unsupported_xml: None,
+        ..Default::default()
     }];
     let mut state = make_state_with_paragraphs(paragraphs, 0);
     state.preferences.highlight_color = "yellow".to_string();
@@ -1439,7 +1416,7 @@ fn shrink_uses_the_configured_size() {
         }],
         heading: 0,
         alignment: Alignment::default(),
-        unsupported_xml: None,
+        ..Default::default()
     }];
     let mut state = make_state_with_paragraphs(paragraphs, 0);
     state.workspace.tabs[0].selection = Some((0, 9));
@@ -1517,9 +1494,6 @@ fn the_pilcrow_setting_does_nothing_while_condense_is_off() {
     assert_eq!(state.workspace.tabs[0].document.content(), "one\ntwo");
 }
 
-/// Paragraph integrity and condense-on-paste are opposites: turning the
-/// first on has to switch the second off, or the ribbon claims to preserve
-/// paragraphs while the paste collapses them.
 #[test]
 fn paragraph_integrity_turns_condense_off() {
     let mut state = make_state("", 0, None);
@@ -1589,10 +1563,6 @@ fn apply_emphasis_style_applies_exactly_the_configured_combination() {
 
     let r = &state.workspace.tabs[0].document.paragraphs()[0].runs[0];
     assert!(r.bold && !r.underline);
-    // Emphasis's "Box" is the small inline border (`emphasis_boxed`),
-    // never Pocket's paragraph-wide box (`box_format`) — regression
-    // guard for a bug where this called `FormatOp::Box(true)` and wrapped
-    // the whole paragraph instead.
     assert!(
         !r.box_format,
         "emphasis must never set Pocket's paragraph-wide box"
@@ -1633,9 +1603,6 @@ fn apply_emphasis_style_applies_the_configured_size_only_when_change_size_is_on(
     );
 }
 
-/// The bug `apply_cite_style`'s pattern would have carried over:
-/// re-clicking Emphasis on text already bold (e.g. inside a Tag) must
-/// emphasize it, not toggle bold back off.
 #[test]
 fn apply_emphasis_style_does_not_toggle_off_already_bold_text() {
     let mut state = make_state_with_paragraphs(
@@ -1648,7 +1615,7 @@ fn apply_emphasis_style_does_not_toggle_off_already_bold_text() {
             }],
             heading: 0,
             alignment: Alignment::default(),
-            unsupported_xml: None,
+            ..Default::default()
         }],
         0,
     );
@@ -1677,7 +1644,7 @@ fn apply_emphasis_style_preserves_an_existing_card_style_marker() {
             }],
             heading: 0,
             alignment: Alignment::default(),
-            unsupported_xml: None,
+            ..Default::default()
         }],
         0,
     );
@@ -1753,11 +1720,8 @@ fn leaving_read_mode_does_not_reveal_a_sidebar_that_was_already_hidden() {
     assert!(!state.ui.sidebar_visible);
 }
 
-// ── Split view (notes/split_view_plan.md) ──────────────────────────────
+// ── Split view ──────────────────────────────
 
-/// The index-vs-id trap this feature is most exposed to: closing a tab
-/// positioned *before* the secondary pane's shifts every later index, and
-/// an index-based `secondary_tab_id` would silently retarget the pane.
 #[test]
 fn secondary_pane_survives_a_tab_closing_before_it() {
     let mut state = make_state("", 0, None);
@@ -1902,9 +1866,6 @@ fn secondary_pane_has_no_tab_while_the_split_is_closed() {
     assert_eq!(state.pane_content(Pane::Primary), "hello");
 }
 
-/// The bug this exists to prevent: with focus in the secondary pane,
-/// `active_tab` names the *secondary's* document, so a primary pane that
-/// resolved through `active_tab` would paint the same text in both halves.
 #[test]
 fn the_two_panes_never_resolve_to_the_same_tab() {
     let mut state = make_state("primary text", 0, None);
@@ -1929,9 +1890,6 @@ fn the_two_panes_never_resolve_to_the_same_tab() {
     assert_eq!(state.pane_content(Pane::Secondary), "secondary text");
 }
 
-/// Opening a file with the secondary pane focused must put it in *that*
-/// pane. Before `show_in_focused_pane` it moved `active_tab` while both
-/// panes kept their stored ids, so the document appeared in neither.
 #[test]
 fn opening_a_tab_with_the_secondary_pane_focused_lands_there() {
     let mut state = make_state("primary", 0, None);
@@ -1949,10 +1907,6 @@ fn opening_a_tab_with_the_secondary_pane_focused_lands_there() {
     assert_eq!(state.pane_content(Pane::Primary), "primary");
 }
 
-/// The reported bug: double-clicking a file in the sidebar with the split
-/// pane focused opened a new tab that appeared in *neither* pane. The
-/// new-tab path in `open_file` still assigned `active_tab` directly and
-/// never updated the focused pane's stored id.
 #[test]
 fn opening_a_file_with_the_secondary_pane_focused_shows_it_there() {
     let dir = std::env::temp_dir().join(format!("vimbatim_split_open_{}", std::process::id()));
@@ -2009,12 +1963,7 @@ fn split_ratio_is_clamped_away_from_collapsing_a_pane() {
 
 #[test]
 fn set_active_tab_requests_editor_focus() {
-    // Root-cause regression test for the intermittent Enter/keyboard
-    // lockout (notes/feedback.md): clicking a tab only ever called
-    // `set_active_tab`, which never touched GPUI keyboard focus, so the
-    // text editor's FocusHandle was left stale until the user clicked
-    // back into it. `pending_focus_editor` is the flag `TextEditor::render`
-    // checks-and-clears to reclaim focus once per frame.
+    // Tab clicks must request editor focus via `pending_focus_editor`.
     let mut state = make_state("hello", 0, None);
     state.workspace.tabs.push(Tab::new_empty(TabId(1)));
     state.workspace.pending_focus_editor = None;
@@ -2130,9 +2079,6 @@ fn save_as_writes_the_file_and_repoints_the_tab() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A picker (or a user typing a name) can hand back a path with no
-/// extension — saving there would produce a file `open_file` then refuses
-/// to reopen.
 #[test]
 fn save_as_appends_docx_when_the_chosen_name_lacks_it() {
     let dir = std::env::temp_dir().join(format!("vimbatim_saveas_ext_{}", std::process::id()));
@@ -2217,10 +2163,7 @@ fn close_tab_does_not_stack_a_blank_new_tab() {
     assert!(state.workspace.closed_tabs.is_empty());
 }
 
-/// A `.docx` this build can't parse must never be silently replaced by a
-/// blank document. Before the fix, the tab kept `file_path` with
-/// `docx_origin: None`, so the first edit + Ctrl+S took `save_tab`'s
-/// `create_new_docx` branch and overwrote the original in place.
+/// An unparseable .docx must never be overwritten by a blank document.
 #[test]
 fn opening_an_unparseable_docx_detaches_the_tab_so_a_save_cannot_overwrite_it() {
     let dir = std::env::temp_dir().join(format!("vimbatim_unparseable_{}", std::process::id()));
@@ -2262,10 +2205,6 @@ fn opening_an_unparseable_docx_detaches_the_tab_so_a_save_cannot_overwrite_it() 
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Detaching an unreadable file from its tab stops the overwrite, but on
-/// its own it is a silent trap: the tab is still titled after the file and
-/// still looks like it opened it, while Ctrl+S quietly does nothing. The
-/// tab has to say so.
 #[test]
 fn an_unreadable_file_puts_a_warning_banner_on_its_tab() {
     let dir = std::env::temp_dir().join(format!("vimbatim_banner_{}", std::process::id()));
@@ -2301,9 +2240,6 @@ fn an_unreadable_file_puts_a_warning_banner_on_its_tab() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Dismissing the warning must not make Save silent again. Pressing Save is
-/// exactly when the user needs to know the tab has nowhere to write, and
-/// `SaveAction` only logs to stderr — so the banner comes back.
 #[test]
 fn saving_a_detached_tab_brings_its_warning_back() {
     let dir = std::env::temp_dir().join(format!("vimbatim_resave_{}", std::process::id()));
@@ -2341,11 +2277,6 @@ fn a_normal_tab_shows_no_banner() {
     assert_eq!(state.workspace.tabs[0].banner_message(), None);
 }
 
-/// Pasting a cut back into the folder it came from means "leave it where it
-/// is". It used to fall through to `unique_path_in`, which sees the name
-/// taken — by the very file being moved — and renamed it: `Case.docx`
-/// became `Case 1.docx`, `Round 3` became `Round 3 1`. A no-op gesture must
-/// not silently rename the user's work.
 #[test]
 fn cutting_and_pasting_into_the_same_folder_leaves_it_alone() {
     let dir = temp_test_dir("cut_same_parent");
@@ -2369,11 +2300,6 @@ fn cutting_and_pasting_into_the_same_folder_leaves_it_alone() {
     assert!(!dir.join("Round 3 1").exists());
 }
 
-/// A moved file's *closed* tabs follow it too. The reopen stack
-/// (Shift+Ctrl+W) is the one other place a document path is held, and left
-/// stale it pointed at a path that no longer exists — which, since a
-/// missing file stays attached to its tab by design, meant the next save
-/// recreated an empty document back at the old location.
 #[test]
 fn moving_a_file_also_moves_it_on_the_reopen_stack() {
     let dir = temp_test_dir("move_reopen_stack");
@@ -2447,10 +2373,6 @@ fn moving_a_folder_also_moves_its_files_on_the_reopen_stack() {
     );
 }
 
-/// The self-move guard compares canonical paths, so a symlinked
-/// destination pointing inside the folder being moved is caught here with a
-/// message that says what happened — rather than reaching the filesystem
-/// and coming back as "Invalid argument (os error 22)".
 #[cfg(unix)]
 #[test]
 fn moving_a_folder_into_itself_through_a_symlink_is_refused_by_name() {
@@ -2473,10 +2395,6 @@ fn moving_a_folder_into_itself_through_a_symlink_is_refused_by_name() {
     assert!(state.copied_file.is_some(), "a refused paste keeps the cut");
 }
 
-/// The other half of the rule: a missing or zero-length file has no
-/// content to lose, so it stays attached and saving creates it — how a
-/// `touch`ed placeholder and a reopened-after-deletion tab are meant to
-/// work.
 #[test]
 fn opening_an_empty_placeholder_docx_stays_attached_so_it_can_be_written() {
     let dir = std::env::temp_dir().join(format!("vimbatim_placeholder_{}", std::process::id()));
@@ -2505,10 +2423,6 @@ fn opening_an_empty_placeholder_docx_stays_attached_so_it_can_be_written() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A document created here has to be a package Word accepts: every part
-/// declared in `[Content_Types].xml`, every relationship resolving, and
-/// every `<w:rStyle>` naming a style the same file defines. Goes through
-/// the real save path with real settings rather than the defaults.
 #[test]
 fn a_new_document_is_a_complete_package_with_no_dangling_references() {
     let dir = std::env::temp_dir().join(format!("vimbatim_pkg_{}", std::process::id()));
@@ -2596,14 +2510,7 @@ fn a_new_document_is_a_complete_package_with_no_dangling_references() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-// ── Doc Menu / Card Menu after a real save + reload ─────────────────────
-//
-// These commands identify a card by `run.style`, which used to be written
-// into the file as `<w:rStyle w:val="VimbatimTag"/>` and friends. Those
-// four markers are no longer written (Verbatim writes none either), so the
-// marker now has to be re-derived from the paragraph's heading level at
-// parse. Exercising them in memory, where the marker is set directly, would
-// no longer prove they work on a document that has been through a file.
+// ── Doc Menu / Card Menu after a real save + reload: markers are re-derived at parse ──
 
 /// Round-trips a document through a real `.docx` and hands back what a
 /// fresh open would see.
@@ -2630,7 +2537,7 @@ fn menu_fixture() -> Vec<Paragraph> {
         }],
         heading,
         alignment: Alignment::default(),
-        unsupported_xml: None,
+        ..Default::default()
     };
     vec![
         styled("Pocket", 1, 52, Some(CardStyle::Pocket)),
@@ -2655,7 +2562,7 @@ fn menu_fixture() -> Vec<Paragraph> {
             ],
             heading: 0,
             alignment: Alignment::default(),
-            unsupported_xml: None,
+            ..Default::default()
         },
         Paragraph {
             list: None,
@@ -2667,7 +2574,7 @@ fn menu_fixture() -> Vec<Paragraph> {
             }],
             heading: 0,
             alignment: Alignment::default(),
-            unsupported_xml: None,
+            ..Default::default()
         },
     ]
 }
@@ -2744,9 +2651,6 @@ fn doc_menu_convert_analytics_to_tags_works_after_a_round_trip() {
     assert_eq!(paras[4].runs[0].style, Some(CardStyle::Tag));
 }
 
-/// Doc Menu -> Remove emphasis, on a reloaded document. Emphasis now also
-/// writes Verbatim's `Emphasis` character style, so this proves the flag
-/// still round-trips and still clears.
 #[test]
 fn doc_menu_remove_emphasis_works_after_a_round_trip() {
     let mut state = through_a_real_docx(menu_fixture(), "emphasis");
@@ -2760,14 +2664,6 @@ fn doc_menu_remove_emphasis_works_after_a_round_trip() {
     assert!(!run.emphasis && !run.emphasis_boxed, "emphasis cleared");
 }
 
-/// Doc Menu -> Select similar formatting, across a card line whose runs are
-/// split by a whitespace-only run.
-///
-/// `from_heading` used to skip blank runs when restoring the marker, so the
-/// space came back unmarked between two marked neighbours —
-/// `ranges_matching_format` compares on `format_key`, which includes
-/// `style` (and deliberately ignores `whitespace_preserve`), so the line
-/// matched as two ranges with a hole rather than one.
 #[test]
 fn doc_menu_select_similar_formatting_spans_a_whitespace_run_in_a_card_line() {
     let run = |text: &str| Run {
@@ -2783,7 +2679,7 @@ fn doc_menu_select_similar_formatting_spans_a_whitespace_run_in_a_card_line() {
             runs: vec![run("Poc"), run(" "), run("ket")],
             heading: 1,
             alignment: Alignment::Center,
-            unsupported_xml: None,
+            ..Default::default()
         }],
         "similar",
     );
@@ -2811,7 +2707,7 @@ fn doc_menu_select_similar_formatting_spans_a_whitespace_run_in_a_card_line() {
 }
 
 /// Doc Menu -> Remove blank lines, on a document whose blank lines only
-/// exist because Phase 1 stopped dropping self-closing `<w:p/>`.
+/// exist because the parser stopped dropping self-closing `<w:p/>`.
 #[test]
 fn doc_menu_remove_blank_lines_works_on_recovered_blank_lines() {
     let mut state = through_a_real_docx(
@@ -2840,9 +2736,6 @@ fn doc_menu_remove_blank_lines_works_on_recovered_blank_lines() {
     );
 }
 
-/// Card Menu -> Condense / Uncondensed, on a reloaded document — they work
-/// on text rather than markers, so this is a guard that the marker changes
-/// didn't disturb them.
 #[test]
 fn card_menu_condense_and_uncondense_work_after_a_round_trip() {
     let mut state = through_a_real_docx(
@@ -2890,7 +2783,7 @@ fn card_menu_standardize_highlighting_works_after_a_round_trip() {
             ],
             heading: 0,
             alignment: Alignment::default(),
-            unsupported_xml: None,
+            ..Default::default()
         }],
         "highlight",
     );
@@ -2910,20 +2803,11 @@ fn card_menu_standardize_highlighting_works_after_a_round_trip() {
     );
 }
 
-/// A blank document created in Verbatim used to parse to *zero*
-/// paragraphs, and the first keystroke then panicked
-/// (`index out of bounds: the len is 0 but the index is 0`,
-/// `document_ops.rs`'s `sync_insert_char`). Guards the whole path, not
-/// just the parser: create in Verbatim, open here, type.
 #[test]
 fn a_document_of_only_empty_paragraphs_opens_and_accepts_typing() {
     let dir = std::env::temp_dir().join(format!("vimbatim_blank_ext_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("Blank.docx");
-    // A body with no paragraph this parser recognises — the same end state
-    // Verbatim's own blank document reached, whose single self-closing
-    // `<w:p/>` used to be dropped. Built through the real writer so the
-    // whole open path is exercised, not just the parser.
     crate::docx_parser::create_new_docx(&[], &path, Default::default()).unwrap();
 
     let mut state = make_state("hello", 0, None);
@@ -3005,7 +2889,7 @@ fn reopen_closed_tab_is_a_noop_with_nothing_closed() {
     assert_eq!(state.workspace.tabs.len(), tabs_before);
 }
 
-// ── next_tab / prev_tab (Task 9: Ctrl+Tab / Ctrl+Shift+Tab cycling) ─────
+// ── next_tab / prev_tab ─────
 
 #[test]
 fn next_tab_wraps_around() {
@@ -3031,7 +2915,7 @@ fn prev_tab_wraps_around() {
     assert_eq!(state.workspace.active_tab, 2);
 }
 
-// ── pending_close (Task 6: confirm before closing a dirty tab/app) ──────
+// ── pending_close ──────
 
 #[test]
 fn request_close_tab_shows_confirm_when_modified() {
@@ -3108,10 +2992,6 @@ fn request_close_app_shows_confirm_when_any_tab_modified() {
 
 #[test]
 fn request_close_app_clears_pending_when_nothing_modified() {
-    // No modified tabs: request_close_app resolves pending_close back to
-    // None on its own (via confirm_close_discard) rather than leaving it
-    // Some(App) — the GPUI caller reads this "None after the call" as
-    // its signal to quit immediately without ever mounting the dialog.
     let mut state = make_state("hello", 0, None);
 
     state.request_close_app();
@@ -3121,11 +3001,6 @@ fn request_close_app_clears_pending_when_nothing_modified() {
 
 #[test]
 fn confirm_close_save_tab_clears_pending_and_closes() {
-    // Tab 0 needs a real file_path here — save_tab only actually
-    // persists (and confirm_close_save only actually closes) a tab that
-    // has somewhere to write to. See
-    // `confirm_close_save_does_not_discard_a_never_saved_tab` below for
-    // the no-file_path case.
     let dir = std::env::temp_dir().join(format!(
         "vimbatim_confirm_close_save_test_{}",
         std::process::id()
@@ -3149,13 +3024,6 @@ fn confirm_close_save_tab_clears_pending_and_closes() {
 
 #[test]
 fn confirm_close_save_does_not_discard_a_never_saved_tab() {
-    // A tab with no file_path (a plain "New Tab" that was never saved to
-    // disk) has nowhere for save_tab to persist to — this app has no
-    // "Save As" flow to fall back to. Before this fix, confirm_close_save
-    // ignored save_tab's no-op result and closed the tab anyway, silently
-    // discarding its content exactly as Discard would have, defeating the
-    // whole point of the confirmation dialog. Correct behavior: leave the
-    // tab open and dirty.
     let mut state = make_state("unsaved scratch content", 0, None);
     assert!(state.workspace.tabs[0].file_path.is_none());
     state.workspace.tabs[0].document.is_modified = true;
@@ -3184,9 +3052,6 @@ fn confirm_close_save_app_clears_pending_without_closing_tabs() {
 
     let persisted = state.confirm_close_save();
 
-    // tab 0 has no file_path, so the app-wide save can't fully persist —
-    // the caller (close_confirm.rs) reads this `false` as "don't
-    // cx.quit(), a dirty tab is still unsaved".
     assert!(!persisted);
     assert_eq!(state.ui.pending_close, None);
     assert_eq!(state.workspace.tabs.len(), 2); // saving the app doesn't remove tabs
@@ -3224,7 +3089,7 @@ fn test_clamp_sidebar_width_default_is_within_range() {
     );
 }
 
-// ── Rich text formatting Phase 1: default_paragraphs / Tab construction ────
+// ── Rich text formatting default_paragraphs / Tab construction ────
 
 #[test]
 fn test_default_paragraphs_is_one_empty_paragraph_one_default_run() {
@@ -3242,10 +3107,6 @@ fn test_new_empty_tab_has_default_paragraphs_and_no_docx_origin() {
     assert!(tab.docx_origin.is_none());
 }
 
-/// Sets up a state whose tab has a *specific* multi-run/multi-paragraph
-/// `paragraphs` structure (not the default single-run one `make_state`
-/// builds), for testing that choke-point mutations keep `paragraphs`
-/// in sync with `content` through real editor operations.
 fn make_state_with_paragraphs(paragraphs: Vec<Paragraph>, cursor: usize) -> AppState {
     let content = paragraphs_to_plain_text(&paragraphs);
     let mut state = make_state(&content, cursor, None);
@@ -3270,6 +3131,7 @@ fn test_typing_dash_space_creates_one_undoable_bullet_item() {
         Some(ListItem {
             kind: ListKind::BulletSolid,
             level: 0,
+            marker: None
         })
     );
 
@@ -3323,7 +3185,8 @@ fn test_apply_list_style_sets_list_on_every_touched_paragraph() {
             para.list,
             Some(ListItem {
                 kind: ListKind::BulletSolid,
-                level: 0
+                level: 0,
+                marker: None
             })
         );
     }
@@ -3340,6 +3203,7 @@ fn test_apply_list_style_toggles_off_when_already_that_exact_style() {
             list: Some(ListItem {
                 kind: ListKind::BulletSolid,
                 level: 0,
+                marker: None,
             }),
             ..Paragraph::default()
         }],
@@ -3361,6 +3225,7 @@ fn test_apply_list_style_switches_style_without_toggling_off() {
             list: Some(ListItem {
                 kind: ListKind::BulletSolid,
                 level: 0,
+                marker: None,
             }),
             ..Paragraph::default()
         }],
@@ -3372,7 +3237,8 @@ fn test_apply_list_style_switches_style_without_toggling_off() {
         state.workspace.tabs[0].document.paragraphs()[0].list,
         Some(ListItem {
             kind: ListKind::NumberDecimalDot,
-            level: 0
+            level: 0,
+            marker: None
         })
     );
 }
@@ -3405,7 +3271,8 @@ fn test_apply_list_style_with_no_selection_applies_to_cursors_own_paragraph_only
         state.workspace.tabs[0].document.paragraphs()[1].list,
         Some(ListItem {
             kind: ListKind::BulletHollow,
-            level: 0
+            level: 0,
+            marker: None
         })
     );
 }
@@ -3421,6 +3288,7 @@ fn test_remove_list_formatting_clears_list_on_touched_paragraphs() {
             list: Some(ListItem {
                 kind: ListKind::NumberUpperRoman,
                 level: 0,
+                marker: None,
             }),
             ..Paragraph::default()
         }],
@@ -3450,6 +3318,7 @@ fn test_backspace_at_start_of_list_item_removes_list_formatting_not_text() {
                 list: Some(ListItem {
                     kind: ListKind::BulletSolid,
                     level: 0,
+                    marker: None,
                 }),
                 ..Paragraph::default()
             },
@@ -3487,6 +3356,7 @@ fn test_backspace_mid_list_item_deletes_text_normally() {
             list: Some(ListItem {
                 kind: ListKind::BulletSolid,
                 level: 0,
+                marker: None,
             }),
             ..Paragraph::default()
         }],
@@ -3501,12 +3371,13 @@ fn test_backspace_mid_list_item_deletes_text_normally() {
         state.workspace.tabs[0].document.paragraphs()[0].list,
         Some(ListItem {
             kind: ListKind::BulletSolid,
-            level: 0
+            level: 0,
+            marker: None
         })
     );
 }
 
-// ── Phase 2: multi-level indent (indent_list_item/outdent_list_item) ────
+// ── multi-level indent ──
 
 #[test]
 fn test_indent_list_item_increments_level() {
@@ -3519,6 +3390,7 @@ fn test_indent_list_item_increments_level() {
             list: Some(ListItem {
                 kind: ListKind::BulletSolid,
                 level: 0,
+                marker: None,
             }),
             ..Paragraph::default()
         }],
@@ -3529,7 +3401,8 @@ fn test_indent_list_item_increments_level() {
         state.workspace.tabs[0].document.paragraphs()[0].list,
         Some(ListItem {
             kind: ListKind::BulletSolid,
-            level: 1
+            level: 1,
+            marker: None
         })
     );
 }
@@ -3545,6 +3418,7 @@ fn test_indent_list_item_caps_at_level_8() {
             list: Some(ListItem {
                 kind: ListKind::BulletSolid,
                 level: 8,
+                marker: None,
             }),
             ..Paragraph::default()
         }],
@@ -3555,7 +3429,8 @@ fn test_indent_list_item_caps_at_level_8() {
         state.workspace.tabs[0].document.paragraphs()[0].list,
         Some(ListItem {
             kind: ListKind::BulletSolid,
-            level: 8
+            level: 8,
+            marker: None
         })
     );
 }
@@ -3571,6 +3446,7 @@ fn test_outdent_list_item_decrements_level() {
             list: Some(ListItem {
                 kind: ListKind::BulletSolid,
                 level: 1,
+                marker: None,
             }),
             ..Paragraph::default()
         }],
@@ -3581,7 +3457,8 @@ fn test_outdent_list_item_decrements_level() {
         state.workspace.tabs[0].document.paragraphs()[0].list,
         Some(ListItem {
             kind: ListKind::BulletSolid,
-            level: 0
+            level: 0,
+            marker: None
         })
     );
 }
@@ -3597,6 +3474,7 @@ fn test_outdent_list_item_at_level_0_removes_list() {
             list: Some(ListItem {
                 kind: ListKind::BulletSolid,
                 level: 0,
+                marker: None,
             }),
             ..Paragraph::default()
         }],
@@ -3696,10 +3574,6 @@ fn test_selection_font_follows_the_cursor_and_blanks_when_mixed() {
     assert_eq!(state.selection_font(), None);
 }
 
-/// The old inline detector in `cycle_font_size` restarted its byte offset
-/// at every paragraph and never counted the separating newline, so on a
-/// multi-paragraph document it read the size off the wrong runs. Offsets
-/// now accumulate the way `document_ops::is_uniformly_active` does.
 #[test]
 fn test_selection_font_size_offsets_accumulate_across_paragraphs() {
     let mut state = make_state_with_paragraphs(
@@ -3727,9 +3601,6 @@ fn test_selection_font_size_reports_zero_for_an_unstyled_run() {
     assert_eq!(state.selection_font_size_half_points(), Some(0));
 }
 
-/// With the caret at the very end of the text there is no character
-/// *after* it, so reading forward blanked the box. It reports the
-/// character before the caret instead — what typing there would inherit.
 #[test]
 fn test_selection_font_size_at_end_of_text_reports_the_preceding_run() {
     let mut state = make_state_with_paragraphs(
@@ -3780,7 +3651,7 @@ fn test_set_font_size_applies_to_the_selection() {
     assert_eq!(state.selection_font_size_half_points(), Some(36));
 }
 
-// ── Rich text formatting Phase 1: choke-point mutation sync ─────────────
+// ── choke-point mutation sync ──
 
 #[test]
 fn test_insert_char_choke_point_keeps_paragraphs_synced() {
@@ -3793,7 +3664,7 @@ fn test_insert_char_choke_point_keeps_paragraphs_synced() {
         }],
         heading: 0,
         alignment: Alignment::default(),
-        unsupported_xml: None,
+        ..Default::default()
     }];
     let mut state = make_state_with_paragraphs(paragraphs, 1);
     state.insert_char('X');
@@ -3815,7 +3686,7 @@ fn test_backspace_choke_point_keeps_paragraphs_synced() {
         }],
         heading: 0,
         alignment: Alignment::default(),
-        unsupported_xml: None,
+        ..Default::default()
     }];
     let mut state = make_state_with_paragraphs(paragraphs, 2);
     state.backspace();
@@ -3843,7 +3714,7 @@ fn test_delete_selection_choke_point_keeps_paragraphs_synced() {
         ],
         heading: 0,
         alignment: Alignment::default(),
-        unsupported_xml: None,
+        ..Default::default()
     }];
     let mut state = make_state_with_paragraphs(paragraphs, 0);
     state.workspace.tabs[0].selection = Some((2, 6)); // deletes "ld p"
@@ -3869,14 +3740,14 @@ fn test_vim_dd_choke_point_keeps_paragraphs_synced() {
             }],
             heading: 0,
             alignment: Alignment::default(),
-            unsupported_xml: None,
+            ..Default::default()
         },
         Paragraph {
             list: None,
             runs: vec![run_plain("two")],
             heading: 0,
             alignment: Alignment::default(),
-            unsupported_xml: None,
+            ..Default::default()
         },
     ];
     let mut state = make_state_with_paragraphs(paragraphs, 0);
@@ -3897,7 +3768,7 @@ fn test_vim_paste_choke_point_keeps_paragraphs_synced() {
         runs: vec![run_plain("abc")],
         heading: 0,
         alignment: Alignment::default(),
-        unsupported_xml: None,
+        ..Default::default()
     }];
     let mut state = make_state_with_paragraphs(paragraphs, 0);
     state.global_vim.registers.insert('"', "XY".to_string());
@@ -3921,14 +3792,14 @@ fn test_dispatch_vim_substitute_only_touches_changed_paragraphs() {
             }],
             heading: 0,
             alignment: Alignment::default(),
-            unsupported_xml: None,
+            ..Default::default()
         },
         Paragraph {
             list: None,
             runs: vec![run_plain("untouched")],
             heading: 0,
             alignment: Alignment::default(),
-            unsupported_xml: None,
+            ..Default::default()
         },
     ];
     let mut state = make_state_with_paragraphs(paragraphs, 0);
@@ -3937,12 +3808,12 @@ fn test_dispatch_vim_substitute_only_touches_changed_paragraphs() {
         state.workspace.tabs[0].document.content(),
         "baz bar\nuntouched"
     );
-    // changed paragraph loses formatting (documented scope limit)
+    // the changed paragraph keeps its formatting
     assert_eq!(
         state.workspace.tabs[0].document.paragraphs()[0].runs[0].text,
         "baz bar"
     );
-    assert!(!state.workspace.tabs[0].document.paragraphs()[0].runs[0].bold);
+    assert!(state.workspace.tabs[0].document.paragraphs()[0].runs[0].bold);
     // untouched paragraph is byte-for-byte unchanged
     assert_eq!(
         state.workspace.tabs[0].document.paragraphs()[1].runs[0].text,
@@ -3957,7 +3828,7 @@ fn test_insert_newline_via_enter_splits_paragraph_in_sync() {
         runs: vec![run_plain("hello")],
         heading: 0,
         alignment: Alignment::default(),
-        unsupported_xml: None,
+        ..Default::default()
     }];
     let mut state = make_state_with_paragraphs(paragraphs, 2);
     state.insert_char('\n');
@@ -4024,11 +3895,6 @@ fn test_cut_selection_no_selection() {
 // ── Rich clipboard round-trip: copy_selection_runs -> encode_with_lengths
 // -> decode -> insert_str_with_runs, end-to-end, no GPUI involved ────────
 
-/// End-to-end against the user's reported repro: the Pocket/Hat/Block/Tag
-/// document is copied whole, pasted below itself, saved as a real .docx,
-/// and re-parsed. Guards the whole clipboard -> paragraphs -> docx chain,
-/// which is where the corruption actually surfaced (it survived a
-/// save+reopen, so a state-level assertion alone would not have caught it).
 #[test]
 fn copy_paste_card_styles_survives_a_docx_save_and_reload() {
     let card = |text: &str, heading: u8, size: u16| Paragraph {
@@ -4041,7 +3907,7 @@ fn copy_paste_card_styles_survives_a_docx_save_and_reload() {
         }],
         heading,
         alignment: Alignment::Center,
-        unsupported_xml: None,
+        ..Default::default()
     };
     // Five styled lines, then the blank line the user pressed Enter to
     // reach before pasting.
@@ -4103,12 +3969,6 @@ fn copy_paste_card_styles_survives_a_docx_save_and_reload() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Repro of the user-reported "copy/paste jumbles formatting": write
-/// Pocket/Hat/Block/Tag lines, select all, paste below.
-///
-/// The sibling test above only ever used `heading: 0` and default
-/// alignment, which is exactly why it never caught this — card styles are
-/// the one thing that carries *paragraph-level* state.
 #[test]
 fn copy_paste_preserves_card_style_heading_and_alignment() {
     let card = |text: &str, heading: u8, size: u16| Paragraph {
@@ -4121,7 +3981,7 @@ fn copy_paste_preserves_card_style_heading_and_alignment() {
         }],
         heading,
         alignment: Alignment::Center,
-        unsupported_xml: None,
+        ..Default::default()
     };
     let paragraphs = vec![
         card("pocket", 1, 52),
@@ -4175,19 +4035,6 @@ fn copy_paste_preserves_card_style_heading_and_alignment() {
     }
 }
 
-/// The reported bug, from the user's own `Untitled.docx`: a selection
-/// that swallows the trailing newline — a drag, Shift+Down, `V`, or any
-/// vim linewise range, i.e. how a card actually gets copied — yields one
-/// *fewer* paragraph attribute than the pasted text spans, because
-/// nothing of the paragraph past that newline was copied.
-///
-/// The old exact-match guard therefore never fired and dropped every
-/// heading and alignment. Run-level formatting survived regardless, which
-/// is why the symptom read as "size, bold, single underline and boxes are
-/// fine, but alignment, heading and a Hat's double underline are ignored"
-/// rather than as total loss: a Hat that loses `heading: 2` stops being a
-/// Hat (font size, fold marker and `run_is_hidden` all key off it) even
-/// though its `double_underline` run flag is still there.
 #[test]
 fn copy_paste_keeps_paragraph_attrs_when_the_selection_swallows_the_newline() {
     let card = |text: &str, heading: u8, size: u16, u: bool, du: bool, boxed: bool| Paragraph {
@@ -4203,7 +4050,7 @@ fn copy_paste_keeps_paragraph_attrs_when_the_selection_swallows_the_newline() {
         }],
         heading,
         alignment: Alignment::Center,
-        unsupported_xml: None,
+        ..Default::default()
     };
     let mut source = make_state_with_paragraphs(
         vec![
@@ -4262,15 +4109,6 @@ fn copy_paste_keeps_paragraph_attrs_when_the_selection_swallows_the_newline() {
     );
 }
 
-/// Pasting *above* an existing card used to strip it: the paste splits
-/// the destination paragraph, and `split_paragraph_at` hands the new tail
-/// `heading: 0` and default alignment (right for pressing Enter, wrong
-/// for paste). The tail is the same line the user was standing on, so it
-/// has to keep what it had.
-///
-/// Goes through the no-formatting case of the paste path — a paste with
-/// no clipboard metadata, or Paste Without Formatting, must not flatten
-/// the line it lands in either.
 #[test]
 fn pasting_above_a_card_line_leaves_that_cards_paragraph_attrs_intact() {
     let pocket = Paragraph {
@@ -4284,7 +4122,7 @@ fn pasting_above_a_card_line_leaves_that_cards_paragraph_attrs_intact() {
         }],
         heading: 1,
         alignment: Alignment::Center,
-        unsupported_xml: None,
+        ..Default::default()
     };
     let mut state = make_state_with_paragraphs(vec![pocket], 0);
     state.workspace.tabs[0].cursor = 0;
@@ -4304,10 +4142,6 @@ fn pasting_above_a_card_line_leaves_that_cards_paragraph_attrs_intact() {
     );
 }
 
-/// Vim's registers held plain text only, so `yy`/`p` (and `dd`, `cc`,
-/// visual `y` — they all funnel through `write_vim_register`) pasted text
-/// that simply inherited whatever run the cursor was sitting in. They now
-/// carry the same `rich_clipboard` payload Ctrl+C does.
 #[test]
 fn vim_yank_and_put_preserves_run_and_paragraph_formatting() {
     let hat = Paragraph {
@@ -4321,15 +4155,14 @@ fn vim_yank_and_put_preserves_run_and_paragraph_formatting() {
         }],
         heading: 2,
         alignment: Alignment::Center,
-        unsupported_xml: None,
+        ..Default::default()
     };
     let mut state = make_state_with_paragraphs(vec![hat, para_plain("body")], 0);
 
     state.handle_vim_key("y", false, None);
     state.handle_vim_key("y", false, None); // yy: linewise yank of the Hat
-                                            // Down to the plain body line, set directly rather than with `j`:
-                                            // vertical motion is resolved against visual rows in `text_editor.rs`,
-                                            // which has no place in a state-level test.
+                                            // Set the cursor directly; vertical motion needs the
+                                            // view.
     state.workspace.tabs[0].cursor = state.workspace.tabs[0]
         .document
         .content()
@@ -4368,14 +4201,6 @@ fn vim_put_from_a_register_with_no_formatting_pastes_plain() {
 }
 #[test]
 fn test_multi_paragraph_copy_paste_round_trip_preserves_per_line_formatting() {
-    // Regression test: runs_in_range never emitted a run for the
-    // paragraph-separating '\n', so the summed run lengths came up one
-    // byte short of the plain text for every multi-paragraph selection,
-    // and rich_clipboard::decode (which requires an exact match) rejected
-    // it outright -- silently falling back to plain-text paste and
-    // losing all per-line formatting. That defeats this app's primary
-    // "copy a formatted card spanning several lines" use case; only
-    // single-paragraph copies worked before this fix.
     let paragraphs = vec![
         Paragraph {
             list: None,
@@ -4386,7 +4211,7 @@ fn test_multi_paragraph_copy_paste_round_trip_preserves_per_line_formatting() {
             }],
             heading: 0,
             alignment: Alignment::default(),
-            unsupported_xml: None,
+            ..Default::default()
         },
         para_plain("plain line"),
         Paragraph {
@@ -4399,7 +4224,7 @@ fn test_multi_paragraph_copy_paste_round_trip_preserves_per_line_formatting() {
             }],
             heading: 0,
             alignment: Alignment::default(),
-            unsupported_xml: None,
+            ..Default::default()
         },
     ];
     let mut source = make_state_with_paragraphs(paragraphs, 0);
@@ -4699,9 +4524,6 @@ fn test_move_word_backward_at_start_is_noop() {
 fn test_delete_word_backward_removes_preceding_word() {
     let mut state = make_state("hello world", 11, None); // cursor at end
     state.delete_word_backward();
-    // Deletes "world" back to its start (6); the space before it
-    // belongs to the gap *preceding* "world", not to "world" itself,
-    // so it's left behind — same as vim's `b` landing on index 6.
     assert_eq!(state.workspace.tabs[0].document.content(), "hello ");
     assert_eq!(state.workspace.tabs[0].cursor, 6);
 }
@@ -4724,10 +4546,6 @@ fn test_delete_word_backward_deletes_selection_instead_when_active() {
 
 #[test]
 fn test_delete_word_backward_across_paragraph_break_merges_lines() {
-    // Minor finding from the task-8 review: Ctrl+Backspace at the start
-    // of a line should walk back over the preceding newline (word_backward
-    // treats '\n' as whitespace, same as any other blank gap) and merge
-    // into the previous line, exactly like backspace already does.
     let mut state = make_state("hello\nworld", 11, None); // cursor at end
     state.delete_word_backward();
     assert_eq!(state.workspace.tabs[0].document.content(), "hello\n");
@@ -4736,13 +4554,6 @@ fn test_delete_word_backward_across_paragraph_break_merges_lines() {
 
 #[test]
 fn test_delete_word_backward_truncates_vim_insertion_recording() {
-    // Task-8 review bug: `backspace` pops one char off
-    // `vim_insertion_recording` per char deleted (so vim's `.`-repeat
-    // replays only what's actually still in the document), but
-    // `delete_word_backward` deleted a whole word without touching the
-    // recording at all — so a Ctrl+Backspace mid-insert left the
-    // deleted word's text stranded in the recording buffer, and `.`
-    // would incorrectly replay it too.
     let mut state = make_state("", 0, None);
     vim_key_recorded(&mut state, "i", false, None);
     state.insert_str("hello world");
@@ -4752,9 +4563,6 @@ fn test_delete_word_backward_truncates_vim_insertion_recording() {
     state.vim_exit_to_normal();
     assert_eq!(state.workspace.tabs[0].document.content(), "hello there");
 
-    // Repeat the insertion at the end of the document: if the deleted
-    // "world" text were still sitting in the recording, this would
-    // replay "hello worldthere" instead of just "hello there".
     state.workspace.tabs[0].cursor = state.workspace.tabs[0].document.content().len();
     state.vim_repeat_last_change();
     assert_eq!(
@@ -5038,9 +4846,6 @@ fn select_word_at_on_punctuation_selects_just_the_punctuation_run() {
 
 #[test]
 fn select_line_at_selects_the_whole_paragraph() {
-    // No blank line separates these two lines, so per `ip` semantics
-    // (a paragraph is a blank-line-delimited block) they're one
-    // paragraph and both get selected.
     let mut state = make_state("first line\nsecond line", 2, None);
     state.select_line_at(2); // inside "first line"
     assert_eq!(state.workspace.tabs[0].selection, Some((0, 22)));
@@ -5049,9 +4854,6 @@ fn select_line_at_selects_the_whole_paragraph() {
 
 #[test]
 fn select_line_at_stops_at_blank_line_boundary() {
-    // `ip`'s range includes the line's trailing newline (its usual
-    // linewise convention), so the end lands just past it rather than
-    // at the last content byte.
     let mut state = make_state("first\n\nsecond", 0, None);
     state.select_line_at(0); // inside "first"
     assert_eq!(state.workspace.tabs[0].selection, Some((0, 6)));
@@ -5110,9 +4912,7 @@ fn test_clamp_to_char_boundary_zero_is_always_valid() {
 
 // ── undo / redo ──────────────────────────────────────────────────────────
 
-/// Rewinds the active tab's `last_edit_at` far enough into the past that
-/// the next edit's `push_undo_snapshot` call will not coalesce with it —
-/// lets tests control coalescing deterministically without sleeping.
+/// Rewind `last_edit_at` so the next edit doesn't coalesce.
 fn break_coalesce_window(state: &mut AppState) {
     if let Some(tab) = state.workspace.tabs.get_mut(state.workspace.active_tab) {
         tab.document.last_edit_at =
@@ -5120,10 +4920,6 @@ fn break_coalesce_window(state: &mut AppState) {
     }
 }
 
-/// Extracts just the content half of each undo-stack snapshot — most
-/// existing undo/redo tests predate the rich-text formatting plan's
-/// paired `(content, paragraphs)` snapshot shape and only care about
-/// the content side.
 fn undo_contents(state: &AppState) -> Vec<String> {
     state.workspace.tabs[0]
         .document
@@ -5172,7 +4968,7 @@ fn test_inserts_outside_coalesce_window_are_separate_undo_steps() {
     );
 }
 
-// ── content_version (uniform_list_plan.md Part 1: row-wrap cache key) ───
+// ── content_version ───
 
 #[test]
 fn test_content_version_bumps_on_insert() {
@@ -5184,11 +4980,7 @@ fn test_content_version_bumps_on_insert() {
 
 #[test]
 fn test_content_version_bumps_on_every_keystroke_even_within_coalesce_window() {
-    // The version must bump on *every* real edit, not just the first
-    // keystroke of a coalesced burst — otherwise the row-wrap cache
-    // would serve stale text for every keystroke inside the 300ms
-    // window except the first. Only one undo-stack entry gets pushed
-    // (coalesced), but content_version still climbs every time.
+    // The version bumps on every edit, even coalesced ones.
     let mut state = make_state("a", 1, None);
     let v0 = state.workspace.tabs[0].document.content_version;
     state.insert_char('b'); // within the coalesce window of itself, but v0 -> v1 regardless
@@ -5209,9 +5001,6 @@ fn test_content_version_bumps_on_every_keystroke_even_within_coalesce_window() {
 
 #[test]
 fn test_content_version_does_not_bump_on_true_noop() {
-    // Backspace at document start is a true no-op (state.rs's own
-    // documented convention: no mutation, no undo push) — the cache key
-    // must not churn for it either.
     let mut state = make_state("", 0, None);
     let before = state.workspace.tabs[0].document.content_version;
     state.backspace();
@@ -5308,7 +5097,7 @@ fn test_undo_restores_paragraphs_not_just_content() {
         }],
         heading: 0,
         alignment: Alignment::default(),
-        unsupported_xml: None,
+        ..Default::default()
     }];
     let mut state = make_state_with_paragraphs(paragraphs, 4);
     state.insert_char('X'); // "boldX", paragraphs now ["boldX"] still bold
@@ -5336,7 +5125,7 @@ fn test_redo_restores_paragraphs_not_just_content() {
         }],
         heading: 0,
         alignment: Alignment::default(),
-        unsupported_xml: None,
+        ..Default::default()
     }];
     let mut state = make_state_with_paragraphs(paragraphs, 4);
     state.insert_char('X');
@@ -5350,7 +5139,7 @@ fn test_redo_restores_paragraphs_not_just_content() {
     assert!(state.workspace.tabs[0].document.paragraphs()[0].runs[0].bold);
 }
 
-// ── Rich text formatting Phase 2: apply_formatting_to_selection ─────────
+// ── apply_formatting_to_selection ──
 
 #[test]
 fn test_apply_formatting_to_active_selection() {
@@ -5377,10 +5166,6 @@ fn test_apply_formatting_to_selection_is_undoable() {
 
 #[test]
 fn test_apply_formatting_to_selection_with_no_selection_is_undoable() {
-    // Bug: pressing a formatting hotkey (Ctrl+B, etc.) with the cursor on
-    // a character but no active selection mutated the document without
-    // ever pushing an undo snapshot, so Ctrl+Z couldn't undo it. Cursor
-    // at 0 formats the 'h' under it.
     let paragraphs = vec![para_plain("hello")];
     let mut state = make_state_with_paragraphs(paragraphs, 0);
     state.workspace.tabs[0].selection = None;
@@ -5398,10 +5183,6 @@ fn test_apply_formatting_to_selection_with_no_selection_is_undoable() {
 
 #[test]
 fn test_apply_formatting_to_selection_with_cursor_at_document_end_is_true_noop() {
-    // Cursor at the very end of the document has no character under it
-    // to format — this must stay a true no-op (no undo step created),
-    // matching the "true no-op = don't push" convention every other
-    // mutation entry point in this file already follows.
     let paragraphs = vec![para_plain("hello")];
     let mut state = make_state_with_paragraphs(paragraphs, 5);
     state.workspace.tabs[0].selection = None;
@@ -5415,9 +5196,6 @@ fn test_apply_formatting_to_selection_with_cursor_at_document_end_is_true_noop()
 
 #[test]
 fn test_apply_formatting_to_selection_toggles_off_when_already_active() {
-    // Bug fix: re-clicking Bold on an already-bold selection should
-    // un-bold it, matching Word's toolbar toggle behavior, instead of
-    // being a no-op re-application.
     let paragraphs = vec![para_plain("hello world")];
     let mut state = make_state_with_paragraphs(paragraphs, 0);
     state.workspace.tabs[0].selection = Some((0, 5));
@@ -5433,8 +5211,8 @@ fn test_apply_formatting_no_selection_arms_pending_format() {
     let mut state = make_state("hello", 0, None);
     state.apply_formatting_to_selection(FormatOp::Bold(true));
     assert_eq!(
-        state.workspace.tabs[0].pending_format,
-        Some(FormatOp::Bold(true))
+        state.workspace.tabs[0].pending_formats,
+        [FormatOp::Bold(true)]
     );
 }
 
@@ -5443,27 +5221,58 @@ fn test_apply_formatting_no_selection_same_op_again_disarms() {
     let mut state = make_state("hello", 0, None);
     state.apply_formatting_to_selection(FormatOp::Bold(true));
     state.apply_formatting_to_selection(FormatOp::Bold(true));
-    assert_eq!(state.workspace.tabs[0].pending_format, None);
+    assert_eq!(state.workspace.tabs[0].pending_formats, []);
 }
 
 #[test]
-fn test_apply_formatting_no_selection_different_op_replaces_pending() {
-    let mut state = make_state("hello", 0, None);
-    state.apply_formatting_to_selection(FormatOp::Bold(true));
-    state.apply_formatting_to_selection(FormatOp::Italic(true));
+fn different_formats_armed_before_typing_all_apply() {
+    let mut state = make_state("", 0, None);
+    for op in [
+        FormatOp::Bold(true),
+        FormatOp::Italic(true),
+        FormatOp::FontSize(20),
+        FormatOp::FontSize(30), // same kind: replaces
+        FormatOp::Underline(true),
+        FormatOp::Underline(true), // again: disarms
+    ] {
+        state.apply_formatting_to_selection(op);
+    }
+    state.insert_char('x');
+    let run = &state.workspace.tabs[0].document.paragraphs()[0].runs[0];
     assert_eq!(
-        state.workspace.tabs[0].pending_format,
-        Some(FormatOp::Italic(true))
+        (run.bold, run.italic, run.size, run.underline),
+        (true, true, 30, false)
     );
+}
+
+#[test]
+fn wikifi_export_reports_success_and_failure() {
+    let mut state = make_state("hi", 0, None);
+    let said = |state: &AppState, text: &str| {
+        state
+            .ui
+            .notifications
+            .iter()
+            .any(|n| n.message.contains(text))
+    };
+    state.wikify_current_tab();
+    assert!(said(&state, "Save the document first"));
+
+    let dir = std::env::temp_dir().join(format!("vimbatim_wikifi_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    state.workspace.tabs[0].file_path = Some(dir.join("a.docx"));
+    state.wikify_current_tab();
+    assert!(said(&state, "Exported a.md"));
+    state.workspace.tabs[0].file_path = Some(dir.join("missing/a.docx"));
+    state.wikify_current_tab();
+    assert!(said(&state, "Couldn't export"));
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 // ── clear_formatting: route to selection vs. current line ──────────────
 
 #[test]
 fn clear_formatting_spans_a_multi_paragraph_selection() {
-    // Bug: ClearFormattingAction always called apply_formatting_to_line,
-    // which only ever clears the cursor's own line — a selection
-    // spanning multiple paragraphs left the other paragraphs bold.
     let paragraphs = vec![para_plain("one"), para_plain("two"), para_plain("three")];
     let mut state = make_state_with_paragraphs(paragraphs, 0);
     let content_len = state.workspace.tabs[0].document.content().len();
@@ -5517,12 +5326,6 @@ fn test_pending_format_applies_to_newly_typed_chars() {
 
 #[test]
 fn test_pending_format_stops_after_toggled_off() {
-    // Insert 'Y' at a position that doesn't touch the just-bolded 'X'
-    // run — typing immediately adjacent to an existing bold run would
-    // inherit its formatting regardless of `pending_format`'s state
-    // (the same "typed text takes on the format of whatever it's
-    // typed inside" rule every insert follows), which isn't what this
-    // test is checking.
     let mut state = make_state_with_paragraphs(vec![para_plain("ab")], 1);
     state.apply_formatting_to_selection(FormatOp::Bold(true));
     state.insert_char('X'); // "aXb", X is bold
@@ -5549,7 +5352,7 @@ fn para_plain(text: &str) -> Paragraph {
         }],
         heading: 0,
         alignment: Alignment::default(),
-        unsupported_xml: None,
+        ..Default::default()
     }
 }
 
@@ -5571,8 +5374,7 @@ fn test_new_edit_after_undo_clears_redo_stack() {
     assert!(state.workspace.tabs[0].document.redo_stack.is_empty());
 }
 
-// ── closed_beta_plan.md §0: settings.conf / working_directory resolve
-// against the executable's location, not CWD ─────────────────────────────
+// ── settings.conf / working_directory resolution ──
 
 #[test]
 fn test_settings_conf_path_resolves_under_the_user_data_dir() {
@@ -5581,10 +5383,6 @@ fn test_settings_conf_path_resolves_under_the_user_data_dir() {
         path.file_name(),
         Some(std::ffi::OsStr::new("settings.conf"))
     );
-    // Deliberately NOT next to the executable: a packaged macOS .app is
-    // read-only under Gatekeeper translocation, and writing inside one
-    // breaks its code signature. Must be the same writable per-user
-    // directory crash.log and the recovery snapshots already use.
     assert_eq!(
         path.parent(),
         Some(crate::recovery::app_data_dir().as_path())
@@ -5595,7 +5393,9 @@ fn test_settings_conf_path_resolves_under_the_user_data_dir() {
 fn test_crash_log_path_resolves_under_a_fixed_dir_named_for_the_os() {
     let path = crash_log_path();
     assert_eq!(path.file_name(), Some(std::ffi::OsStr::new("crash.log")));
-    let parent_name = path.parent().unwrap().file_name().unwrap();
+    // `app_data_dir` itself is a temporary folder under test.
+    let real = crate::recovery::real_app_data_dir();
+    let parent_name = real.file_name().unwrap();
     if cfg!(target_os = "windows") {
         assert_eq!(parent_name, "vimbatim");
     } else {
@@ -5606,16 +5406,12 @@ fn test_crash_log_path_resolves_under_a_fixed_dir_named_for_the_os() {
 
 #[test]
 fn test_default_working_directory_is_not_bare_cwd_dot() {
-    // Before this fix, working_directory always came from
-    // std::env::current_dir() — a double-clicked packaged .app/.exe has
-    // no guaranteed CWD (e.g. macOS Finder launches at "/"), so this
-    // guards against silently regressing back to that.
     let dir = default_working_directory();
     assert_ne!(dir, PathBuf::from("."));
     assert!(dir.is_absolute());
 }
 
-// ── working_directory / expanded_dirs persistence (Task 4) ──────────────
+// ── working_directory / expanded_dirs persistence ──
 
 #[test]
 fn working_directory_round_trips_through_settings_conf() {
@@ -5700,11 +5496,8 @@ fn test_snapshot_byte_estimate_sums_content_and_run_strings() {
         }],
         heading: 0,
         alignment: Alignment::default(),
-        unsupported_xml: None,
+        ..Default::default()
     }];
-    // Payload bytes, plus the structs holding them and their allocator
-    // overhead — the terms the estimate used to ignore, which is what let
-    // the byte budget permit ~2.7x what it claimed.
     let payloads = 11 + 11 + 6 + 5 + 6;
     let structs =
         std::mem::size_of::<Paragraph>() + std::mem::size_of::<Run>() + PER_RUN_ALLOCATION_OVERHEAD;
@@ -5727,9 +5520,7 @@ fn snapshot_byte_estimate_counts_at_least_the_bytes_it_can_see() {
                     ..Run::default()
                 })
                 .collect(),
-            heading: 0,
-            alignment: Alignment::default(),
-            unsupported_xml: None,
+            ..Default::default()
         })
         .collect();
     let content = paragraphs_to_plain_text(&paragraphs);
@@ -5757,9 +5548,6 @@ fn test_undo_stack_cap_full_for_small_snapshots() {
     assert_eq!(undo_stack_cap_for_snapshot_size(100), UNDO_STACK_CAP);
 }
 
-/// The budget is shared between a tab's undo and redo stacks, which are
-/// capped independently and can both be full at once. A tab must not be
-/// able to hold more than the budget across the pair.
 #[test]
 fn undo_and_redo_together_stay_inside_the_byte_budget() {
     for snapshot in [64_000usize, 500_000, 1_300_000, 4_000_000] {
@@ -5795,13 +5583,6 @@ fn test_undo_stack_cap_never_below_minimum() {
 
 #[test]
 fn test_undo_stack_shrinks_below_200_for_large_document() {
-    // Proves push_undo_snapshot actually applies the size-aware cap
-    // (not just that the pure function exists): a 1MB document's
-    // snapshot size caps it well below the usual 200. Computed from
-    // the actual final content/paragraphs rather than hardcoded, since
-    // formatting-sync (insert_char keeps `paragraphs` textually in
-    // step with `content`) means the snapshot is larger than
-    // `content.len()` alone.
     let big_content = "a".repeat(1_000_000);
     let mut state = make_state(&big_content, big_content.len(), None);
     for _ in 0..150 {
@@ -5819,10 +5600,6 @@ fn test_undo_stack_shrinks_below_200_for_large_document() {
 
 #[test]
 fn test_redo_stack_shrinks_below_200_for_large_document() {
-    // Undoing repeatedly without any new edit must cap redo_stack the
-    // same way push_undo_snapshot caps undo_stack — otherwise a user
-    // holding Ctrl+Z on a huge document could still blow past the byte
-    // budget via redo_stack alone.
     let big_content = "a".repeat(1_000_000);
     let mut state = make_state(&big_content, big_content.len(), None);
     for _ in 0..150 {
@@ -5923,7 +5700,7 @@ fn test_insert_str_replacing_selection_pushes_one_undo_step() {
     assert_eq!(undo_contents(&state), vec!["hello world".to_string()]);
 }
 
-// ── vim mode-entry transitions (Task D) ─────────────────────────────────────
+// ── vim mode-entry transitions ─────────────────────────────────────
 
 #[test]
 fn test_vim_enter_insert_before_cursor_sets_mode_and_preserves_cursor() {
@@ -6089,7 +5866,7 @@ fn test_vim_exit_to_normal_clears_selection_and_mode() {
     assert_eq!(state.workspace.tabs[0].selection, None);
 }
 
-// ── handle_vim_key dispatch (Task D) ─────────────────────────────────────────
+// ── handle_vim_key dispatch ─────────────────────────────────────────
 
 #[test]
 fn test_handle_vim_key_normal_i_enters_insert() {
@@ -6173,9 +5950,6 @@ fn test_handle_vim_key_visual_v_exits_to_normal() {
 
 #[test]
 fn test_handle_vim_key_visual_shift_v_is_swallowed_without_mode_change() {
-    // Switching Visual -> VisualLine on shift-V isn't in spec 5.1's
-    // table and is out of scope for Task D; it should be swallowed,
-    // not fall through to text insertion, but also not change mode.
     let mut state = make_state("hello", 2, Some((2, 3)));
     state.workspace.tabs[0].vim_mode = VimMode::Visual;
     let handled = state.handle_vim_key("v", true, None);
@@ -6232,7 +6006,7 @@ fn test_handle_vim_key_command_other_key_is_swallowed_no_mode_change() {
     assert_eq!(state.workspace.tabs[0].vim_command_line, "x"); // captured into command line instead
 }
 
-// ── Task H.1: Command-mode text capture ─────────────────────────────────
+// ── Command-mode text capture ─────────────────────────────────
 
 #[test]
 fn test_command_mode_captures_typed_letters() {
@@ -6282,7 +6056,7 @@ fn test_command_mode_enter_clears_command_line_after_dispatch() {
     assert_eq!(state.workspace.tabs[0].vim_mode, VimMode::Normal);
 }
 
-// ── Task H.2: dispatch_vim_command ──────────────────────────────────────
+// ── dispatch_vim_command ──────────────────────────────────────
 
 #[test]
 fn test_dispatch_vim_command_set_novim_disables_vim() {
@@ -6366,7 +6140,7 @@ fn test_dispatch_vim_command_wq_closes_tab_when_no_file_path() {
     assert_eq!(state.workspace.tabs.len(), 1);
 }
 
-// ── Task H.3: :%s/pattern/replacement/[g][i] ────────────────────────────
+// ── :%s/pattern/replacement/[g][i] ────────────────────────────
 
 #[test]
 fn test_dispatch_vim_command_substitute_first_match_per_line() {
@@ -6416,13 +6190,10 @@ fn test_dispatch_vim_command_e_requests_background_open() {
     ));
 }
 
-// ── Task H.4: "<register> prefix + wiring into d/y/c ────────────────────
+// ── "<register> prefix + wiring into d/y/c ────────────────────
 
 #[test]
 fn test_quote_letter_dd_writes_to_named_register_and_default() {
-    // Two lines so dd's linewise range naturally includes the trailing
-    // '\n' (deleting the last line of a doc with no final newline
-    // wouldn't have one to include — not this test's concern).
     let mut state = make_state("hello world\nsecond", 0, None);
     state.handle_vim_key("'", true, Some("\"")); // "
     state.handle_vim_key("a", false, None); // select register a
@@ -6485,15 +6256,12 @@ fn test_plus_register_prefix_stages_pending_clipboard_sync() {
         state.global_vim.registers.get(&'+'),
         Some(&"hello\n".to_string())
     );
-    // The formatting rides along so `text_editor.rs` can put it on the
-    // clipboard as metadata; only the text half is asserted here — the
-    // encoding itself is `rich_clipboard`'s own round-trip tests.
     let (text, metadata) = state.global_vim.pending_clipboard_sync.clone().unwrap();
     assert_eq!(text, "hello\n");
     assert_eq!(Some(&metadata), state.global_vim.register_formats.get(&'+'));
 }
 
-// ── Task H.5: p/P paste ──────────────────────────────────────────────────
+// ── p/P paste ──────────────────────────────────────────────────
 
 #[test]
 fn test_paste_charwise_after_cursor() {
@@ -6557,7 +6325,7 @@ fn test_paste_named_register_after_quote_prefix() {
     assert_eq!(state.workspace.tabs[0].document.content(), "aZbc");
 }
 
-// ── Task I.1: x/X/s/S/~/J convenience commands ──────────────────────────
+// ── x/X/s/S/~/J convenience commands ──────────────────────────
 
 #[test]
 fn test_x_deletes_char_under_cursor() {
@@ -6622,6 +6390,96 @@ fn test_tilde_toggles_case_and_advances_cursor() {
 }
 
 #[test]
+fn substitute_keeps_formatting_and_heading() {
+    let mut s = make_state("x", 0, None);
+    s.workspace.tabs[0].document.edit_structure(|p| {
+        p[0].heading = 4;
+        p[0].runs = vec![
+            Run {
+                text: "foo ".into(),
+                bold: true,
+                ..Run::default()
+            },
+            Run {
+                text: "bar".into(),
+                underline: true,
+                ..Run::default()
+            },
+        ];
+    });
+    s.dispatch_vim_command("%s/foo (bar)/$1 bazz/");
+    let p = &s.workspace.tabs[0].document.paragraphs()[0];
+    assert_eq!(p.runs[0].text, "bar bazz");
+    assert!(p.runs[0].bold);
+    assert_eq!(p.heading, 4);
+
+    s.dispatch_vim_command("%s/bazz/q/");
+    let p = &s.workspace.tabs[0].document.paragraphs()[0];
+    assert_eq!(p.runs.len(), 1);
+    assert_eq!(p.runs[0].text, "bar q");
+}
+
+#[test]
+fn substitute_does_not_duplicate_a_note_reference() {
+    let object = crate::document::OBJECT_CHAR;
+    let note = || Run {
+        text: object.to_string(),
+        footnote: Some(crate::document::FootnoteRef {
+            id: "1".into(),
+            kind: crate::document::NoteKind::Footnote,
+        }),
+        ..Run::default()
+    };
+    let plain = |t: &str| Run {
+        text: t.into(),
+        ..Run::default()
+    };
+    let mut s = make_state("x", 0, None);
+    s.workspace.tabs[0]
+        .document
+        .edit_structure(|p| p[0].runs = vec![plain("a"), note(), plain("b")]);
+
+    // Inserting around the note leaves exactly one reference, holding only its object char.
+    s.dispatch_vim_command("%s/z*/-/g");
+    let doc = &s.workspace.tabs[0].document;
+    assert_eq!(doc.content(), format!("-a-{object}-b-"));
+    let notes: Vec<_> = doc.paragraphs()[0]
+        .runs
+        .iter()
+        .filter(|r| r.footnote.is_some())
+        .collect();
+    assert_eq!(notes.len(), 1);
+    assert_eq!(notes[0].text, object.to_string());
+
+    // Replacing the note itself removes the reference.
+    s.dispatch_vim_command(&format!("%s/{object}/n/"));
+    let doc = &s.workspace.tabs[0].document;
+    assert_eq!(doc.content(), "-a-n-b-");
+    assert!(doc.paragraphs()[0]
+        .runs
+        .iter()
+        .all(|r| r.footnote.is_none()));
+}
+
+#[test]
+fn substitute_in_a_large_document_is_not_quadratic() {
+    let text = vec!["the foo quick brown fox jumps over the lazy dog"; 20_000].join("\n");
+    let mut s = make_state(&text, 0, None);
+    let started = std::time::Instant::now();
+    s.dispatch_vim_command("%s/foo/bar/g");
+    let elapsed = started.elapsed();
+    assert!(!s.workspace.tabs[0].document.content().contains("foo"));
+    assert!(elapsed.as_secs() < 5, "took {elapsed:?}");
+}
+
+#[test]
+fn tilde_keeps_a_char_whose_case_mapping_expands() {
+    let mut s = make_state("aß", 0, None);
+    s.toggle_case_vim_range(0, 3);
+    assert_eq!(s.workspace.tabs[0].document.content(), "Aß");
+}
+
+#[test]
 fn test_tilde_at_end_of_line_is_noop() {
     let mut state = make_state("\nabc", 0, None);
     state.handle_vim_key("`", true, Some("~"));
@@ -6649,7 +6507,7 @@ fn test_join_on_last_line_is_noop() {
     assert_eq!(state.workspace.tabs[0].document.content(), "only");
 }
 
-// ── Task I.2: r<char> replace one character ─────────────────────────────
+// ── r<char> replace one character ─────────────────────────────
 
 #[test]
 fn test_r_replaces_char_under_cursor() {
@@ -6699,7 +6557,7 @@ fn test_r_on_empty_line_is_noop() {
     assert_eq!(state.workspace.tabs[0].document.content(), "\nabc");
 }
 
-// ── bare `u` = real vim Undo (checklist: previously unwired) ──────────────
+// ── bare `u` = real vim Undo ──────────────
 
 #[test]
 fn test_bare_u_undoes_the_last_edit() {
@@ -6732,12 +6590,6 @@ fn test_shifted_u_is_still_unbound() {
         "shift+u must not undo"
     );
 }
-
-// ── Vim-keybind checklist item: reserved-key registry ─────────────────────
-// (`is_vim_reserved_normal_key`) — the parity test below is the actual
-// safety net; these spot-checks pin the specific asymmetric cases (m/M,
-// k/K, and the deliberately-unclaimed shifted D/Y/C/U/K/Q) that a purely
-// exhaustive test would prove but not clearly document as intentional.
 
 #[test]
 fn test_z_and_lowercase_m_are_unreserved() {
@@ -6772,9 +6624,6 @@ fn test_shifted_dycuqk_are_deliberately_unclaimed() {
     }
 }
 
-/// One frozen snapshot of every field a keystroke could observably
-/// change, used by the exhaustive parity test below to prove a
-/// non-reserved key is a true no-op, not just "didn't crash."
 fn vim_dispatch_snapshot(state: &AppState) -> String {
     let tab = &state.workspace.tabs[0];
     format!(
@@ -6796,21 +6645,7 @@ fn vim_dispatch_snapshot(state: &AppState) -> String {
     )
 }
 
-/// The registry's real safety net: for every ASCII letter/digit key this
-/// app's vim-keybind first-key check (`is_vim_reserved_normal_key`) does
-/// *not* claim, replaying it through a fresh, otherwise-idle Normal-mode
-/// `AppState` must produce *zero* observable change. If this ever fails,
-/// either a real vim command was added without updating the reserved-key
-/// list (fix the list), or the list over-claims a key vim doesn't
-/// actually use (fine to leave reserved, but worth knowing).
-///
-/// Scoped to letters + digits with `key_char: None` — the exact
-/// representation the new vim-keybind dispatcher actually receives
-/// keystrokes in (see `text_editor.rs`), and the only keyspace the
-/// z-leader system's sequences are ever built from. Symbol keys are
-/// covered by `is_vim_reserved_normal_key`'s own reuse of
-/// `matches_shifted_symbol` (already exercised by every existing vim
-/// test that types a symbol), not re-proven exhaustively here.
+/// Every non-reserved letter/digit must be a no-op in Normal mode, or the reserved list is stale.
 #[test]
 fn test_every_non_reserved_letter_or_digit_is_a_true_vim_noop() {
     let mut candidates: Vec<char> = ('a'..='z').collect();
@@ -6834,13 +6669,10 @@ fn test_every_non_reserved_letter_or_digit_is_a_true_vim_noop() {
     }
 }
 
-// ── Vim-keybind runtime dispatch (checklist: Settings -> Vim Mode) ────────
+// ── Vim-keybind runtime dispatch ────────
 
 #[test]
 fn test_z_then_s_fires_save_via_pending_vim_action() {
-    // Exercises the real default table (`VimKeybinds::defaults()`,
-    // `make_state`'s vim_keybinds), not a hand-inserted binding — this
-    // is the exact sequence a user gets out of the box.
     let mut state = make_state("hello", 0, None);
     assert!(state.handle_vim_key("z", false, None));
     assert!(
@@ -6860,11 +6692,6 @@ fn test_z_then_s_fires_save_via_pending_vim_action() {
 
 #[test]
 fn test_d_then_z_abandons_the_pending_operator_instead_of_starting_a_sequence() {
-    // The exact interaction the plan flagged as the highest-risk case:
-    // `d` starts a real pending delete operator; `z` is not a valid
-    // motion, so real vim's own rule ("an invalid motion cancels the
-    // operator") must still apply — `z` must NOT be hijacked into
-    // starting a vim-keybind sequence instead.
     let mut state = make_state("hello world", 0, None);
     assert!(state.handle_vim_key("d", false, None));
     assert_eq!(state.workspace.tabs[0].vim_pending_operator, Some('d'));
@@ -6887,10 +6714,6 @@ fn test_d_then_z_abandons_the_pending_operator_instead_of_starting_a_sequence() 
 
 #[test]
 fn test_z_then_d_fires_cut_not_a_real_delete_operator() {
-    // The mirror image: once `z` has already started a sequence, `d`
-    // (which would normally start a delete operator) must be consumed
-    // as the sequence's second key instead — `zd` is Cut in the default
-    // table.
     let mut state = make_state("hello world", 0, None);
     assert!(state.handle_vim_key("z", false, None));
     assert!(state.handle_vim_key("d", false, None));
@@ -6932,7 +6755,7 @@ fn test_z_then_an_unbound_key_resets_silently() {
     assert_eq!(state.take_pending_vim_action(), None);
 }
 
-// ── Task I.3: R Replace mode ─────────────────────────────────────────────
+// ── R Replace mode ─────────────────────────────────────────────
 
 #[test]
 fn test_capital_r_enters_replace_mode() {
@@ -6977,7 +6800,7 @@ fn test_replace_mode_backspace_moves_cursor_back() {
     assert_eq!(state.workspace.tabs[0].cursor, 0);
 }
 
-// ── Task I.4: Search mode (/, ?, n, N, *, #) ────────────────────────────
+// ── Search mode (/, ?, n, N, *, #) ────────────────────────────
 
 #[test]
 fn test_slash_enters_search_mode_forward() {
@@ -7068,7 +6891,7 @@ fn test_hash_searches_backward_for_word_under_cursor() {
     assert_eq!(state.workspace.tabs[0].cursor, 0);
 }
 
-// ── Task I.5: Jump list (Ctrl+o/Ctrl+i) ──────────────────────────────────
+// ── Jump list (Ctrl+o/Ctrl+i) ──────────────────────────────────
 
 #[test]
 fn test_large_motion_pushes_jump_and_ctrl_o_returns() {
@@ -7104,7 +6927,7 @@ fn test_ctrl_o_with_empty_jump_list_is_noop() {
     assert_eq!(state.workspace.tabs[0].cursor, 1);
 }
 
-// ── Task I.6: '.' repeat last change ─────────────────────────────────────
+// ── '.' repeat last change ─────────────────────────────────────
 
 #[test]
 fn test_dot_repeats_operator_motion_at_new_cursor() {
@@ -7150,10 +6973,6 @@ fn test_yank_does_not_set_last_change() {
 
 #[test]
 fn test_dot_repeats_plain_insertion() {
-    // Insert mode's Escape is handled by the caller (text_editor.rs),
-    // not `handle_vim_key` (which returns `false` for it, per its own
-    // doc comment) — so tests call `vim_exit_to_normal` directly here,
-    // same as text_editor.rs does.
     let mut state = make_state("ab", 0, None);
     vim_key_recorded(&mut state, "i", false, None);
     state.insert_char('X');
@@ -7173,10 +6992,7 @@ fn test_dot_repeats_change_operator_plus_insertion() {
     assert_eq!(state.workspace.tabs[0].vim_mode, VimMode::Insert);
     state.insert_char('X');
     state.vim_exit_to_normal();
-    // `cw` consumes through the motion's exclusive end the same way
-    // `dw` does (this codebase doesn't special-case `cw` to stop
-    // before trailing whitespace like real vim's `ce`-like quirk) —
-    // so the space goes with it.
+    // `cw` behaves like `dw` here, unlike real vim.
     assert_eq!(state.workspace.tabs[0].document.content(), "Xbar");
     state.workspace.tabs[0].cursor = 1; // start of "bar"
     state.vim_repeat_last_change();
@@ -7199,7 +7015,7 @@ fn test_abandoned_operator_does_not_set_last_change() {
     assert_eq!(state.global_vim.last_change, None);
 }
 
-// ── split_vim_command_buf / take_vim_count / vim_pending_trigger (Task E) ───
+// ── split_vim_command_buf / take_vim_count / vim_pending_trigger ───
 
 #[test]
 fn test_split_vim_command_buf_empty() {
@@ -7289,7 +7105,7 @@ fn test_vim_enter_command_clears_command_buf() {
     assert_eq!(state.workspace.tabs[0].vim_command_buf, "");
 }
 
-// ── WORD motions: W/B/E (Task E) ─────────────────────────────────────────────
+// ── WORD motions: W/B/E ─────────────────────────────────────────────
 
 #[test]
 fn test_move_word_forward_big_treats_punctuation_as_part_of_word() {
@@ -7336,7 +7152,7 @@ fn test_big_word_class_whitespace_is_space() {
     assert_eq!(big_word_class('\n'), CharClass::Space);
 }
 
-// ── paragraph motions: { / } (Task E) ────────────────────────────────────────
+// ── paragraph motions: { / } ────────────────────────────────────────
 
 #[test]
 fn test_move_paragraph_forward_lands_on_next_blank_line() {
@@ -7380,7 +7196,7 @@ fn test_move_paragraph_backward_already_on_blank_line_retreats_past_it() {
     assert_eq!(state.workspace.tabs[0].cursor, 4); // the *first* blank line, not staying at 9
 }
 
-// ── f/F/t/T find-char motions + ;/, repeat (Task E) ──────────────────────────
+// ── f/F/t/T find-char motions + ;/, repeat ──────────────────────────
 
 #[test]
 fn test_move_find_char_forward_lands_on_target() {
@@ -7480,9 +7296,6 @@ fn test_repeat_last_find_reverse_does_not_update_last_find() {
 
 #[test]
 fn test_repeat_last_find_reverse_after_reverse_still_repeats_original() {
-    // ';' after a ',' must repeat the *original* find direction, not
-    // the reversed one from the preceding ',' — this is the reason
-    // apply_find's `remember` flag exists.
     let mut state = make_state("a.b.c.d", 0, None);
     state.move_find_char_forward('.'); // last_find = ('f', '.'), cursor -> 1
     state.repeat_last_find_reverse(); // reversed to 'F': searches backward from 1, no match, no-op
@@ -7502,7 +7315,7 @@ fn test_repeat_last_find_till_nudges_past_adjacent_match() {
     assert_eq!(state.workspace.tabs[0].cursor, 2); // one before the *second* '.'
 }
 
-// ── handle_vim_normal_key dispatch state machine (Task E) ────────────────────
+// ── handle_vim_normal_key dispatch state machine ────────────────────
 
 #[test]
 fn test_handle_vim_key_normal_h_moves_left() {
@@ -7611,10 +7424,7 @@ fn test_handle_vim_key_normal_dollar_via_key_char() {
 
 #[test]
 fn test_handle_vim_key_normal_dollar_via_key_reported_as_symbol_directly() {
-    // Confirmed empirically on this app's WSLg/X11 backend: `$` did
-    // nothing under the original key_char/shift-only check because
-    // GPUI reports `key == "$"` directly here, not "4"+shift and not
-    // key_char. This is the case that was actually broken.
+    // GPUI on Linux reports `key == "$"` directly.
     let mut state = make_state("hello\nworld", 0, None);
     assert!(state.handle_vim_key("$", false, None));
     assert_eq!(state.workspace.tabs[0].cursor, 5);
@@ -7622,9 +7432,6 @@ fn test_handle_vim_key_normal_dollar_via_key_reported_as_symbol_directly() {
 
 #[test]
 fn test_handle_vim_key_normal_plain_4_is_not_dollar() {
-    // Guards against matches_shifted_symbol over-triggering: an
-    // unshifted "4" (a legitimate count digit) must not be treated as
-    // `$` just because key_char happens to echo the same digit.
     let mut state = make_state(&"x".repeat(10), 0, None);
     state.handle_vim_key("4", false, Some("4"));
     assert_eq!(state.workspace.tabs[0].vim_command_buf, "4"); // accumulated as a count
@@ -7742,10 +7549,6 @@ fn test_handle_vim_key_normal_semicolon_shift_is_still_colon_not_repeat() {
 
 #[test]
 fn test_handle_vim_key_normal_pending_find_target_colon_key_is_not_command_mode() {
-    // A pending f/F/t/T must treat shift+';' (a ':' keypress) as its
-    // target character, not as the Command-mode trigger, even though
-    // that exact key/shift/key_char combo *would* enter Command mode
-    // via the top-level ':' check when nothing is pending.
     let mut state = make_state("ab:cd", 0, None);
     state.handle_vim_key("f", false, None);
     let handled = state.handle_vim_key(";", true, Some(":"));
@@ -7787,7 +7590,7 @@ fn test_handle_vim_key_normal_stale_count_does_not_leak_into_mode_switch() {
     assert_eq!(state.workspace.tabs[0].cursor, cursor_before + 1);
 }
 
-// ── Visual-mode motion extension (Task E pass 2) ─────────────────────────────
+// ── Visual-mode motion extension ─────────────────────────────
 
 #[test]
 fn test_handle_vim_key_visual_h_extends_selection() {
@@ -7861,9 +7664,6 @@ fn test_handle_vim_key_visual_semicolon_repeats_find_and_extends() {
 
 #[test]
 fn test_handle_vim_key_visual_left_right_extend_instead_of_falling_through() {
-    // Unlike Normal mode, Visual's left/right must NOT fall through
-    // (that would clear the selection via the plain editor's Left/
-    // Right handling) — they're resolved directly as h/l equivalents.
     let mut state = make_state("hello", 2, None);
     state.vim_enter_visual();
     assert!(state.handle_vim_key("right", false, None));
@@ -7906,9 +7706,6 @@ fn test_handle_vim_key_visual_line_h_extends_within_visual_line() {
 
 #[test]
 fn test_handle_vim_key_visual_i_is_swallowed_not_insert_entry() {
-    // In Visual mode 'i'/'a' are text-object prefixes (spec 5.4, not
-    // yet implemented) — must NOT enter Insert mode the way Normal's
-    // 'i' does.
     let mut state = make_state("hello", 2, None);
     state.vim_enter_visual();
     let handled = state.handle_vim_key("i", false, None);
@@ -7942,7 +7739,7 @@ fn test_handle_vim_key_visual_line_shift_v_still_toggles_off_after_refactor() {
     assert_eq!(state.workspace.tabs[0].vim_mode, VimMode::Normal);
 }
 
-// ── _ motion (Task E pass 2) ──────────────────────────────────────────────────
+// ── _ motion ──────────────────────────────────────────────────
 
 #[test]
 fn test_underscore_motion_no_count_is_current_line_first_nonblank() {
@@ -7977,7 +7774,7 @@ fn test_handle_vim_key_visual_underscore_extends_selection() {
     assert_eq!(state.workspace.tabs[0].selection, Some((0, 6)));
 }
 
-// ── vim_move_to_line_first_nonblank / H/M/L groundwork (Task E pass 2) ───────
+// ── vim_move_to_line_first_nonblank / H/M/L groundwork ───────
 
 #[test]
 fn test_vim_move_to_line_first_nonblank_moves_cursor() {
@@ -8003,7 +7800,7 @@ fn test_vim_move_to_line_first_nonblank_clamps_past_last_line() {
     assert_eq!(state.workspace.tabs[0].cursor, 4); // start of "two", the last line
 }
 
-// ── macro recording: q<register> / bare q (Task E pass 2) ────────────────────
+// ── macro recording: q<register> / bare q ────────────────────
 
 #[test]
 fn test_q_then_register_starts_recording() {
@@ -8016,10 +7813,6 @@ fn test_q_then_register_starts_recording() {
 
 #[test]
 fn test_vim_macro_record_pending_accessor() {
-    // Backs the mode-indicator's pending-command echo, which needs to
-    // show `q` is waiting for its register name — this state doesn't
-    // live in `vim_command_buf`, so the indicator can't see it without
-    // this accessor.
     let mut state = make_state("hello", 0, None);
     assert!(!state.vim_macro_record_pending());
     state.handle_vim_key("q", false, None);
@@ -8030,9 +7823,6 @@ fn test_vim_macro_record_pending_accessor() {
 
 #[test]
 fn test_vim_recording_register_accessor() {
-    // Backs the mode-indicator showing which register is actively
-    // recording (real vim's "recording @a") for the whole duration of
-    // a recording, not just the initial `q<register>` keystroke.
     let mut state = make_state("hello", 0, None);
     assert_eq!(state.vim_recording_register(), None);
     state.handle_vim_key("q", false, None);
@@ -8103,16 +7893,10 @@ fn test_macro_keys_returns_none_for_unset_register() {
     assert_eq!(state.macro_keys('z'), None);
 }
 
-// ── resolve_vim_motion / MotionKind (Task F groundwork) ──────────────────────
+// ── resolve_vim_motion / MotionKind ──────────────────────
 
 #[test]
 fn test_resolve_vim_motion_w_is_exclusive_e_is_inclusive_same_target() {
-    // The whole point of MotionKind: `w` and `e` land on the same
-    // offset for "one two" from 0 (the 'o' at the end of "one" is
-    // position... actually `w` lands at start of "two" (4), `e` lands
-    // on the last char of "one" (2) — different targets AND different
-    // kinds. Use content where they'd coincide in target to prove the
-    // *kind* is what distinguishes them, not just the position.
     let mut state = make_state("one two", 0, None);
     let w = state.resolve_vim_motion("w", false, None);
     assert_eq!(
@@ -8179,12 +7963,6 @@ fn test_resolve_vim_motion_gg_and_g_shift_are_linewise() {
     );
 }
 
-/// The escape hatch back to real vim's original (paragraph-wide)
-/// `$`/`0`/`^` now that the bare keys resolve to the current visual row
-/// instead (`text_editor.rs`'s interception, ahead of
-/// `resolve_vim_motion`) — same targets `resolve_vim_motion`'s own
-/// non-`g` `$`/`0`/`^` arms already compute, just reached via a
-/// pending `g` instead.
 #[test]
 fn test_resolve_vim_motion_g_dollar_g_zero_g_caret() {
     let mut state = make_state("  hi", 2, None);
@@ -8261,10 +8039,6 @@ fn test_resolve_vim_motion_find_f_is_inclusive_t_is_exclusive() {
 
 #[test]
 fn test_resolve_vim_motion_left_right_home_end_always_resolve_locally() {
-    // Unlike the old combined `handle_vim_motion_key`, `resolve_vim_motion`
-    // itself never defers left/right/home/end to GPUI — that fallthrough
-    // is `handle_vim_motion_key`'s own concern now, so operators (which
-    // call `resolve_vim_motion` directly) can act on arrow keys too.
     let mut state = make_state("hello", 2, None);
     assert_eq!(
         state.resolve_vim_motion("left", false, None),
@@ -8321,9 +8095,6 @@ fn test_resolve_vim_motion_unmapped_key_is_not_a_motion() {
 
 #[test]
 fn test_handle_vim_motion_key_normal_still_defers_left_right_to_gpui() {
-    // Regression: handle_vim_motion_key's own extend=false special case
-    // must still return Some(false) for these, exactly as before the
-    // resolve_vim_motion split.
     let mut state = make_state("hello", 2, None);
     assert_eq!(
         state.handle_vim_motion_key("left", false, None, false),
@@ -8345,7 +8116,7 @@ fn test_handle_vim_motion_key_visual_resolves_left_right_locally() {
     assert_eq!(state.workspace.tabs[0].cursor, 1);
 }
 
-// ── Operators: d/y/c + dd/yy/cc (Task F) ──────────────────────────────────────
+// ── Operators: d/y/c + dd/yy/cc ──────────────────────────────────────
 
 #[test]
 fn test_dw_deletes_exclusive_up_to_next_word() {
@@ -8483,9 +8254,6 @@ fn test_d_find_deletes_inclusive_through_target_char() {
 
 #[test]
 fn test_d_till_deletes_exclusive_up_to_target_char() {
-    // `t` lands just *before* 'X' (position 2, the 'c') — exclusive
-    // range [0, 2) deletes "ab", leaving "cXdef" behind. Distinct from
-    // `df` (test above), which deletes through 'X' itself.
     let mut state = make_state("abcXdef", 0, None);
     state.handle_vim_key("d", false, None);
     state.handle_vim_key("t", false, None);
@@ -8505,10 +8273,6 @@ fn test_operator_delete_is_undoable() {
 
 #[test]
 fn test_operator_abandoned_by_invalid_key_does_not_leak_into_macro() {
-    // 'd' then 'q': must abandon the pending operator, NOT start
-    // recording into register 'q' — regression guard for the ordering
-    // decided between complete_vim_operator and the macro q-pending
-    // check in handle_vim_normal_key.
     let mut state = make_state("one two", 0, None);
     state.handle_vim_key("d", false, None);
     state.handle_vim_key("q", false, None);
@@ -8518,14 +8282,159 @@ fn test_operator_abandoned_by_invalid_key_does_not_leak_into_macro() {
 }
 
 #[test]
-fn test_operator_abandoned_by_needs_gpui_key() {
-    // dj: j needs GPUI context resolve_vim_motion doesn't have —
-    // documented gap, must abandon cleanly rather than panic/misfire.
-    let mut state = make_state("one\ntwo", 0, None);
-    state.handle_vim_key("d", false, None);
-    state.handle_vim_key("j", false, None);
-    assert_eq!(state.workspace.tabs[0].vim_pending_operator, None);
-    assert_eq!(state.workspace.tabs[0].document.content(), "one\ntwo");
+fn dj_and_dk_delete_whole_lines_and_stop_at_the_edges() {
+    let run = |keys: &str, cursor| {
+        let mut state = make_state("one\ntwo\nthree\nfour", cursor, None);
+        vim_keys(&mut state, keys);
+        state.workspace.tabs[0].document.content().to_string()
+    };
+    assert_eq!(run("dj", 0), "three\nfour");
+    assert_eq!(run("d2j", 1), "four");
+    assert_eq!(run("2dj", 1), "four");
+    assert_eq!(run("dk", 5), "three\nfour");
+    assert_eq!(run("dk", 0), "one\ntwo\nthree\nfour");
+    assert_eq!(run("dj", 15), "one\ntwo\nthree\nfour");
+    // `j` after a pending `f` is its target, not a motion.
+    assert_eq!(run("dfe", 0), "\ntwo\nthree\nfour");
+}
+
+/// Types `keys` the way the editor does, recording for `.`; uppercase and `:~` arrive shifted.
+fn vim_keys(state: &mut AppState, keys: &str) {
+    for c in keys.chars() {
+        let (key, shift) = match c {
+            '\n' => ("enter".to_string(), false),
+            '\u{8}' => ("backspace".to_string(), false),
+            '\u{1b}' => ("escape".to_string(), false),
+            ':' => (";".to_string(), true),
+            '~' => ("`".to_string(), true),
+            '>' => (".".to_string(), true),
+            '<' => (",".to_string(), true),
+            c => (c.to_lowercase().to_string(), c.is_uppercase()),
+        };
+        let typed = c.to_string();
+        let key_char = (key.chars().count() == 1).then_some(typed.as_str());
+        if state.vim_is_recording_change() {
+            state.record_change_key(&key, shift, key_char);
+        }
+        state.handle_vim_key(&key, shift, key_char);
+    }
+}
+
+#[test]
+fn a_count_before_an_operator_applies_and_repeats() {
+    let run = |keys: &str| {
+        let mut state = make_state("a b c d e f g h\n2\n3\n4\n5\n6\n7", 0, None);
+        vim_keys(&mut state, keys);
+        state.workspace.tabs[0].document.content().to_string()
+    };
+    assert_eq!(run("3dd"), "4\n5\n6\n7");
+    assert_eq!(run("2dd."), "5\n6\n7");
+    assert_eq!(run("2dd.."), "7");
+    assert!(run("2d3w").starts_with("g h\n"));
+    assert!(run("3dw").starts_with("d e"));
+    assert!(run("d3w").starts_with("d e"));
+    assert!(run("w2d0").starts_with("b c"));
+    assert!(run("2gUU").starts_with("A B C"));
+    // An abandoned count must not leak into the next command.
+    assert_eq!(run("3d\u{1b}dd"), "2\n3\n4\n5\n6\n7");
+}
+
+#[test]
+fn visual_mode_text_objects_select_and_extend() {
+    let selected = |content: &str, cursor, keys: &str| {
+        let mut state = make_state(content, cursor, None);
+        vim_keys(&mut state, keys);
+        let (a, f) = state.workspace.tabs[0].selection.unwrap();
+        content[a.min(f)..a.max(f)].to_string()
+    };
+    assert_eq!(selected("one two three", 5, "viw"), "two");
+    assert_eq!(selected("one two three", 5, "viwiwiw"), "two three");
+    assert_eq!(selected("one (two x) y", 6, "vi("), "two x");
+    assert_eq!(selected("one (two x) y", 6, "va("), "(two x)");
+    let mut state = make_state("one two three", 5, None);
+    vim_keys(&mut state, "viwd");
+    assert_eq!(state.workspace.tabs[0].document.content(), "one  three");
+}
+
+#[test]
+fn noh_from_visual_mode_unselects_the_text() {
+    for command in ["noh", "nohl", "nohlsearch"] {
+        let mut state = make_state("one two", 0, None);
+        vim_keys(&mut state, "viw:");
+        assert_eq!(state.workspace.tabs[0].selection, Some((0, 3)));
+        vim_keys(&mut state, command);
+        vim_keys(&mut state, "\n");
+        assert_eq!(state.workspace.tabs[0].selection, None);
+        assert_eq!(state.workspace.tabs[0].vim_mode, VimMode::Normal);
+        assert_eq!(state.workspace.tabs[0].vim_command_error, None);
+    }
+}
+
+/// "ab" plain then "cd" bold on line one, "ef" underlined on line two.
+fn mixed_format_state() -> AppState {
+    let styled = |text: &str, bold, underline| Run {
+        text: text.into(),
+        bold,
+        underline,
+        ..Run::default()
+    };
+    let line = |runs| Paragraph {
+        runs,
+        ..Default::default()
+    };
+    make_state_with_paragraphs(
+        vec![
+            line(vec![styled("ab", false, false), styled("cd", true, false)]),
+            line(vec![styled("ef", false, true)]),
+        ],
+        0,
+    )
+}
+
+fn run_shapes(state: &AppState) -> Vec<(String, bool, bool)> {
+    state.workspace.tabs[0]
+        .document
+        .paragraphs()
+        .iter()
+        .flat_map(|p| &p.runs)
+        .map(|r| (r.text.clone(), r.bold, r.underline))
+        .collect()
+}
+
+#[test]
+fn vim_case_and_indent_changes_keep_mixed_formatting() {
+    let shapes = |keys: &str| {
+        let mut state = mixed_format_state();
+        vim_keys(&mut state, keys);
+        run_shapes(&state)
+    };
+    let want = |a: &str, b: &str, c: &str| {
+        vec![
+            (a.to_string(), false, false),
+            (b.to_string(), true, false),
+            (c.to_string(), false, true),
+        ]
+    };
+    assert_eq!(shapes("gUj"), want("AB", "CD", "EF"));
+    assert_eq!(shapes("gUjguj"), want("ab", "cd", "ef"));
+    assert_eq!(shapes("vG$~"), want("AB", "CD", "EF"));
+    assert_eq!(shapes(">j"), want("\tab", "cd", "\tef"));
+    assert_eq!(shapes(">j<j"), want("ab", "cd", "ef"));
+    assert_eq!(shapes("llrX"), want("ab", "Xd", "ef"));
+}
+
+#[test]
+fn replace_mode_backspace_restores_text_and_formatting() {
+    let mut state = mixed_format_state();
+    vim_keys(&mut state, "lRXYZQ"); // over b, c, d, then one appended
+    assert_eq!(state.workspace.tabs[0].document.content(), "aXYZQ\nef");
+    vim_keys(&mut state, "\u{8}\u{8}\u{8}\u{8}");
+    assert_eq!(run_shapes(&state), run_shapes(&mixed_format_state()));
+    assert_eq!(state.workspace.tabs[0].cursor, 1);
+    // Past where typing began it only moves.
+    vim_keys(&mut state, "\u{8}");
+    assert_eq!(state.workspace.tabs[0].cursor, 0);
+    assert_eq!(run_shapes(&state), run_shapes(&mixed_format_state()));
 }
 
 #[test]
@@ -8551,11 +8460,6 @@ fn test_d_backward_motion_normalizes_range_regardless_of_direction() {
 
 #[test]
 fn test_vim_pending_operator_accessor() {
-    // text_editor.rs's j/k, H/M/L, and `@` interceptions all gate on
-    // this being None — regression guard for the "dj silently moves
-    // the cursor and leaves d dangling" bug caught by the advisor
-    // (same failure class as the pending-find-trigger check this
-    // mirrors, `vim_pending_trigger()`).
     let mut state = make_state("one two", 0, None);
     assert_eq!(state.vim_pending_operator(), None);
     state.handle_vim_key("d", false, None);
@@ -8564,7 +8468,7 @@ fn test_vim_pending_operator_accessor() {
     assert_eq!(state.vim_pending_operator(), None);
 }
 
-// ── Text objects (Task F): iw/aw, is/as, ip/ap, quotes, brackets ─────────────
+// ── Text objects: iw/aw, is/as, ip/ap, quotes, brackets ─────────────
 
 #[test]
 fn test_text_object_word_inner_and_around_with_trailing_space() {
@@ -8737,7 +8641,7 @@ fn test_text_object_with_no_match_abandons_operator_cleanly() {
     assert_eq!(state.workspace.tabs[0].vim_pending_operator, None);
 }
 
-// ── >>/<</gU/gu operators (Task F) ────────────────────────────────────────────
+// ── >>/<</gU/gu operators ────────────────────────────────────────────
 
 #[test]
 fn test_gt_gt_indents_current_line() {
@@ -8766,11 +8670,7 @@ fn test_lt_lt_removes_up_to_four_leading_spaces_when_no_tab() {
 
 #[test]
 fn test_gt_ip_indents_paragraph_lines() {
-    // `>j` isn't testable here: `j` always resolves to `NeedsGpui`
-    // (same documented gap as `dj`), so a multi-line indent needs a
-    // motion/text-object `resolve_vim_motion` can actually resolve —
-    // `ip` (paragraph text object) exercises the same linewise-range
-    // path without touching that gap.
+    // `j` needs the view, so use a text object for a multi-line indent.
     let mut state = make_state("one\ntwo\n\nthree", 0, None);
     state.handle_vim_key(".", true, Some(">"));
     state.handle_vim_key("i", false, None);
@@ -8805,10 +8705,6 @@ fn test_gu_iw_lowercases_inner_word() {
 
 #[test]
 fn test_g_upper_u_is_charwise_not_linewise_unlike_indent_operators() {
-    // Distinguishes gUw (charwise, only the word changes) from an
-    // indent operator's forced-linewise rule — regression guard for
-    // the `matches!(operator, '>' | '<')` override in
-    // vim_operator_motion_range not accidentally also catching 'U'/'u'.
     let mut state = make_state("one two\nthree", 0, None);
     state.handle_vim_key("g", false, None);
     state.handle_vim_key("u", true, None);
@@ -8818,16 +8714,13 @@ fn test_g_upper_u_is_charwise_not_linewise_unlike_indent_operators() {
 }
 
 #[test]
-fn test_gu_u_doubled_form_is_not_supported_and_abandons_cleanly() {
-    // Documented scope gap: gUU/guu (doubled-key linewise form) isn't
-    // implemented — must abandon without crashing or corrupting state,
-    // not silently misfire as something else.
+fn test_doubled_g_upper_u_uppercases_the_line() {
     let mut state = make_state("one two", 0, None);
     state.handle_vim_key("g", false, None);
     state.handle_vim_key("u", true, None); // gU
-    state.handle_vim_key("u", true, None); // second U: not a supported completion
+    state.handle_vim_key("u", true, None);
     assert_eq!(state.workspace.tabs[0].vim_pending_operator, None);
-    assert_eq!(state.workspace.tabs[0].document.content(), "one two");
+    assert_eq!(state.workspace.tabs[0].document.content(), "ONE TWO");
 }
 
 #[test]
@@ -8840,7 +8733,7 @@ fn test_indent_operator_undoable() {
     assert_eq!(state.workspace.tabs[0].document.content(), "one\ntwo");
 }
 
-// ── Visual-mode operators (Task G) ────────────────────────────────────────────
+// ── Visual-mode operators ────────────────────────────────────────────
 
 #[test]
 fn test_visual_d_deletes_selection_and_returns_to_normal() {
@@ -8933,10 +8826,6 @@ fn test_visual_lt_unindents() {
 
 #[test]
 fn test_visual_line_gt_indents_all_selected_lines() {
-    // `j`/`k` need GPUI context (not resolvable here, same limitation
-    // as everywhere else in this test suite) — `w` twice extends the
-    // selection from "one\n" (0,4) to "one\ntwo\n" (0,8) instead,
-    // spanning two lines without touching that gap.
     let mut state = make_state("one\ntwo\nthree", 0, None);
     state.vim_enter_visual_line();
     state.handle_vim_key("w", false, None);
@@ -8982,9 +8871,6 @@ fn test_visual_tilde_toggles_case_of_selection() {
 
 #[test]
 fn test_apply_case_to_selection_mid_run() {
-    // The whole document is one paragraph, one run — a selection that
-    // starts and ends mid-run (not "an active selection" alone) is what
-    // the run-splitting in `apply_case_to_selection` exists for.
     let paragraphs = vec![Paragraph {
         list: None,
         runs: vec![Run {
@@ -8993,7 +8879,7 @@ fn test_apply_case_to_selection_mid_run() {
         }],
         heading: 0,
         alignment: Alignment::default(),
-        unsupported_xml: None,
+        ..Default::default()
     }];
     let mut state = make_state_with_paragraphs(paragraphs, 0);
     state.workspace.tabs[0].selection = Some((4, 7));
@@ -9015,9 +8901,6 @@ fn test_visual_o_swaps_selection_ends() {
 
 #[test]
 fn test_visual_pending_find_wins_over_operator_start() {
-    // Regression for the collision this session's own test suite
-    // caught: `f` then `d` must complete the find (target 'd'), not
-    // misfire as starting the delete operator.
     let mut state = make_state("abcdef", 0, None);
     state.vim_enter_visual();
     state.handle_vim_key("f", false, None);
@@ -9029,12 +8912,6 @@ fn test_visual_pending_find_wins_over_operator_start() {
 
 #[test]
 fn test_visual_pending_find_v_target_wins_over_exit_visual() {
-    // Bug: in Visual mode, `f` then `v` should complete the find with
-    // target 'v', not exit visual mode. The `v`-to-exit-visual logic
-    // must not run when a pending find trigger exists.
-    // Start at position 0 ('a'). vim_enter_visual moves cursor to 1 ('v')
-    // and creates selection (0, 1). Then `f` then `v` searches forward
-    // from position 1, finding the next 'v' at position 4.
     let mut state = make_state("avcbvc", 0, None);
     state.vim_enter_visual();
     state.handle_vim_key("f", false, None);
@@ -9043,7 +8920,7 @@ fn test_visual_pending_find_v_target_wins_over_exit_visual() {
     assert_eq!(state.workspace.tabs[0].vim_mode, VimMode::Visual); // still in Visual, not exited
 }
 
-// ── Zoom (found_bugs.md: Ctrl+=/Ctrl+-/Ctrl+0, rebuilt from scratch) ────
+// ── Zoom ────
 
 #[test]
 fn test_zoom_in_increases_by_step() {
@@ -9096,9 +8973,6 @@ fn test_apply_line_alignment_center_sets_current_line() {
 
 #[test]
 fn test_apply_line_alignment_left_sets_current_line() {
-    // Start centered, then switch back to left — the two buttons
-    // should behave as a mutually exclusive pair, not independent
-    // on/off toggles.
     let mut state = make_state("hello world", 0, None);
     state.apply_line_alignment(Alignment::Center);
     state.apply_line_alignment(Alignment::Left);
@@ -9117,14 +8991,14 @@ fn test_apply_line_alignment_only_affects_current_line_not_whole_document() {
             runs: vec![run_plain("first line")],
             heading: 0,
             alignment: Alignment::default(),
-            unsupported_xml: None,
+            ..Default::default()
         },
         Paragraph {
             list: None,
             runs: vec![run_plain("second line")],
             heading: 0,
             alignment: Alignment::default(),
-            unsupported_xml: None,
+            ..Default::default()
         },
     ];
     let mut state = make_state_with_paragraphs(paragraphs, 0);
@@ -9148,14 +9022,14 @@ fn test_apply_line_alignment_targets_line_under_cursor_not_first_line() {
             runs: vec![run_plain("first line")],
             heading: 0,
             alignment: Alignment::default(),
-            unsupported_xml: None,
+            ..Default::default()
         },
         Paragraph {
             list: None,
             runs: vec![run_plain("second line")],
             heading: 0,
             alignment: Alignment::default(),
-            unsupported_xml: None,
+            ..Default::default()
         },
     ];
     let cursor = "first line\n".len(); // start of "second line"
@@ -9185,20 +9059,13 @@ fn test_apply_card_style_pocket_sets_bold_size_box_and_center() {
     assert_eq!(para.heading, 1);
 }
 
-/// Bug report: card-style headings that used to render correctly in
-/// Word stopped working. Root cause: applying a card style to a line
-/// that was already a list item left `.list` set alongside the new
-/// `heading`, and `rebuild_document_xml` wrote a `<w:pStyle>` for each —
-/// two children of one non-repeatable element, which Word silently
-/// "repaired" by dropping the card style's own formatting on reopen.
-/// `apply_card_style` must clear `.list` so the paragraph can't carry
-/// both.
 #[test]
 fn test_apply_card_style_clears_a_preexisting_list_marker() {
     let mut state = make_state("hello world", 0, None);
     state.workspace.tabs[0].document.paragraphs_mut_slice()[0].list = Some(ListItem {
         kind: ListKind::BulletSolid,
         level: 0,
+        marker: None,
     });
     state.apply_card_style(CardStyleKind::Pocket);
     assert_eq!(state.workspace.tabs[0].document.paragraphs()[0].list, None);
@@ -9206,9 +9073,6 @@ fn test_apply_card_style_clears_a_preexisting_list_marker() {
 
 #[test]
 fn test_apply_card_style_pocket_on_empty_line_then_typed_text_is_boxed_and_centered() {
-    // Reported bug repro: press the Pocket style FIRST on a blank
-    // line/tab, THEN type the card's text (the natural authoring order,
-    // vs. the already-covered "type first, then style" case above).
     let mut state = make_state("", 0, None);
     state.apply_card_style(CardStyleKind::Pocket);
     for ch in "hello".chars() {
@@ -9236,11 +9100,6 @@ fn test_apply_card_style_pocket_on_empty_line_then_typed_text_is_boxed_and_cente
 
 #[test]
 fn test_clear_formatting_resets_pocket_heading_alignment_and_size() {
-    // found_bugs.md: "Clear Formatting failing to remove all
-    // formatting" — clicking Clear on a Pocket-styled line left it
-    // visually still boxed/centered/oversized, because the run-level
-    // ClearAll never reset the paragraph-level heading/alignment fields
-    // apply_card_style also sets.
     let mut state = make_state("hello world", 0, None);
     state.apply_card_style(CardStyleKind::Pocket);
     state.preferences.normal_text_size_half_points = 22; // 11pt, settings.conf's default
@@ -9261,15 +9120,6 @@ fn test_clear_formatting_resets_pocket_heading_alignment_and_size() {
 
 #[test]
 fn test_clear_formatting_via_selection_resets_pocket_heading_and_alignment() {
-    // Same bug as test_clear_formatting_resets_pocket_heading_alignment_
-    // and_size, but through the SELECTION path (clear_formatting() with
-    // tab.selection.is_some()), which routes to
-    // apply_formatting_to_selection instead of apply_formatting_to_line.
-    // That branch only ever called document_ops::apply_formatting for
-    // run-level fields (bold/size/box) and never reset the paragraph-
-    // level heading/alignment apply_card_style also sets — so clicking
-    // Clear Formatting with an ordinary, single-paragraph selection
-    // inside a Pocket-styled line left it still boxed/centered.
     let mut state = make_state("hello world", 0, None);
     state.apply_card_style(CardStyleKind::Pocket);
     state.preferences.normal_text_size_half_points = 22; // 11pt, settings.conf's default
@@ -9294,32 +9144,22 @@ fn test_clear_formatting_via_selection_resets_pocket_heading_and_alignment() {
         "box not cleared via selection path"
     );
     assert_eq!(
-        state.workspace.tabs[0].pending_format, None,
+        state.workspace.tabs[0].pending_formats,
+        [],
         "stale pending_format should be cleared via selection path too"
     );
 }
 
 #[test]
 fn test_clear_formatting_on_empty_line_clears_stale_pending_format() {
-    // Repro: Pocket (F4) on an *empty* line, then Clear Formatting
-    // (F12) on that same still-empty line, then type. The newly typed
-    // text kept getting boxed, because ClearAll wasn't in
-    // apply_formatting_to_line's pending-format-arming match — whatever
-    // card-style op (Box(true), the last of apply_card_style's
-    // Bold+FontSize+Box sequence) armed `pending_format` earlier was
-    // never cleared, so it kept force-applying to every character
-    // typed afterward (see insert_char's own doc comment: a pending
-    // format applies "to every character typed... not just this one").
-    // The existing Clear Formatting tests above don't catch this since
-    // they start from a non-empty line, where the pending-format-arming
-    // branch (gated on `is_line_empty`) never even runs.
     let mut state = make_state("", 0, None);
     state.apply_card_style(CardStyleKind::Pocket);
     let default_size = state.preferences.normal_text_size_half_points;
     state.apply_formatting_to_line(FormatOp::ClearAll { default_size });
 
     assert_eq!(
-        state.workspace.tabs[0].pending_format, None,
+        state.workspace.tabs[0].pending_formats,
+        [],
         "stale pending_format should be cleared by Clear Formatting"
     );
 
@@ -9333,10 +9173,6 @@ fn test_clear_formatting_on_empty_line_clears_stale_pending_format() {
 
 #[test]
 fn test_clear_formatting_on_empty_line_does_not_leak_box_across_newline() {
-    // Second half of the same repro: without the fix, the stale
-    // pending_format kept applying on *every* keystroke, including
-    // across an Enter — so a new paragraph created after typing on the
-    // "cleared" line still ended up boxed too.
     let mut state = make_state("", 0, None);
     state.apply_card_style(CardStyleKind::Pocket);
     let default_size = state.preferences.normal_text_size_half_points;
@@ -9359,27 +9195,11 @@ fn test_clear_formatting_on_empty_line_does_not_leak_box_across_newline() {
 
 #[test]
 fn test_pocket_on_empty_line_does_not_leave_pending_format_after_enter() {
-    // Broader repro (no Clear Formatting involved this time): Pocket
-    // (F4) an empty line, press Enter, keep typing. The new paragraph
-    // correctly lost bold/size/heading/alignment — split_paragraph_at
-    // (document_ops.rs) already reverts all of that for a
-    // heading-marked split — but still ended up boxed, because
-    // apply_card_style's internal apply_formatting_to_line(Box(true))
-    // call left `pending_format` armed indefinitely (nothing but an
-    // explicit re-toggle or Clear Formatting ever cleared it). That
-    // stale pending format then kept re-applying Box(true) to
-    // whatever got typed next — including the freshly-split,
-    // already-correctly-reset tail run — and would keep doing so on
-    // every subsequent line too.
-    //
-    // The run is already seeded directly for the very next keystroke
-    // (see apply_formatting_to_line's own `is_line_empty` seeding
-    // above), so arming `pending_format` here serves no purpose for
-    // apply_card_style and should not happen at all.
     let mut state = make_state("", 0, None);
     state.apply_card_style(CardStyleKind::Pocket);
     assert_eq!(
-        state.workspace.tabs[0].pending_format, None,
+        state.workspace.tabs[0].pending_formats,
+        [],
         "apply_card_style should not leave a sticky pending format armed"
     );
 
@@ -9387,9 +9207,6 @@ fn test_pocket_on_empty_line_does_not_leave_pending_format_after_enter() {
     state.insert_char('\n');
     state.insert_char('b');
 
-    // Paragraph 0 ("a") is legitimately still a real Pocket line — it
-    // should keep its box. Only paragraph 1 ("b", created by the
-    // Enter split) should have reverted to plain.
     let paragraphs = state.workspace.tabs[0].document.paragraphs();
     assert!(
         paragraphs[0].runs.iter().all(|r| r.box_format),
@@ -9405,14 +9222,6 @@ fn test_pocket_on_empty_line_does_not_leave_pending_format_after_enter() {
 
 #[test]
 fn test_backspace_through_pocket_line_and_trailing_newline_clears_all_formatting() {
-    // Reported bug: Pocket a line, press Enter (new empty plain line
-    // below it), then backspace repeatedly to erase the new line AND
-    // all of the pocket text. Box/center-align visibly disappeared
-    // already, but bold/font size stuck around — because nothing ever
-    // reset the surviving paragraph's `heading` (text_editor.rs applies
-    // a heading-driven bold+oversized font at the paragraph level,
-    // independent of the run's own now-cleared bold/size) once the
-    // paragraph's actual pocket-formatted text was fully deleted.
     let mut state = make_state("", 0, None);
     state.apply_card_style(CardStyleKind::Pocket);
     state.insert_char('a');
@@ -9453,10 +9262,6 @@ fn test_backspace_through_pocket_line_and_trailing_newline_clears_all_formatting
 
 #[test]
 fn test_backspace_merging_empty_line_into_pocket_line_keeps_center_alignment() {
-    // Narrower case: only ONE backspace (undoing the Enter, no pocket
-    // text deleted yet) should leave the pocket paragraph exactly as it
-    // was — still centered — not reset alignment just because a merge
-    // across paragraphs happened.
     let mut state = make_state("", 0, None);
     state.apply_card_style(CardStyleKind::Pocket);
     state.insert_char('a');
@@ -9533,10 +9338,6 @@ fn test_apply_card_style_tag_is_left_aligned_no_box_or_underline() {
 
 #[test]
 fn test_apply_card_style_pocket_block_tag_use_configured_sizes_not_hardcoded() {
-    // Regression: pocket_size/block_size/tag_size are now read from
-    // settings.conf (AppState::pocket_size_half_points etc.) rather than
-    // CardStyleKind::font_size()'s fixed table — a changed setting must
-    // actually take effect the next time the style is applied.
     let mut state = make_state("hello world", 0, None);
     state.preferences.pocket_size_half_points = 60;
     state.preferences.block_size_half_points = 40;
@@ -9581,9 +9382,6 @@ fn test_condense_selection_replaces_newlines_with_spaces() {
     let end = state.workspace.tabs[0].document.content().len();
     state.workspace.tabs[0].selection = Some((0, end));
     state.condense_selection();
-    // Reads exactly like "one two" — the zero-width space renders as
-    // nothing — but the marker is real text, which is what makes
-    // uncondense_selection able to find it.
     assert_eq!(
         state.workspace.tabs[0].document.content(),
         "one\u{200B} two"
@@ -9660,14 +9458,14 @@ fn test_condense_with_pilcrows_preserves_run_formatting() {
             }],
             heading: 0,
             alignment: Alignment::default(),
-            unsupported_xml: None,
+            ..Default::default()
         },
         Paragraph {
             list: None,
             runs: vec![run_plain("plain")],
             heading: 0,
             alignment: Alignment::default(),
-            unsupported_xml: None,
+            ..Default::default()
         },
     ];
     let mut state = make_state_with_paragraphs(paragraphs, 0);
@@ -9684,11 +9482,6 @@ fn test_condense_with_pilcrows_preserves_run_formatting() {
 
 // ── Doc Menu cleanup commands ───────────────────────────────────────────
 
-/// Marker-only removal: an Emphasis-marked run is cleared, but a run
-/// that merely happens to look the same (manually bolded plain text, or
-/// a Tag's own bold) is left alone — the exact bug the old
-/// formatting-match heuristic had, since neither case ever carried a
-/// real marker to tell them apart.
 #[test]
 fn remove_emphasis_strips_only_marked_runs() {
     let paragraphs = vec![
@@ -9702,7 +9495,7 @@ fn remove_emphasis_strips_only_marked_runs() {
             }],
             heading: 0,
             alignment: Alignment::default(),
-            unsupported_xml: None,
+            ..Default::default()
         },
         Paragraph {
             list: None,
@@ -9715,7 +9508,7 @@ fn remove_emphasis_strips_only_marked_runs() {
             }],
             heading: 0,
             alignment: Alignment::default(),
-            unsupported_xml: None,
+            ..Default::default()
         },
         tag_para("a tag"),
     ];
@@ -9752,7 +9545,7 @@ fn remove_emphasis_is_a_no_op_when_nothing_is_marked() {
         }],
         heading: 0,
         alignment: Alignment::default(),
-        unsupported_xml: None,
+        ..Default::default()
     }];
     let mut state = make_state_with_paragraphs(paragraphs, 0);
     let before = state.workspace.tabs[0].document.undo_stack.len();
@@ -9779,7 +9572,7 @@ fn remove_emphasis_respects_an_active_selection() {
             }],
             heading: 0,
             alignment: Alignment::default(),
-            unsupported_xml: None,
+            ..Default::default()
         },
         Paragraph {
             list: None,
@@ -9791,7 +9584,7 @@ fn remove_emphasis_respects_an_active_selection() {
             }],
             heading: 0,
             alignment: Alignment::default(),
-            unsupported_xml: None,
+            ..Default::default()
         },
     ];
     let mut state = make_state_with_paragraphs(paragraphs, 0);
@@ -9826,7 +9619,7 @@ fn remove_non_highlighted_underlining_skips_highlighted_runs() {
         ],
         heading: 0,
         alignment: Alignment::default(),
-        unsupported_xml: None,
+        ..Default::default()
     }];
     let mut state = make_state_with_paragraphs(paragraphs, 0);
 
@@ -9860,7 +9653,7 @@ fn remove_non_highlighted_underlining_respects_an_active_selection() {
             }],
             heading: 0,
             alignment: Alignment::default(),
-            unsupported_xml: None,
+            ..Default::default()
         },
         Paragraph {
             list: None,
@@ -9871,7 +9664,7 @@ fn remove_non_highlighted_underlining_respects_an_active_selection() {
             }],
             heading: 0,
             alignment: Alignment::default(),
-            unsupported_xml: None,
+            ..Default::default()
         },
     ];
     let mut state = make_state_with_paragraphs(paragraphs, 0);
@@ -9926,7 +9719,7 @@ fn remove_pilcrows_strips_the_marker_and_keeps_formatting() {
         }],
         heading: 0,
         alignment: Alignment::default(),
-        unsupported_xml: None,
+        ..Default::default()
     }];
     let mut state = make_state_with_paragraphs(paragraphs, 0);
 
@@ -9964,7 +9757,7 @@ fn tag_para(text: &str) -> Paragraph {
         }],
         heading: CardStyleKind::Tag.heading_level(),
         alignment: Alignment::default(),
-        unsupported_xml: None,
+        ..Default::default()
     }
 }
 
@@ -10065,7 +9858,7 @@ fn spoken_words_in_selection_counts_only_read_aloud_text() {
         ],
         heading: 0,
         alignment: Alignment::default(),
-        unsupported_xml: None,
+        ..Default::default()
     }];
     let mut state = make_state_with_paragraphs(paragraphs, 0);
     state.workspace.tabs[0].selection = Some((0, state.workspace.tabs[0].document.content().len()));
@@ -10101,7 +9894,7 @@ fn tagged_doc(cursor: usize) -> AppState {
         runs: vec![tagged("TAG"), run_plain(" body")],
         heading: 0,
         alignment: Alignment::default(),
-        unsupported_xml: None,
+        ..Default::default()
     };
     make_state_with_paragraphs(vec![para(), para()], cursor)
 }
@@ -10218,11 +10011,6 @@ fn test_condense_is_a_no_op_without_newlines() {
 
 #[test]
 fn test_condense_selection_preserves_run_formatting() {
-    // Regression: condense used to delete the selection and reinsert it
-    // as plain text (`sync_insert_str`), flattening every condensed
-    // character down to a single unformatted run and losing bold/
-    // highlight/size/etc. Each character's original formatting must
-    // survive condensing, just with '\n' swapped for ' '.
     let paragraphs = vec![
         Paragraph {
             list: None,
@@ -10233,14 +10021,14 @@ fn test_condense_selection_preserves_run_formatting() {
             }],
             heading: 0,
             alignment: Alignment::default(),
-            unsupported_xml: None,
+            ..Default::default()
         },
         Paragraph {
             list: None,
             runs: vec![run_plain("plain")],
             heading: 0,
             alignment: Alignment::default(),
-            unsupported_xml: None,
+            ..Default::default()
         },
     ];
     let mut state = make_state_with_paragraphs(paragraphs, 0);
@@ -10271,11 +10059,8 @@ fn test_shrink_text_sets_non_underlined_selection_to_small_size() {
     assert!(para.runs.iter().all(|r| r.size == 8));
 }
 
-// ── underline un-shrinks (beta feedback, Formatting bullet 1) ─────────
+// ── underline un-shrinks ──
 
-/// "When underlining a shrinked word with the F9 function, automatically
-/// reset word to the default font." Shrink marks text as unread and skips
-/// underlined runs; underlining is the other half of that convention.
 #[test]
 fn underlining_a_shrunk_run_restores_it_to_body_size() {
     let paragraphs = vec![para_plain("hello world")];
@@ -10304,9 +10089,6 @@ fn underlining_a_shrunk_run_restores_it_to_body_size() {
     );
 }
 
-/// Only text at exactly the configured small size is restored. Underlining
-/// a Cite or a Pocket must not yank it down to body size — that would make
-/// F9 quietly destructive on every card style.
 #[test]
 fn underlining_leaves_sizes_that_are_not_the_shrink_size_alone() {
     let paragraphs = vec![Paragraph {
@@ -10325,7 +10107,7 @@ fn underlining_leaves_sizes_that_are_not_the_shrink_size_alone() {
         ],
         heading: 0,
         alignment: Alignment::default(),
-        unsupported_xml: None,
+        ..Default::default()
     }];
     let mut state = make_state_with_paragraphs(paragraphs, 0);
     state.preferences.small_size_half_points = 8;
@@ -10339,9 +10121,6 @@ fn underlining_leaves_sizes_that_are_not_the_shrink_size_alone() {
     assert_eq!(runs[1].size, 22, "the shrunk run returns to body size");
 }
 
-/// Toggling underline back *off* must not also resize. The un-shrink is
-/// gated on the effective op, not the requested one, so a second F9 only
-/// removes the underline.
 #[test]
 fn un_underlining_does_not_resize() {
     let paragraphs = vec![Paragraph {
@@ -10354,7 +10133,7 @@ fn un_underlining_does_not_resize() {
         }],
         heading: 0,
         alignment: Alignment::default(),
-        unsupported_xml: None,
+        ..Default::default()
     }];
     let mut state = make_state_with_paragraphs(paragraphs, 0);
     state.preferences.small_size_half_points = 8;
@@ -10371,10 +10150,6 @@ fn un_underlining_does_not_resize() {
 
 #[test]
 fn test_shrink_text_leaves_underlined_runs_untouched() {
-    // User-clarified spec: Shrink sets non-underlined selected text to
-    // settings.conf's `small_size`, but skips underlined runs entirely
-    // (e.g. a debate card's underlined emphasis shouldn't shrink along
-    // with the rest of the tag).
     let paragraphs = vec![Paragraph {
         list: None,
         runs: vec![
@@ -10392,7 +10167,7 @@ fn test_shrink_text_leaves_underlined_runs_untouched() {
         ],
         heading: 0,
         alignment: Alignment::default(),
-        unsupported_xml: None,
+        ..Default::default()
     }];
     let mut state = make_state_with_paragraphs(paragraphs, 0);
     state.workspace.tabs[0].selection = Some((0, 10)); // whole line: "underplain"
@@ -10415,14 +10190,14 @@ fn test_apply_card_style_sets_heading_on_correct_line_when_cursor_on_second_line
             runs: vec![run_plain("first line")],
             heading: 0,
             alignment: Alignment::default(),
-            unsupported_xml: None,
+            ..Default::default()
         },
         Paragraph {
             list: None,
             runs: vec![run_plain("second line")],
             heading: 0,
             alignment: Alignment::default(),
-            unsupported_xml: None,
+            ..Default::default()
         },
     ];
     // content is "first line\nsecond line" — byte 11 is the start of "second line".
@@ -10456,47 +10231,41 @@ fn test_jump_to_line_moves_cursor_and_arms_scroll_flag() {
 
 #[test]
 fn test_apply_card_style_end_to_end_through_wikifi_export() {
-    // End-to-end: applies each card style through the same
-    // AppState::apply_card_style the ribbon/keybinds call, then feeds
-    // the result straight into wikifi_export::export_to_markdown — the
-    // whole pipeline this was silently broken for before apply_card_style
-    // set Paragraph.heading (wikify_export.rs's own test covers the
-    // export function in isolation with hand-built headings).
     let paragraphs = vec![
         Paragraph {
             list: None,
             runs: vec![run_plain("Case Title")],
             heading: 0,
             alignment: Alignment::default(),
-            unsupported_xml: None,
+            ..Default::default()
         },
         Paragraph {
             list: None,
             runs: vec![run_plain("Off-case Subtitle")],
             heading: 0,
             alignment: Alignment::default(),
-            unsupported_xml: None,
+            ..Default::default()
         },
         Paragraph {
             list: None,
             runs: vec![run_plain("Block heading")],
             heading: 0,
             alignment: Alignment::default(),
-            unsupported_xml: None,
+            ..Default::default()
         },
         Paragraph {
             list: None,
             runs: vec![run_plain("Tag text")],
             heading: 0,
             alignment: Alignment::default(),
-            unsupported_xml: None,
+            ..Default::default()
         },
         Paragraph {
             list: None,
             runs: vec![run_plain("plain body text")],
             heading: 0,
             alignment: Alignment::default(),
-            unsupported_xml: None,
+            ..Default::default()
         },
     ];
     let mut state = make_state_with_paragraphs(paragraphs, 0);
@@ -10522,34 +10291,14 @@ fn test_apply_card_style_end_to_end_through_wikifi_export() {
     );
 }
 
-// ── File explorer right-click menu (found_bugs.md) ──────────────────────
+// ── File explorer right-click menu ──────────────────────
 
-/// A fresh, unique temp directory for a filesystem-touching test —
-/// mirrors `docx_parser.rs`'s own `test_real_file_round_trip_...`
-/// pattern, with `test_name` added so parallel test threads (cargo
-/// test's default) never collide on the same directory.
-/// Beta feedback: the app degrades over a session — typing lags, scrolling
-/// stutters, saves take up to ten seconds — and a restart cures it for a
-/// while. The leading hypothesis was run fragmentation: edits split runs
-/// (`split_run_at_position`), merging fuses them back
-/// (`merge_adjacent_same_format_runs`), and any edit path that misses the
-/// merge would let run counts climb over a session while the text stays
-/// the same size. Everything that walks runs would then slow down
-/// together, and reopening the file would cure it, because parse merges
-/// adjacent identical runs.
-///
-/// This drives a real debate document through a long editing session
-/// headlessly and prints runs and save cost as it goes, so the hypothesis
-/// can be settled with numbers rather than argued about. Prints only —
-/// the assertions at the end guard the two things that would be outright
-/// bugs, not a performance target.
+/// Diagnostic: run counts and save cost over a long editing session (checks for run fragmentation).
 #[test]
 fn bench_diagnostic_editing_session_run_growth() {
     use crate::docx_parser::parse_docx;
 
-    // A real card file if one is present, so the run/formatting mix is
-    // representative; skipped rather than failed when it is not, since
-    // *.docx is gitignored and a fresh clone will not have it.
+    // A local, gitignored .docx; skipped if absent.
     let source = std::path::Path::new("SeptOct-Kankee-Jeremiah.docx");
     let Ok((paragraphs, origin)) = parse_docx(source) else {
         println!("bench_diagnostic_editing_session: {source:?} not present, skipped");
@@ -10590,9 +10339,6 @@ fn bench_diagnostic_editing_session_run_growth() {
     );
     println!("  round |    runs |   bytes | runs/KB | save ms");
 
-    // Each round is a burst of ordinary work: typing, then bolding and
-    // un-bolding a span (the split/merge cycle fragmentation would show
-    // up in), then a shrink, in the middle of the document.
     for round in 0..=6 {
         if round > 0 {
             for _ in 0..200 {
@@ -10640,16 +10386,7 @@ fn bench_diagnostic_editing_session_run_growth() {
     );
 }
 
-/// How save cost scales with document size — the other half of the
-/// "ten seconds to save" report.
-///
-/// The session bench above shows run counts are stable, so the document
-/// model is not growing. That leaves size itself: real case files run far
-/// larger than the test fixture, and debate documents are unusually
-/// run-dense (the fixture is ~24 runs per KB). If save is linear, ten
-/// seconds needs an implausibly huge file and the cost is elsewhere; if it
-/// is superlinear, an ordinary large case file explains the report on its
-/// own, with no leak involved.
+/// Diagnostic: save cost against document size.
 #[test]
 fn bench_diagnostic_save_cost_by_document_size() {
     use crate::docx_parser::parse_docx;
@@ -10704,20 +10441,7 @@ fn rss_mb() -> f64 {
         .unwrap_or(0.0)
 }
 
-/// Does memory actually grow over a session, and where does it go?
-///
-/// The two benches above rule out the document model: run counts are
-/// stable under heavy editing, and save is linear in document size
-/// (~7-10ms per 100KB), so neither fragmentation nor file size can
-/// produce a ten-second save. That leaves whole-process slowdown, which
-/// is also the only thing that explains typing, scrolling *and* saving
-/// all degrading together.
-///
-/// The undo/redo stacks are the obvious candidate. Every snapshot is a
-/// full `(content, paragraphs)` clone, `UNDO_STACK_BYTE_BUDGET` is 100MB,
-/// and both the stacks and that budget are **per tab** — so the ceiling
-/// is roughly `tabs * 200MB` (undo plus redo), which a debate researcher
-/// with several case files open can reach without doing anything unusual.
+/// Diagnostic: undo/redo memory growth per tab.
 #[test]
 fn bench_diagnostic_undo_memory_growth_per_tab() {
     use crate::docx_parser::parse_docx;
@@ -10747,10 +10471,6 @@ fn bench_diagnostic_undo_memory_growth_per_tab() {
 
     let baseline = rss_mb();
     let mut state = make_state_with_paragraphs(paragraphs, 0);
-    // What the budget *thinks* one snapshot costs, versus what it really
-    // costs in RSS below. The estimate counts string payloads only; it
-    // cannot see per-`Run` struct overhead or per-allocation overhead,
-    // and every run carries several separate `String`s.
     println!(
         "  size_of::<Run>()={} size_of::<Paragraph>()={} runs={} paras={} content={}",
         std::mem::size_of::<Run>(),
@@ -10797,9 +10517,6 @@ fn bench_diagnostic_undo_memory_growth_per_tab() {
     }
 
     let peak = rss_mb();
-    // Dropping the stacks is what a "close and reopen the app" does to
-    // this memory. If RSS falls back, the growth was undo history and
-    // nothing is leaking in the strict sense.
     state.workspace.tabs[0].document.undo_stack.clear();
     state.workspace.tabs[0].document.redo_stack.clear();
     state.workspace.tabs[0].document.undo_stack.shrink_to_fit();
@@ -10847,7 +10564,7 @@ fn document_stats_counts_total_tag_and_highlighted_words() {
         }],
         heading: 4, // Tag — CardStyleKind::heading_level
         alignment: Alignment::default(),
-        unsupported_xml: None,
+        ..Default::default()
     };
     let body = Paragraph {
         list: None,
@@ -10869,7 +10586,7 @@ fn document_stats_counts_total_tag_and_highlighted_words() {
         ],
         heading: 0,
         alignment: Alignment::default(),
-        unsupported_xml: None,
+        ..Default::default()
     };
     let state = make_state_with_paragraphs(vec![tag_para, body], 0);
     let stats = state.document_stats();
@@ -10892,7 +10609,7 @@ fn document_stats_ignores_heading_levels_that_are_not_tag() {
         }],
         heading: 1,
         alignment: Alignment::default(),
-        unsupported_xml: None,
+        ..Default::default()
     };
     let state = make_state_with_paragraphs(vec![pocket], 0);
     assert_eq!(state.document_stats().tag_words, 0);
@@ -10936,9 +10653,6 @@ fn line_spacing_is_clamped_to_a_usable_range() {
     assert_eq!(clamp_line_spacing(99.0), 3.0);
 }
 
-/// NaN survives `f32::clamp`, so without the explicit `is_finite` guard a
-/// malformed settings.conf value would propagate into every row-height
-/// calculation and lay rows out at zero height rather than failing loudly.
 #[test]
 fn line_spacing_rejects_a_non_finite_value_instead_of_propagating_it() {
     assert_eq!(clamp_line_spacing(f32::NAN), DEFAULT_LINE_SPACING);
@@ -11017,7 +10731,7 @@ fn set_line_spacing_persists_and_round_trips() {
     );
 }
 
-// ── sidebar mode toggle (beta feedback: toggle files/nav) ─────────────
+// ── sidebar mode toggle ─────────────
 
 #[test]
 fn toggle_sidebar_mode_flips_between_files_and_nav() {
@@ -11029,9 +10743,6 @@ fn toggle_sidebar_mode_flips_between_files_and_nav() {
     assert_eq!(state.sidebar_mode, SidebarMode::Files);
 }
 
-/// Asking for a sidebar view while the panel is hidden can only mean
-/// "show me that view" — silently switching a mode nobody can see would
-/// look like the key did nothing at all.
 #[test]
 fn toggle_sidebar_mode_reveals_a_hidden_sidebar() {
     let mut state = make_state("", 0, None);
@@ -11126,9 +10837,6 @@ fn find_next_backward_walks_in_reverse() {
     assert_eq!(state.workspace.tabs[0].selection, Some((0, 3)));
 }
 
-/// Replace must only act on a selection that actually *is* a match —
-/// otherwise pressing it right after opening the bar overwrites whatever
-/// text happened to be selected.
 #[test]
 fn replace_current_ignores_a_selection_that_is_not_a_match() {
     let mut state = make_state("one two", 0, None);
@@ -11206,9 +10914,6 @@ fn refresh_find_matches_counts_every_occurrence() {
 
 // ── Spellcheck ────────────────────────────────────────────────────────
 
-/// The one branch worth protecting here: `replace_spell_target` composes
-/// three existing methods, and getting the (line, col) span wrong would
-/// silently eat the wrong characters.
 #[test]
 fn test_replace_spell_target_swaps_only_the_flagged_word() {
     let mut state = make_state("hello wrold there", 0, None);
@@ -11265,9 +10970,7 @@ fn test_replace_spell_target_on_second_line() {
 
 #[test]
 fn test_add_to_user_dictionary_is_lowercased_and_deduped() {
-    // Explicit temp path — the no-arg `add_to_user_dictionary` appends to
-    // the *real* ~/.vimbatim/user_dictionary.txt, which a test must never
-    // touch.
+    // Temp path: a test must never touch the real dictionary.
     let path = std::env::temp_dir().join("vimbatim_test_user_dict.txt");
     let _ = std::fs::remove_file(&path);
 
@@ -11460,10 +11163,6 @@ fn test_disabling_the_palette_closes_an_open_one() {
     );
 }
 
-/// Every feature toggle, flipped through its `AppState` method and read
-/// back off disk. These used to flip in `settings_modal.rs` with the save
-/// alongside, so any second caller (the command palette runs all of them)
-/// flipped in memory only and lost it on restart — with nothing to fail.
 #[test]
 fn test_feature_toggles_flip_and_persist() {
     let dir = temp_test_dir("toggle_persistence");
@@ -11654,9 +11353,6 @@ fn test_rfind_list_before_keeps_scanning_past_a_rejected_hit() {
 
 #[test]
 fn test_list_matches_reproduces_the_find_next_traversal_exactly() {
-    // The count loop and the Next button are two different code paths over
-    // the same match set — if they ever disagree, the "N of M" readout
-    // counts matches Next never stops on. This pins them together.
     let content = "war and warming and peace, war again";
     let list = ["war", "warming", "peace"];
 
@@ -11678,11 +11374,7 @@ fn test_list_matches_reproduces_the_find_next_traversal_exactly() {
 
 #[test]
 fn test_list_matches_does_not_rescan_per_match() {
-    // Regression guard for the O(matches x words x len) shape: a list
-    // whose words mostly *don't* occur is the case that made every
-    // iteration scan to the end of the document. A big document here
-    // finishes instantly with the single-pass collector and crawls
-    // without it.
+    // Words that mostly don't occur are the quadratic case.
     let content = "war ".repeat(20_000);
     let mut list: Vec<String> = (0..60).map(|i| format!("absentword{i}")).collect();
     list.push("war".to_string());
@@ -11803,9 +11495,6 @@ fn test_search_word_list_text_round_trips_the_settings_box() {
 
 #[test]
 fn test_vim_find_target_char_resolves_space_from_its_key_name() {
-    // GPUI names the space key "space" — a multi-character name the
-    // generic fallback rejects. Both rename inputs (file names, tab
-    // titles) and vim's `f<space>` depend on it resolving anyway.
     assert_eq!(vim_find_target_char("space", false, None), Some(' '));
     assert_eq!(vim_find_target_char("space", false, Some(" ")), Some(' '));
     // Genuinely non-literal named keys still abandon the pending command.
@@ -11933,10 +11622,6 @@ fn test_rename_path_refuses_empty_and_existing_names() {
     assert_eq!(std::fs::read(&taken).unwrap(), b"b", "must not overwrite");
 }
 
-/// Rename changes the basename and nothing else. `dir.join(trimmed)`
-/// used to accept `../elsewhere`, and an *absolute* name discarded the
-/// parent entirely — so typing `/tmp/x` moved the file clean out of the
-/// project, from a box that only claims to rename it.
 #[test]
 fn test_rename_path_refuses_anything_that_is_not_a_bare_name() {
     let dir = temp_test_dir("rename_refuses_paths");
@@ -11968,9 +11653,6 @@ fn test_rename_path_refuses_anything_that_is_not_a_bare_name() {
     assert!(sub.join("Renamed.docx").exists());
 }
 
-/// Cut/Paste is where moving lives now: discoverable, folder-capable, and
-/// unable to drop something outside the project the way the rename box
-/// could.
 #[test]
 fn test_cut_then_paste_moves_a_file_and_repoints_its_open_tab() {
     let dir = temp_test_dir("cut_paste_moves_file");
@@ -12138,7 +11820,7 @@ fn nav_para(text: &str, heading: u8) -> Paragraph {
         }],
         heading,
         alignment: Alignment::default(),
-        unsupported_xml: None,
+        ..Default::default()
     }
 }
 
@@ -12253,8 +11935,7 @@ fn make_state_with_tabs(n: usize) -> AppState {
 
 #[test]
 fn test_move_tab_to_len_moves_it_to_the_end() {
-    // The drag-to-end bug: per-tab drop targets can only say "before tab
-    // N", so the last slot is only reachable through `to == len`.
+    // Only `to == len` reaches the last slot.
     let mut state = make_state_with_tabs(3);
     let moved_id = state.workspace.tabs[0].id;
 
@@ -12333,26 +12014,33 @@ fn test_close_tabs_to_left_closes_everything_before_the_index() {
 }
 
 #[test]
-fn test_close_tabs_skips_modified_tabs_rather_than_discarding_them() {
-    // ponytail: `pending_close` holds one confirmation at a time, so a
-    // batch close can't ask about several dirty tabs — it leaves them
-    // open instead of silently dropping unsaved work.
-    let mut state = make_state_with_tabs(4);
-    state.workspace.tabs[3].document.is_modified = true;
-    let dirty_id = state.workspace.tabs[3].id;
-    let anchor_id = state.workspace.tabs[1].id;
-
-    state.close_tabs_to_right(1);
-
-    assert_eq!(
+fn batch_close_asks_about_each_unsaved_tab_in_turn() {
+    let ids = |s: &AppState| s.workspace.tabs.iter().map(|t| t.id.0).collect::<Vec<_>>();
+    let setup = || {
+        let mut state = make_state_with_tabs(5);
+        for i in [2, 4] {
+            state.workspace.tabs[i].document.is_modified = true;
+        }
+        state.close_tabs_to_right(0);
         state
-            .workspace
-            .tabs
-            .iter()
-            .map(|t| t.id)
-            .collect::<Vec<_>>(),
-        vec![state.workspace.tabs[0].id, anchor_id, dirty_id],
-    );
+    };
+    let mut state = setup();
+    assert_eq!(ids(&state), [0, 2, 4]);
+    assert_eq!(state.ui.pending_close, Some(PendingClose::Tab(TabId(2))));
+    state.confirm_close_discard();
+    assert_eq!(ids(&state), [0, 4]);
+    assert_eq!(state.ui.pending_close, Some(PendingClose::Tab(TabId(4))));
+    state.confirm_close_discard();
+    assert_eq!(ids(&state), [0]);
+    assert_eq!(state.ui.pending_close, None);
+
+    // Cancel stops the whole batch and keeps the unsaved tabs.
+    let mut state = setup();
+    state.cancel_close();
+    assert_eq!((state.ui.pending_close, ids(&state)), (None, vec![0, 2, 4]));
+    state.request_close_tab(2);
+    state.confirm_close_discard();
+    assert_eq!((state.ui.pending_close, ids(&state)), (None, vec![0, 2]));
 }
 
 #[test]
@@ -12373,9 +12061,6 @@ fn test_close_tabs_to_right_of_the_last_tab_is_a_no_op() {
 
 // ── Document recovery ───────────────────────────────────────────────────
 
-/// Builds a state with one dirty tab plus a fake pending recovery entry
-/// pointing at real files in a temp dir, so the recovery actions have
-/// something to act on.
 fn make_state_with_recovery(tag: &str) -> (AppState, std::path::PathBuf) {
     let dir = std::env::temp_dir().join(format!("vimbatim-state-rec-{}-{tag}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -12697,11 +12382,7 @@ fn split_drag_updates_are_owned_by_workspace_state() {
     assert!(!state.end_split_drag());
 }
 
-/// Paste must cost about (document + pasted text), not their product. It
-/// used to insert one character at a time, re-finding each one's position
-/// by scanning from the top of the document, so a card pasted near the end
-/// of a long file froze the app for seconds. The bound is loose enough for
-/// a debug build on a slow machine; the quadratic version blew far past it.
+/// Guards against quadratic paste; loose bound for debug builds.
 #[test]
 fn paste_into_a_large_document_is_not_quadratic() {
     let paragraphs: Vec<Paragraph> = (0..5000)
@@ -12751,9 +12432,6 @@ fn paste_into_a_large_document_is_not_quadratic() {
     );
 }
 
-/// The editor keeps the view still across Shrink by anchoring on the caret
-/// (`caret_anchored_offset`), which only applies when the caret's position
-/// didn't change — so Shrink must leave the caret and the text alone.
 #[test]
 fn shrink_leaves_the_caret_and_text_where_they_were() {
     let text = "Tag line\nlong card text that gets shrunk\nmore text";
@@ -13621,7 +13299,6 @@ fn show_recent_messages_toggles_the_log() {
     assert!(!s.ui.show_message_log);
 }
 
-// Phase 2 review: Review Focus 1-3.
 #[test]
 fn vim_insert_converts_quotes_and_dot_repeat_copies_the_result() {
     let mut s = make_state("", 0, None);
@@ -13734,7 +13411,7 @@ fn copy_heading_section_with_a_bad_target_pushes_no_undo_step() {
     assert!(s.workspace.tabs[0].document.undo_stack.is_empty());
 }
 
-// ── Phase 4: cutting tools ──────────────────────────────────────────────
+// ── cutting tools ──
 
 #[test]
 fn cutting_target_prefers_selection_then_card() {
@@ -13956,7 +13633,7 @@ fn underline_key_applies_emphasis_when_the_preference_is_on() {
     assert!(s.workspace.tabs[0].document.paragraphs()[0].runs[0].underline);
 }
 
-// ── Phase 4: shrink and condense variants, cleanup ──────────────────────
+// ── shrink and condense variants, cleanup ──
 
 #[test]
 fn condense_demolish_merges_a_tag_into_its_body_as_today() {
@@ -14381,7 +14058,7 @@ fn applying_a_timer_profile_rewrites_the_presets() {
     assert_eq!(s.preferences().timer_profile, "HS");
 }
 
-// Phase 5 review: an empty prefix must never overwrite the source file.
+// an empty prefix must never overwrite the source file.
 #[test]
 fn copy_with_an_empty_prefix_refuses_to_overwrite_the_source() {
     let mut s = make_state_with_paragraphs(vec![tag_para("T")], 0);
@@ -14398,7 +14075,7 @@ fn share_room_folder_is_the_saved_files_folder_or_none() {
     assert_eq!(s.share_room_folder(), Some(std::path::PathBuf::from("/r")));
 }
 
-// ── File safety (Phase 6) ─────────────────────────────────────────────
+// ── File safety ──
 
 fn conflict_files(dir: &std::path::Path) -> Vec<String> {
     std::fs::read_dir(dir)
@@ -14667,7 +14344,7 @@ fn palette_sources_flattens_the_file_tree_without_reading_files() {
             path: "/b.docx".into(),
         },
     ];
-    let src = s.palette_sources("");
+    let src = s.palette_sources();
     assert_eq!(
         src.files,
         [PathBuf::from("/d/a.docx"), PathBuf::from("/b.docx")]
@@ -14699,10 +14376,10 @@ fn dropzone_insert_keeps_the_card_on_the_shelf() {
 fn clear_dropzone_empties_it_and_the_palette_list() {
     let mut s = make_state_with_paragraphs(vec![tag_para("T1")], 0);
     s.send_to_dropzone();
-    assert_eq!(s.palette_sources("").dropzone.len(), 1);
+    assert_eq!(s.palette_sources().dropzone.len(), 1);
     s.clear_dropzone();
     assert!(s.ui.dropzone.is_empty());
-    assert!(s.palette_sources("").dropzone.is_empty());
+    assert!(s.palette_sources().dropzone.is_empty());
 }
 
 #[test]
@@ -14814,23 +14491,170 @@ fn insert_from_file_with_a_missing_file_says_so() {
     assert!(!s.ui.notifications.is_empty());
 }
 
-#[test]
-fn tub_rows_are_heading_dash_file_name_and_only_built_for_the_v_prefix() {
-    let dir = fresh_dir("h4_tub");
-    let path = dir.join("Aff.docx");
+/// A closed file holding a Pocket over two Blocks, listed under the group `g`, with a blank tab.
+fn block_state(name: &str) -> (AppState, PathBuf) {
+    let dir = fresh_dir(name);
+    let path = dir.join("Condo.docx");
     let mut s = make_state("", 0, None);
-    create_new_docx(
-        &[tag_para("Econ DA"), para_plain("b")],
-        &path,
-        s.new_doc_style(),
-    )
-    .unwrap();
-    s.preferences.tub_files = path.to_string_lossy().into_owned();
-    assert!(s.palette_sources("f ").tub.is_empty());
-    let tub = s.palette_sources("v ").tub;
-    assert_eq!(tub.len(), 1);
-    assert_eq!(tub[0].0, "Econ DA \u{2014} Aff.docx");
-    assert_eq!((tub[0].1.clone(), tub[0].2), (path, 0));
+    s.settings_path = dir.join("settings.conf");
+    let heading = |text: &str, level| Paragraph {
+        heading: level,
+        ..para_plain(text)
+    };
+    let doc = [
+        heading("Theory", 1),
+        heading("Condo bad", 3),
+        para_plain("body one"),
+        heading("Condo good", 3),
+        para_plain("body two"),
+    ];
+    create_new_docx(&doc, &path, s.new_doc_style()).unwrap();
+    s.add_to_block_group("g", &dir);
+    (s, path)
+}
+
+/// What `load_blocks` does, without the background executor.
+fn read_blocks(s: &mut AppState) {
+    s.open_blocks();
+    let files = crate::blocks::find_files(&s.block_entries());
+    for path in s.blocks_found(files) {
+        let parsed = crate::docx_parser::parse_docx(&path);
+        let stamp = crate::file_safety::disk_stamp(&path);
+        s.block_file_read(&path, stamp, parsed.map(|p| p.0).map_err(|e| e.to_string()));
+    }
+}
+
+fn block_rows(s: &AppState, query: &str) -> Vec<crate::blocks::Row> {
+    let blocks = s.ui.command_palette.as_ref().unwrap().blocks.clone();
+    crate::blocks::rows(&blocks.unwrap().unwrap(), query)
+}
+
+fn pick_block(s: &mut AppState, query: &str) -> bool {
+    match block_rows(s, query).remove(0).pick {
+        crate::blocks::Pick::Insert { path, heading } => s.insert_block(&path, heading.as_ref()),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn insert_block_takes_only_that_block_and_the_next_one_follows_it() {
+    let (mut s, _) = block_state("blocks_insert");
+    read_blocks(&mut s);
+    assert!(pick_block(&mut s, "g/condo/good"));
+    assert!(pick_block(&mut s, "g/condo/bad"));
+    let content = "Condo good\nbody two\nCondo bad\nbody one";
+    assert_eq!(s.workspace.tabs[0].document.content(), content);
+    assert_eq!(s.workspace.tabs[0].cursor, content.len());
+    s.undo();
+    assert_eq!(
+        s.workspace.tabs[0].document.content(),
+        "Condo good\nbody two"
+    );
+    assert!(s.insert_block(&s.block_entries()[0].path.join("Condo.docx"), None));
+    assert!(s.workspace.tabs[0].document.content().contains("Theory\n"));
+}
+
+#[test]
+fn insert_block_finds_a_block_that_moved_and_refuses_one_that_is_gone() {
+    let (mut s, path) = block_state("blocks_moved");
+    assert!(s.insert_block(&path, Some(&(0, "Condo good".into()))));
+    assert_eq!(
+        s.workspace.tabs[0].document.content(),
+        "Condo good\nbody two"
+    );
+    assert!(!s.insert_block(&path, Some(&(1, "Renamed".into()))));
+    assert!(!s.insert_block(Path::new("/no/such.docx"), None));
+}
+
+#[test]
+fn blocks_come_from_an_open_tabs_unsaved_edits() {
+    let (mut s, path) = block_state("blocks_open");
+    let mut fresh = para_plain("Unsaved block");
+    fresh.heading = 3;
+    let t = s.push_empty_tab();
+    let i = s.tab_index(t).unwrap();
+    s.workspace.tabs[i].file_path = Some(path);
+    s.workspace.tabs[i].document.replace_paragraphs(vec![fresh]);
+    s.workspace.active_tab = 0;
+    read_blocks(&mut s);
+    assert!(pick_block(&mut s, "unsaved"));
+    assert_eq!(s.workspace.tabs[0].document.content(), "Unsaved block");
+}
+
+#[test]
+fn adding_to_a_block_group_saves_once_and_completes_names() {
+    let (mut s, path) = block_state("blocks_add");
+    s.add_to_block_group("G", path.parent().unwrap());
+    assert_eq!(s.preferences.tub_files.lines().count(), 1);
+    s.ask_block_group(path.clone());
+    s.speech_prompt_key("tab", None);
+    assert_eq!(s.ui.speech_prompt.as_deref(), Some("g"));
+    s.speech_prompt_key("enter", None);
+    assert_eq!(s.preferences.tub_files.lines().count(), 2);
+    let saved = crate::preferences::Preferences::load(&s.settings_path).unwrap();
+    assert_eq!(saved.tub_files, s.preferences.tub_files);
+    assert_eq!(s.ui.prompt_kind, crate::state::PromptKind::SpeechDoc);
+}
+
+#[test]
+fn late_results_keep_the_highlighted_block() {
+    let (mut s, path) = block_state("blocks_late");
+    let other = path.with_file_name("Aspec.docx");
+    std::fs::copy(&path, &other).unwrap();
+    s.open_blocks();
+    let files = crate::blocks::find_files(&s.block_entries());
+    let unread = s.blocks_found(files);
+    assert_eq!(unread, [other.clone(), path.clone()]);
+    let parsed = crate::docx_parser::parse_docx(&path).unwrap().0;
+    s.block_file_read(&path, None, Ok(parsed.clone()));
+    for ch in "condo good".chars() {
+        s.edit_palette_query(Some(ch));
+    }
+    let palette = s.command_palette_mut().unwrap();
+    palette.query = "condo".into();
+    palette.selected = 1;
+    let chosen = block_rows(&s, "condo").remove(1);
+    s.block_file_read(&other, None, Ok(parsed));
+    let palette = s.ui.command_palette.as_ref().unwrap();
+    assert_eq!(block_rows(&s, "condo")[palette.selected], chosen);
+}
+
+#[test]
+fn v_space_enters_insert_block_and_slash_walks_the_levels() {
+    let (mut s, _) = block_state("blocks_keys");
+    s.open_command_palette();
+    assert!(!s.edit_palette_query(Some('v')));
+    assert!(s.edit_palette_query(Some(' ')));
+    read_blocks(&mut s);
+    for ch in "g/con/".chars() {
+        s.edit_palette_query(Some(ch));
+    }
+    let query = |s: &AppState| s.ui.command_palette.as_ref().unwrap().query.clone();
+    assert_eq!(query(&s), "g/Condo/");
+    s.edit_palette_query(None);
+    assert_eq!(query(&s), "g/");
+}
+
+/// Relationship ids would point at nothing, or at the wrong thing, in another document.
+#[test]
+fn paragraphs_leaving_their_file_drop_links_and_pictures_but_keep_the_text() {
+    let mut p = para_plain("cite link");
+    p.unsupported_xml = Some(r#"<w:hyperlink r:id="rId9"/>"#.into());
+    let mut pic = Run {
+        text: "\u{FFFC}".into(),
+        ..Run::default()
+    };
+    pic.drawing = Some(crate::document::Drawing {
+        xml: "<w:drawing/>".into(),
+        embed: Some("rId4".into()),
+        cx: 1,
+        cy: 1,
+        new_media: None,
+    });
+    p.runs.push(pic);
+    let mut out = [p];
+    crate::document_ops::strip_note_refs(&mut out);
+    assert_eq!(out[0], para_plain("cite link"));
 }
 
 #[test]
@@ -14881,7 +14705,7 @@ fn superscript_command_toggles_off_on_a_second_press() {
     assert_eq!(s.workspace.tabs[0].document.paragraphs()[0].runs.len(), 1);
 }
 
-// ── Phase 9 Task 3b: insert picture ────────────────────────────────────────
+// ── insert picture ──
 
 #[test]
 fn insert_picture_is_one_undo_step_and_refuses_other_formats() {
@@ -14922,9 +14746,6 @@ fn an_undone_picture_writes_no_media() {
     std::fs::remove_file(&path).ok();
 }
 
-/// The picture sits at the cursor, its width capped to the page's text
-/// width (6.5in at 96 DPI) with the proportions kept, and each new picture
-/// gets a `docPr` id no other drawing uses.
 #[test]
 fn insert_picture_caps_width_and_numbers_pictures() {
     let mut s = make_state("ab", 1, None);
@@ -15552,7 +15373,7 @@ fn standardize_repaints_custom_hex_but_spares_the_lock_color() {
     assert_eq!(colors, ["yellow", "d9d9d9", "D9D9D9"]);
 }
 
-// ── Review fixes: recovery, autosave ───────────────────────────────────
+// ── recovery, autosave ──
 
 #[test]
 fn resume_recovery_reuses_the_tab_already_open_for_that_path() {
@@ -15642,7 +15463,7 @@ fn undo_is_autosaved() {
     assert_eq!(s.autosave_due(later).len(), 1);
 }
 
-// ── Review fixes: note references stay in their own document ───────────
+// ── note references stay in their own document ──
 
 fn note_run(id: &str) -> Run {
     Run {
@@ -15821,4 +15642,183 @@ fn read_mode_marker_lands_on_the_visible_page_not_the_old_cursor() {
         .filter(|&i| p[i].runs.iter().any(crate::round_files::is_marker))
         .collect();
     assert_eq!(marked, [4]);
+}
+
+// ── read-only table rows ────────────────────────────────────────────────
+
+/// "up", two table rows ("a\tb" and "c\td"), "down".
+fn table_state(cursor: usize) -> AppState {
+    let shell = std::sync::Arc::new(crate::document::TableShell::default());
+    let row = |text: &str| Paragraph {
+        table: Some(crate::document::TableRow {
+            table: shell.clone(),
+            xml: "<w:tr/>".into(),
+        }),
+        ..para_plain(text)
+    };
+    make_state_with_paragraphs(
+        vec![
+            para_plain("up"),
+            row("a\tb"),
+            row("c\td"),
+            para_plain("down"),
+        ],
+        cursor,
+    )
+}
+
+fn table_rows(state: &AppState) -> usize {
+    let p = state.workspace.tabs[0].document.paragraphs();
+    p.iter().filter(|p| p.table.is_some()).count()
+}
+
+#[test]
+fn editing_inside_or_joining_onto_a_table_is_refused_and_changes_nothing() {
+    let edits: Vec<(&str, usize, fn(&mut AppState))> = vec![
+        ("type", 4, |s| s.insert_char('x')),
+        ("type at row start", 3, |s| s.insert_char('x')),
+        ("enter mid row", 4, |s| s.insert_char('\n')),
+        ("paste", 4, |s| s.insert_str("x\ny")),
+        ("backspace", 4, |s| s.backspace()),
+        ("backspace after table", 11, |s| s.backspace()),
+        ("delete into table", 2, |s| s.delete_forward()),
+        ("delete word", 6, |s| s.delete_word_backward()),
+        ("partial selection", 0, |s| {
+            s.workspace.tabs[0].selection = Some((1, 5));
+            s.delete_selection();
+        }),
+        ("condense", 0, |s| {
+            s.workspace.tabs[0].selection = Some((0, 15));
+            s.condense_selection();
+        }),
+        ("linewise paste above the table", 0, |s| {
+            s.global_vim.registers.insert('"', "new\n".into());
+            vim_keys(s, "p");
+        }),
+        ("tag", 4, |s| s.apply_card_style(CardStyleKind::Tag)),
+        ("vim", 4, |s| vim_keys(s, "xJrzDRz\u{1b}dw>>~")),
+        ("substitute", 0, |s| vim_keys(s, ":%s/[abcd]\\t/z/g\n")),
+    ];
+    for (name, cursor, edit) in edits {
+        let mut state = table_state(cursor);
+        edit(&mut state);
+        let before = table_state(cursor);
+        assert_eq!(
+            state.workspace.tabs[0].document.paragraphs()[1..3],
+            before.workspace.tabs[0].document.paragraphs()[1..3],
+            "{name}"
+        );
+        assert_eq!(
+            state.workspace.tabs[0].document.content(),
+            "up\na\tb\nc\td\ndown",
+            "{name}"
+        );
+    }
+    let mut state = table_state(4);
+    state.insert_char('x');
+    state.insert_char('x');
+    let shown = state.ui.notifications.iter();
+    assert_eq!(shown.filter(|n| n.message.contains("Tables")).count(), 1);
+}
+
+#[test]
+fn whole_table_rows_can_be_deleted_and_undone() {
+    let mut state = table_state(4);
+    vim_keys(&mut state, "dd");
+    assert_eq!(state.workspace.tabs[0].document.content(), "up\nc\td\ndown");
+    assert_eq!(table_rows(&state), 1);
+    state.undo();
+    assert_eq!(table_rows(&state), 2);
+
+    state.workspace.tabs[0].selection = Some((1, 12));
+    state.delete_selection();
+    assert_eq!(state.workspace.tabs[0].document.content(), "uown");
+    assert_eq!(table_rows(&state), 0);
+
+    // The line before a table goes without touching it.
+    let mut state = table_state(0);
+    vim_keys(&mut state, "dd");
+    assert_eq!(
+        state.workspace.tabs[0].document.content(),
+        "a\tb\nc\td\ndown"
+    );
+    assert_eq!(table_rows(&state), 2);
+}
+
+#[test]
+fn enter_beside_a_table_opens_a_line_and_replace_all_skips_it() {
+    let mut state = table_state(3);
+    state.insert_char('\n');
+    state.insert_char('x');
+    assert_eq!(
+        state.workspace.tabs[0].document.content(),
+        "up\nx\na\tb\nc\td\ndown"
+    );
+    let mut state = table_state(10);
+    state.insert_char('\n');
+    state.insert_char('x');
+    assert_eq!(
+        state.workspace.tabs[0].document.content(),
+        "up\na\tb\nc\td\nx\ndown"
+    );
+    assert_eq!(table_rows(&state), 2);
+
+    let mut state = table_state(0);
+    state.open_find_bar();
+    state.ui.find_bar.as_mut().unwrap().query = "d".into();
+    assert_eq!(state.replace_all(), 1);
+    assert_eq!(
+        state.workspace.tabs[0].document.content(),
+        "up\na\tb\nc\td\nown"
+    );
+}
+
+#[test]
+fn formatting_across_a_table_skips_it_and_still_toggles() {
+    let mut state = table_state(0);
+    let bold = |s: &AppState| {
+        let p = s.workspace.tabs[0].document.paragraphs();
+        p.iter().map(|p| p.runs[0].bold).collect::<Vec<_>>()
+    };
+    state.workspace.tabs[0].selection = Some((0, 15));
+    state.apply_formatting_to_selection(FormatOp::Bold(true));
+    assert_eq!(bold(&state), [true, false, false, true]);
+    state.apply_formatting_to_selection(FormatOp::Bold(true));
+    assert_eq!(bold(&state), [false; 4]);
+}
+
+#[test]
+fn deleting_the_line_above_a_heading_leaves_the_heading_alone() {
+    let mut tag = para_plain("tag");
+    tag.heading = 4;
+    let mut state = make_state_with_paragraphs(vec![para_plain("body"), tag], 0);
+    vim_keys(&mut state, "dd");
+    let p = state.workspace.tabs[0].document.paragraphs();
+    assert_eq!((p.len(), p[0].heading), (1, 4));
+}
+
+#[test]
+fn a_comment_moves_with_cut_text_but_is_not_copied() {
+    let mut noted = para_plain("noted");
+    noted.runs[0].comments = vec!["4".into()];
+    let comments = |s: &AppState| -> Vec<String> {
+        let p = s.workspace.tabs[0].document.paragraphs();
+        let noted = p.iter().flat_map(|p| &p.runs);
+        noted
+            .filter(|r| !r.comments.is_empty())
+            .map(|r| r.text.clone())
+            .collect()
+    };
+    let mut state =
+        make_state_with_paragraphs(vec![noted.clone(), para_plain("b"), para_plain("c")], 0);
+    vim_keys(&mut state, "ddp");
+    assert_eq!(state.workspace.tabs[0].document.content(), "b\nnoted\nc");
+    assert_eq!(comments(&state), ["noted"]);
+    let mut state = make_state_with_paragraphs(vec![noted, para_plain("b")], 0);
+    vim_keys(&mut state, "yyp");
+    assert_eq!(
+        state.workspace.tabs[0].document.content(),
+        "noted\nnoted\nb"
+    );
+    assert_eq!(comments(&state), ["noted"]);
 }

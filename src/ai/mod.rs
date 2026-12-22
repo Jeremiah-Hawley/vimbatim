@@ -29,9 +29,7 @@ use std::{
     time::Duration,
 };
 
-/// Claude Code's own tools the agent gets. `Task` runs subagents, so an
-/// expensive model can hand menial work (the `/cut` skill's underlining and
-/// highlighting) to a cheaper one; they share the same Vimbatim tools.
+/// `Task` lets an expensive model hand menial work to a cheaper subagent.
 pub fn builtin_tools(s: &AiSettings) -> Vec<String> {
     let mut tools = vec!["Task".to_string()];
     if s.web_access {
@@ -94,9 +92,7 @@ pub fn compose_prompt(expanded: &str, context: Option<&str>, attach: bool) -> St
         _ => expanded.to_string(),
     }
 }
-/// Built-in `/` commands. Vimbatim runs these itself (or, for `/compact`,
-/// hands them to the CLI untouched) instead of sending them as a prompt. A
-/// skill file with the same name is shadowed.
+/// Built-in `/` commands, run by Vimbatim itself. They shadow skills of the same name.
 pub const COMMANDS: &[(&str, &str)] = &[
     ("clear", "start a new conversation"),
     (

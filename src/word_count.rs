@@ -4,14 +4,7 @@ use gpui::*;
 use crate::state::AppState;
 use crate::theme::{radius, space, Palette};
 
-/// The word-count panel: a centred dialog showing the active document's word
-/// counts and an estimated speech time, opened from the toolbar's Word Count
-/// button or the `open_stats` keybind.
-///
-/// Mounted by `MainWindow` only while `AppState.word_count_visible` is true.
-/// Counts are read live from `AppState::document_stats` on each render rather
-/// than cached — the panel is open for seconds at a time and the count is one
-/// pass over the document.
+/// Word-count and speech-time dialog, mounted while `word_count_visible`.
 pub struct WordCount {
     state: Entity<AppState>,
 }
@@ -94,9 +87,7 @@ impl Render for WordCount {
                     .shadow_lg()
                     .flex()
                     .flex_col()
-                    // Without this, a click anywhere inside the panel bubbles
-                    // to the backdrop handler above and closes it — the same
-                    // trap documented in `settings_modal.rs`.
+                    // Keep clicks inside the panel from closing it.
                     .on_mouse_down(MouseButton::Left, |_ev, _window, cx| cx.stop_propagation())
                     // ── Title bar ────────────────────────────────────────────
                     .child(

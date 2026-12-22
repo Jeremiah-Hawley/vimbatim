@@ -67,9 +67,7 @@ pub(crate) struct CaretAnchor {
     pub(crate) screen_y: f32,
 }
 
-/// Records the caret as an anchor if it's actually on screen. An off-screen
-/// caret (the user scrolled away with the wheel) isn't one: re-pinning it
-/// after the next relayout would yank the view back to it.
+/// Anchor only an on-screen caret, or relayout would yank the view back to it.
 pub(crate) fn caret_anchor_if_visible(
     tab_id: usize,
     line: usize,
@@ -89,16 +87,7 @@ pub(crate) fn caret_anchor_if_visible(
         })
 }
 
-/// The scroll offset that keeps the caret where it was on screen after the
-/// row table was rebuilt, or `None` to leave the scroll alone.
-///
-/// The scroll offset is in pixels, so any relayout that changes the height
-/// of what's *above* the caret — Shrink on the text you just read, a card
-/// style, a fold, zoom — used to slide everything below it by that much.
-/// Only applies when the caret is at the same position in the same document:
-/// when the caret itself moved (typing, Enter, a motion), that movement is
-/// the change and ordinary scroll-to-cursor handles it. Clamped to the
-/// document's scroll range.
+/// Scroll offset keeping the caret on screen after a relayout; `None` if the caret itself moved.
 pub(crate) fn caret_anchored_offset(
     prev: Option<CaretAnchor>,
     tab_id: usize,

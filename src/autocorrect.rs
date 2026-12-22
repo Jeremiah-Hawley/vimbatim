@@ -1,6 +1,4 @@
-/// Which quote to insert for a typed `'` or `"`. `prev` is the character before
-/// it, `None` at the start of a line. Opens after a line start, whitespace,
-/// `([{`, a dash, or another opening quote; closes otherwise.
+/// Curly quote for a typed `'` or `"`, given the preceding char.
 pub fn quote_for(prev: Option<char>, typed: char) -> char {
     let opens = match prev {
         None => true,
@@ -41,9 +39,7 @@ pub fn parse_autocorrect(text: &str) -> Vec<(String, String)> {
         .collect()
 }
 
-/// Applies the case the user typed to the replacement: all-caps (2+ letters)
-/// becomes uppercase, first-letter capital becomes a capitalized replacement,
-/// anything else is left as written.
+/// Carries the typed word's capitalisation (all caps or first letter) to the replacement.
 pub fn adapt_case(typed: &str, replacement: &str) -> String {
     let letters: Vec<char> = typed.chars().filter(|c| c.is_alphabetic()).collect();
     if letters.len() >= 2 && letters.iter().all(|c| c.is_uppercase()) {
@@ -82,9 +78,7 @@ pub fn is_triple_dash(before_cursor_including_typed: &str) -> bool {
     before_cursor_including_typed.ends_with("---")
 }
 
-/// Byte index of the letter to capitalize, given the paragraph text up to the
-/// cursor ending in the trigger char just typed. `None` when no capital is
-/// wanted.
+/// Byte index of the letter to capitalize after the trigger char just typed.
 pub fn capitalize_target(text_before_cursor: &str) -> Option<usize> {
     let mut chars = text_before_cursor.chars();
     chars.next_back();

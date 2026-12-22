@@ -78,9 +78,8 @@ pub fn build_args(r: &TurnRequest) -> Vec<String> {
         r.mcp_config_path.to_string_lossy().into_owned(),
     ]);
     if r.strict_mcp {
-        // Also skip ~/.claude/settings.json: its plugins, hooks and global
-        // CLAUDE.md load into every turn and every subagent, about 70% of a
-        // Haiku subagent's cost. The "inherit CLI setup" setting keeps them.
+        // User settings.json is skipped too: its plugins, hooks and CLAUDE.md load into every
+        // subagent turn and dominate its cost.
         a.extend(["--strict-mcp-config", "--setting-sources", "project,local"].map(String::from))
     }
     a.extend([

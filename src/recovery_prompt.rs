@@ -4,22 +4,7 @@ use gpui::*;
 use crate::state::AppState;
 use crate::theme::Palette;
 
-/// Launch-time "we recovered unsaved changes" prompt, shown whenever
-/// `AppState.recovery.pending_entries` is non-empty (filled by `AppState::new` from
-/// `recovery::scan_recovery_dir`).
-///
-/// Mirrors `close_confirm.rs`'s backdrop+centred-panel convention: this view
-/// is always fully constructed and `MainWindow` conditionally mounts it, so
-/// `render()` can assume the list is non-empty (the empty branch below is a
-/// defensive fallback, not an expected path).
-///
-/// Entries are shown one at a time rather than as a list: acting on one pops
-/// it and the next renders, which reuses a single panel and needs no per-row
-/// UI. See the recovery spec.
-///
-/// Deliberately has no backdrop-click-to-dismiss, unlike close_confirm:
-/// dismissing this prompt would silently strand the recovered work, and
-/// there is no "ask me later" option. The user must pick one of the three.
+/// Launch-time recovery prompt. No click-outside dismiss: that would strand the recovered work.
 pub struct RecoveryPrompt {
     state: Entity<AppState>,
 }
@@ -107,32 +92,14 @@ impl Render for RecoveryPrompt {
                                 "Save As\u{2026}",
                                 p,
                                 cx.listener(|this, _ev, window, cx| {
-                                    // The native picker is async, so the state
-                                    // layer hands the entry out and takes it
-                                    // back with a destination — a cancelled
-                                    // picker leaves the entry in place (this
-                                    // closure simply returns without ever
-                                    // calling complete_recovery_save_as, so
-                                    // recovery queue is untouched and the
-                                    // modal keeps showing the same entry).
+                                    // A cancelled picker leaves the entry queued.
                                     let Some(entry) =
                                         this.state.update(cx, |s, _| s.take_recovery_for_save_as())
                                     else {
                                         return;
                                     };
-                                    // gpui's prompt_for_new_path (unlike
-                                    // prompt_for_paths, used elsewhere for
-                                    // folder selection) wants a starting
-                                    // directory plus a suggested filename —
-                                    // reuse the app's own working directory
-                                    // rather than inventing a new default.
                                     let directory =
                                         this.state.read(cx).workspace().working_directory.clone();
-                                    // Suggest the name *with* .docx so the
-                                    // dialog shows it up front — a never-saved
-                                    // tab's title is bare ("New Tab"). The
-                                    // extension is enforced again on whatever
-                                    // comes back, in complete_recovery_save_as.
                                     let suggested = crate::state::with_docx_extension(
                                         std::path::Path::new(&entry.title),
                                     );
@@ -285,9 +252,6 @@ pub fn welcome_modal(state: Entity<AppState>, p: Palette) -> impl IntoElement {
         )
 }
 
-/// One panel button. Same shape as `close_confirm.rs`'s own helper —
-/// `on_click` is what `cx.listener(...)` produces at the call site, not the
-/// raw closure passed into it.
 fn recovery_button(
     id: &'static str,
     label: &'static str,

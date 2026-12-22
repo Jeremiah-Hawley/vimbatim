@@ -23,13 +23,7 @@ pub(crate) fn run_colors(
 }
 
 pub(crate) fn highlight_color_hex(name: &str) -> u32 {
-    /*
-     * Maps Word's highlight color names to their GPUI hex value (spec
-     * 6.2's 15-entry table, plus a fallback for anything unrecognized).
-     * Falls back to parsing `name` as a raw 6-digit hex string before
-     * giving up — the HL Color dropdown's Custom option stores colors
-     * this way since there's no name for an arbitrary RGB value.
-     */
+    // Word highlight names to RGB; also accepts raw 6-digit hex (custom colors).
     match name {
         "yellow" => 0xFFD700,
         "green" => 0x00FF00,
@@ -52,12 +46,7 @@ pub(crate) fn highlight_color_hex(name: &str) -> u32 {
 }
 
 pub(crate) fn relative_luminance(hex: u32) -> f32 {
-    /*
-     * Standard perceived-luminance weighting (ITU-R BT.709 coefficients),
-     * used to decide whether a color reads as "light" (spec: bug fix,
-     * darken highlight under light text, matching Word's dark-mode
-     * behavior).
-     */
+    // ITU-R BT.709 luminance.
     let r = ((hex >> 16) & 0xFF) as f32 / 255.0;
     let g = ((hex >> 8) & 0xFF) as f32 / 255.0;
     let b = (hex & 0xFF) as f32 / 255.0;
@@ -69,10 +58,7 @@ pub(crate) fn is_light_color(hex: u32) -> bool {
 }
 
 pub(crate) fn darken_for_light_text(hex: u32) -> u32 {
-    /*
-     * Scales each channel down uniformly (preserving hue) so a light
-     * highlight color stops washing out light-colored text on top of it.
-     */
+    // Darkens a light highlight, keeping hue, so light text stays readable.
     const SCALE: f32 = 0.4;
     let r = (((hex >> 16) & 0xFF) as f32 * SCALE) as u32;
     let g = (((hex >> 8) & 0xFF) as f32 * SCALE) as u32;

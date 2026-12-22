@@ -1,21 +1,17 @@
-// Import only the two functions under test, not `super::*` — text_editor.rs
-// has `use gpui::*;` at module scope, and gpui exports its own `test`
-// attribute macro (for async GPUI tests) that shadows std's `#[test]` and
-// sends the test-attribute expansion into infinite recursion if it's in
-// scope here.
+// Not `super::*`: gpui's `test` macro would shadow std's `#[test]`.
 use super::{
     build_visual_rows_reusing, column_for_x_in_row, display_line, document_lines,
     effective_char_font, effective_char_size_px, expand_rows_for_display, heading_font_size_px,
     hidden_wrap_rows, line_col_from_mouse_position, line_font_px, line_for_y, line_height_px,
-    line_segments, list_item_ordinal, list_marker_text, list_marker_text_for_level,
-    nearest_wrap_row_for_display_row, paints_run_box, picture_format, real_row_height_px,
-    row_cache_is_valid_for, row_edge_target_col, row_slot_px, run_is_hidden, scrollbar_fade_ms,
-    scrollbar_fade_opacity, selection_span_for_line, slot_count_for_paragraph, spell_ranges_cached,
-    sub_cursor_for_run, text_column, text_line_box_px, to_letter, to_roman, usable_wrap_width,
-    visual_row_for_line_col, visual_row_step, x_for_col_in_row, RowCache, RowEdge, SegmentStyle,
-    SpellCache, CARD_BOX_EXTRA_PX, CHAR_ADVANCE_RATIO, CURATED_SERIF_FONT, EMPHASIS_BOX_EXTRA_PX,
-    FONT_FAMILY, LINE_HEIGHT_PX, LINE_HEIGHT_RATIO, LIST_GUTTER_PX, ROW_SUBDIVISIONS,
-    SCROLLBAR_GUTTER_PX, SCROLLBAR_IDLE_OPACITY, SCROLLBAR_MIN_THUMB_PX, SERIF_CHAR_ADVANCE_RATIO,
+    line_segments, list_item_ordinal, list_marker_text, nearest_wrap_row_for_display_row,
+    paints_run_box, picture_format, real_row_height_px, row_cache_is_valid_for,
+    row_edge_target_col, row_slot_px, run_is_hidden, scrollbar_fade_ms, scrollbar_fade_opacity,
+    selection_span_for_line, slot_count_for_paragraph, spell_ranges_cached, sub_cursor_for_run,
+    text_column, text_line_box_px, to_letter, to_roman, usable_wrap_width, visual_row_for_line_col,
+    visual_row_step, x_for_col_in_row, RowCache, RowEdge, SegmentStyle, SpellCache,
+    CARD_BOX_EXTRA_PX, CHAR_ADVANCE_RATIO, CURATED_SERIF_FONT, EMPHASIS_BOX_EXTRA_PX, FONT_FAMILY,
+    LINE_HEIGHT_PX, LINE_HEIGHT_RATIO, LIST_GUTTER_PX, ROW_SUBDIVISIONS, SCROLLBAR_GUTTER_PX,
+    SCROLLBAR_IDLE_OPACITY, SCROLLBAR_MIN_THUMB_PX, SERIF_CHAR_ADVANCE_RATIO,
 };
 use crate::docx_parser::{Alignment, ListItem, ListKind, Paragraph, Run};
 use crate::editor::geometry::{
@@ -69,6 +65,7 @@ fn rendered_lines_keep_their_height_without_a_cursor() {
                     f32::INFINITY,
                     11.0,
                     &|_| Default::default(),
+                    &|_| String::new(),
                     None,
                 );
                 assert_eq!(
@@ -81,13 +78,7 @@ fn rendered_lines_keep_their_height_without_a_cursor() {
     }
 }
 
-/// The three run properties that paint a box-shaped visual (background
-/// fill or border) — and nothing else — need `render_line`'s fast path
-/// excluded, or the paint stretches to the full row width instead of
-/// hugging the text. Regression guard for whichever property is added
-/// next needing the same treatment: it has to show up here too, or the
-/// fast-path exclusion silently misses it exactly like `emphasis_boxed`
-/// originally did.
+/// Properties that paint a box must be excluded from the fast path.
 #[test]
 fn test_paints_run_box_covers_exactly_box_format_highlight_and_emphasis_boxed() {
     assert!(!paints_run_box(None));
@@ -112,15 +103,6 @@ fn test_paints_run_box_covers_exactly_box_format_highlight_and_emphasis_boxed() 
     })));
 }
 
-/// A plain body-text row: 11px text (settings.conf's `normal_text_size`)
-/// means 6.6px characters, so a click N characters in resolves to column N.
-/// The old uniform-width math divided by 8.4px and landed short.
-/// The reported bug: bumping the font size on text near the right edge let
-/// it run off the editor instead of re-wrapping. Wrapping measured every
-/// character at one fixed size, so a row wrapped for 11px text still held
-/// the same characters after they grew to 24px — and the extra width spilled
-/// past the right border. Widths now come from each character's own size,
-/// so a larger run breaks sooner.
 #[test]
 fn test_wrap_breaks_sooner_when_characters_are_larger() {
     let chars: Vec<char> = "aaaa aaaa aaaa aaaa".chars().collect();
@@ -149,13 +131,6 @@ fn test_wrap_breaks_sooner_when_characters_are_larger() {
     }
 }
 
-/// Bug report: pressing Tab while editing appeared to do nothing —
-/// no visible gap, cursor didn't move. Root cause: the bundled fonts
-/// have no glyph for U+0009, so GPUI paints a raw '\t' with zero
-/// width. `display_line` substitutes it for a space at render time
-/// only, which must be a strict one-char-for-one-char swap — anything
-/// else would desync every offset-based cursor/selection computation
-/// that indexes into the line by character position.
 #[test]
 fn test_display_line_swaps_tab_for_space_one_for_one() {
     assert_eq!(display_line("a\tb"), "a b");
@@ -172,18 +147,6 @@ fn test_display_line_swaps_tab_for_space_one_for_one() {
     ));
 }
 
-/// Bug report: a line was entirely invisible unless the cursor sat on
-/// it, and even then only the text left of the cursor painted. Root
-/// cause: a `'\r'` embedded mid-paragraph (this fixture's came from a
-/// `.docx` whose `<w:t>` held a literal CR instead of `<w:br/>`, but
-/// typing/pasting one reaches the model the same way) — GPUI's own
-/// `shape_line` only asserts against `'\n'`, so `'\r'` reached the
-/// shaper unguarded and dropped the entire fragment containing it, not
-/// just that one character. Splitting the row at the cursor happened to
-/// separate the CR-free half (paints fine) from the CR-holding half
-/// (doesn't) — hence the "left of cursor visible" symptom. Same fix and
-/// same one-for-one contract as the tab case above, just widened from
-/// `'\t'` to the whole control-character class.
 #[test]
 fn test_display_line_swaps_carriage_return_for_space_one_for_one() {
     assert_eq!(display_line("a\rb"), "a b");
@@ -260,10 +223,6 @@ fn test_column_in_row_clamps_negative_and_past_the_end() {
     );
 }
 
-/// Bug report: clicking a centered line placed the cursor to the right of
-/// the pointer by roughly the centering indent. `line_col_from_mouse_position`
-/// used to measure `local_x` from the row's raw left edge regardless of
-/// alignment, which is only correct for `Alignment::Left`.
 #[test]
 fn line_col_from_mouse_position_accounts_for_center_alignment() {
     use gpui::{point, px, size, Bounds};
@@ -274,19 +233,11 @@ fn line_col_from_mouse_position_accounts_for_center_alignment() {
     let paragraphs = vec![para];
     let rows = vec![(0usize, 0usize, 10usize)]; // one row, 10 chars
     let display_to_wrap = vec![Some(0usize)];
-    // Sized so the usable width is 200px after both the padding and the
-    // scrollbar gutter come off, keeping the arithmetic below unchanged
-    // now that text no longer wraps under the bar.
     let width = 232.0 + SCROLLBAR_GUTTER_PX;
     let content_bounds = Bounds::new(point(px(0.0), px(0.0)), size(px(width), px(100.0)));
     // avail_width = 200; text_width = 10 * (11*CHAR_ADVANCE_RATIO) = 66;
     // indent = (200 - 66) / 2 = 67.
     let indent = 67.0;
-    // Clicking exactly at the text's real (indented) left edge must land on
-    // column 0. Without accounting for alignment, this same pixel — 67px
-    // right of the row's raw edge — would resolve as if it were 67px into
-    // a row that starts flush left, landing at the row's *last* column
-    // instead (67 / 6.6 ≈ 10, clamped to row_end - row_start).
     let position = point(px(16.0 + indent), px(0.0));
     let (line, col) = line_col_from_mouse_position(
         position,
@@ -303,34 +254,17 @@ fn line_col_from_mouse_position_accounts_for_center_alignment() {
     assert_eq!((line, col), (0, 0));
 }
 
-/// Bug report: clicking near the bottom of a large file landed the
-/// cursor several lines above the pointer. Root cause, confirmed via
-/// device logging: GPUI's actual measured per-row height can differ
-/// (by a fraction of a pixel — device-pixel snapping) from
-/// `line_height_px(font_size_px) * zoom` recomputed independently, and
-/// that per-row error compounds with row index. `real_row_height_px`
-/// must prefer GPUI's own measurement once one exists.
+/// The measured row height must win over the computed one.
 #[test]
 fn real_row_height_px_prefers_gpuis_measured_height_over_the_computed_one() {
     let handle = gpui::UniformListScrollHandle::new();
     let item_count = 100usize;
-    // Before any layout has run, there's nothing measured yet — falls
-    // back to the computed value.
-    // One `uniform_list` row is a subdivision of a line, not a whole one.
     assert_eq!(
         real_row_height_px(&handle, item_count, 11.0, 1.0, 1.0),
         row_slot_px(11.0, 1.0, 1.0)
     );
 
-    // `ItemSize.item` is the *viewport's* box (`padded_bounds.size` in
-    // GPUI's own `prepaint`, confirmed against the vendored source), not
-    // one row's height — a stub that (wrongly) set `item.height` to the
-    // real row height would pass even if `real_row_height_px` read the
-    // wrong field, which is exactly the bug this test needs to catch.
-    // The real per-row height only recovers from `contents.height /
-    // item_count` (`contents.height = longest_item_size.height *
-    // item_count`), matching this reported bug's device data (measured
-    // 15.5 vs. computed ~15.71).
+    // `ItemSize.item` is the viewport; the row height is `contents.height / item_count`.
     handle.0.borrow_mut().last_item_size = Some(gpui::ItemSize {
         item: gpui::size(gpui::px(999.0), gpui::px(524.5)), // a viewport-sized box
         contents: gpui::size(gpui::px(999.0), gpui::px(15.5 * item_count as f32)),
@@ -353,10 +287,6 @@ fn test_column_in_row_tracks_zoom() {
     }
 }
 
-/// The reported regression: a line rendered at a *different* size than the
-/// body default. A Block card style sets a run-level 16pt (32 half-points),
-/// so its characters are 9.6px, not 6.6px — clicking 10 characters in must
-/// still land on column 10.
 #[test]
 fn test_column_in_row_follows_a_run_level_font_size() {
     let para = Paragraph {
@@ -390,11 +320,6 @@ fn test_column_in_row_follows_a_run_level_font_size() {
     assert!((10.0 * block_char / body_char).round() as usize > 10);
 }
 
-/// `x_for_col_in_row` is `column_for_x_in_row`'s inverse — round-tripping
-/// a column through both must return the same column, both on a plain
-/// uniform-size row and on a run-level-sized one (`visual_row_step`
-/// relies on exactly this to convert a column to pixels on one row and
-/// back to a column on another).
 #[test]
 fn test_x_for_col_in_row_round_trips_with_column_for_x_in_row() {
     for col in [0usize, 1, 5, 10] {
@@ -431,11 +356,6 @@ fn test_x_for_col_in_row_clamps_past_the_end() {
     );
 }
 
-/// Bug report: `$`/`0`/`^`/Home/End jumped to the edge of the whole
-/// wrapped paragraph instead of the current visual row. This is the
-/// pure column-resolution `move_cursor_to_row_edge` is built on —
-/// exercised directly against a *row* range that's narrower than the
-/// full line, which is exactly the wrapped-continuation-row case.
 #[test]
 fn test_row_edge_target_col_start_and_end_use_the_row_not_the_line() {
     // "hello world" wrapped into rows [0,6) ("hello ") and [6,11)
@@ -472,19 +392,9 @@ fn test_row_edge_target_col_first_non_blank_all_whitespace_row_lands_at_its_end(
     assert_eq!(row_edge_target_col(RowEdge::FirstNonBlank, &chars, 3, 7), 7);
 }
 
-/// Bug report: H/M/L landed on the wrong row whenever a card-style row
-/// sat above the viewport, from dividing raw scroll offset by a single
-/// `line_height` (assumes every row is the same height). This is the
-/// piece that translates a *display* row (uniform height, includes
-/// spacer slots an oversized row reserves) back to the nearest real
-/// content row — the same rule a mouse click landing on a spacer slot
-/// already used.
 #[test]
 fn test_nearest_wrap_row_for_display_row_walks_forward_over_spacer_slots() {
-    // `expand_rows_for_display` puts a row's spacers *before* its
-    // content, so these are: row 0's content at 0, then two spacers
-    // reserved for row 1, then row 1's content at 3. The spacers are the
-    // space row 1 paints upward into, so they belong to row 1.
+    // Spacers belong to the row after them.
     let display_to_wrap = vec![Some(0), None, None, Some(1)];
     assert_eq!(nearest_wrap_row_for_display_row(&display_to_wrap, 0), 0);
     assert_eq!(
@@ -504,9 +414,6 @@ fn test_nearest_wrap_row_for_display_row_falls_back_for_a_trailing_spacer() {
     assert_eq!(nearest_wrap_row_for_display_row(&display_to_wrap, 1), 0);
 }
 
-/// A row mixing sizes — a Cite-sized run after body text — has no single
-/// character width at all, which is why the column is walked rather than
-/// divided.
 #[test]
 fn test_column_in_row_handles_mixed_sizes_within_one_row() {
     let para = Paragraph {
@@ -598,12 +505,6 @@ fn test_effective_char_size_prefers_run_then_heading_then_body() {
     assert_eq!(effective_char_size_px(None, &[], 0, 11.0, 2.0), 22.0);
 }
 
-/// Bug report: choosing a font from the Font Family picker didn't
-/// visibly change anything. `effective_char_font` is the piece that
-/// tells wrap/click/scroll math which font a character actually paints
-/// at — it must mirror `apply_run_style`'s own rule (a renderable
-/// `run.font` wins, anything else falls back to the body font) or wrap
-/// decisions and what's on screen would disagree.
 #[test]
 fn test_effective_char_font_follows_run_font_only_when_curated() {
     let none = Paragraph {
@@ -633,11 +534,6 @@ fn test_effective_char_font_follows_run_font_only_when_curated() {
         CURATED_SERIF_FONT
     );
 
-    // A font Vimbatim can't render (e.g. a real .docx naming "Times New
-    // Roman", which has no bundled stand-in) must not be applied — falls
-    // back to the body font exactly like `apply_run_style` does. Calibri and
-    // Georgia used to be the examples here; they now render as their
-    // bundled stand-ins (`render_font_maps_word_fonts_to_their_stand_ins`).
     let uncurated = Paragraph {
         runs: vec![Run {
             text: "ab".into(),
@@ -677,10 +573,6 @@ fn test_effective_char_advance_ratio_matches_effective_char_font() {
     );
 }
 
-/// `column_for_x_in_row` must resolve a serif-font run at the serif
-/// ratio, not the monospace one — using the wrong ratio for a
-/// proportional font's run would put click-to-cursor consistently off
-/// for any document that uses the curated serif font at all.
 #[test]
 fn test_column_in_row_uses_serif_ratio_for_a_serif_run() {
     let para = Paragraph {
@@ -911,15 +803,6 @@ fn test_line_segments_misspelled_word_keeps_selection_and_cursor_styles() {
 
 // ── sub_cursor_for_run / render_line's per-run cursor split ────────────────
 
-/// Bug report: with vim mode off, the cursor appeared twice — once on
-/// each side of a character. Root cause: a row is split into per-run
-/// chunks (half-open, contiguous — one run's `end` is the next run's
-/// `start`), but the old filter treated that shared boundary column as
-/// belonging to *both* runs, so both emitted a `SegmentStyle::Cursor`
-/// segment. Reproduces the actual failure shape (two runs, cursor on
-/// their shared boundary) rather than just the predicate in isolation,
-/// so a future edit to `line_segments`'s past-end branch can't
-/// reintroduce the double-paint without this test catching it.
 #[test]
 fn test_cursor_on_run_boundary_claimed_by_exactly_one_run() {
     // Row "foobar" (len 6) split into two runs: "foo" [0,3) and "bar" [3,6),
@@ -946,9 +829,7 @@ fn test_cursor_on_run_boundary_claimed_by_exactly_one_run() {
 
 #[test]
 fn test_cursor_at_end_of_row_still_claimed_by_last_run() {
-    // Cursor past the last character of the row (col 6 of a 6-char row)
-    // must still land on the last run, to keep the existing "cursor past
-    // end of line" segment.
+    // Cursor past end of line lands on the last run.
     let row_len = 6;
     let runs = [(0usize, 3usize), (3usize, 6usize)];
     let cursor_col = Some(6);
@@ -984,11 +865,7 @@ fn test_usable_wrap_width_unlaid_out_viewport_is_unbounded() {
     assert_eq!(usable_wrap_width(-5.0), f32::MAX);
 }
 
-// ── wrap_line_into_rows ─────────────────────────────────────────────────────
-// Tests use a uniform 8.0px-per-char width function to exercise the wrap
-// algorithm itself (spacing/hard-break logic), independent of any real
-// font metrics — see the dedicated variable-width test below for the
-// narrow-vs-wide-glyph behaviour this was rewritten to fix.
+// ── wrap_line_into_rows ──
 
 #[test]
 fn test_wrap_line_into_rows_empty_line_is_one_row() {
@@ -1009,9 +886,7 @@ fn test_wrap_line_into_rows_fits_in_one_row() {
 
 #[test]
 fn test_wrap_line_into_rows_breaks_on_word_boundary() {
-    // "hello world" (11 chars) at 8px/char, budget=64px covers "hello wo"
-    // (8 chars); last space within budget is at index 5, so row 1 is
-    // [0,5)="hello", the space at 5 is consumed, row 2 starts at 6: "world".
+    // Breaks at the last space in budget and consumes it.
     let chars: Vec<char> = "hello world".chars().collect();
     assert_eq!(
         wrap_line_into_rows(&chars, 64.0, &mut |_, _| 8.0),
@@ -1053,9 +928,6 @@ fn test_wrap_line_into_rows_trailing_space_at_break_not_repeated() {
 
 #[test]
 fn test_wrap_line_into_rows_forces_progress_when_single_char_exceeds_budget() {
-    // A viewport (or a single unusually wide glyph) narrower than one
-    // character's width must still advance one character per row rather
-    // than looping forever or producing an empty row.
     let chars: Vec<char> = "ab".chars().collect();
     let rows = wrap_line_into_rows(&chars, 10.0, &mut |_, _| 100.0);
     assert_eq!(rows, vec![(0, 1), (1, 2)]);
@@ -1063,12 +935,6 @@ fn test_wrap_line_into_rows_forces_progress_when_single_char_exceeds_budget() {
 
 #[test]
 fn test_wrap_line_into_rows_narrow_chars_pack_more_per_row_than_a_uniform_estimate_would() {
-    // This is the actual bug: a uniform per-character width estimate
-    // folds lines of narrow glyphs (like '.' or '-') far earlier than
-    // their real on-screen width warrants. With a real per-char width
-    // function, 20 narrow (2px) dots should fit 10 to a row within a
-    // 20px budget — a uniform 8px/char estimate would have wrapped
-    // after only 2.
     let chars: Vec<char> = vec!['.'; 20];
     let mut width_of = |_: usize, c: char| if c == '.' { 2.0 } else { 8.0 };
     let rows = wrap_line_into_rows(&chars, 20.0, &mut width_of);
@@ -1077,17 +943,6 @@ fn test_wrap_line_into_rows_narrow_chars_pack_more_per_row_than_a_uniform_estima
 
 #[test]
 fn test_wrap_line_into_rows_stateful_width_fn_handles_repeated_non_ascii() {
-    // Regression: an earlier version of char_width_fn's per-char cache
-    // used `Fn` + `RefCell` to satisfy this function's old `&impl Fn`
-    // bound; a cache miss on any non-ASCII character (an `if let ...
-    // else { borrow_mut() }` whose immutable borrow's temporary lived
-    // across the whole if/else) panicked with "already borrowed" the
-    // first time a real .docx with non-ASCII text (smart quotes,
-    // accents) was opened. This exercises the exact shape that broke:
-    // a stateful width-lookup closure (cache populated on first sight,
-    // read back on repeats) driven across a line with repeated
-    // non-ASCII characters, through the same `&mut impl FnMut` this
-    // function now requires.
     let chars: Vec<char> = "caf\u{e9} caf\u{e9} \u{201c}word\u{201d}".chars().collect();
     let mut cache: std::collections::HashMap<char, f32> = std::collections::HashMap::new();
     let mut width_of = |_: usize, c: char| *cache.entry(c).or_insert(8.0);
@@ -1132,23 +987,14 @@ fn test_visual_row_for_line_col_within_first_row() {
 
 #[test]
 fn test_visual_row_for_line_col_hard_break_boundary_lands_on_next_row_start() {
-    // Rows are CONTIGUOUS (row 0 ends at 4, row 1 starts at 4) — a hard
-    // mid-word break, no space consumed. col 4 should be carried onto
-    // the start of row 1, matching how text editors visually continue
-    // the cursor onto the next wrapped row rather than trailing behind.
+    // Hard break: col 4 belongs to the next row.
     let rows = vec![(0, 0, 4), (0, 4, 8)];
     assert_eq!(visual_row_for_line_col(&rows, 0, 4), 1);
 }
 
 #[test]
 fn test_visual_row_for_line_col_soft_break_boundary_stays_on_current_row() {
-    // Row 0 ends at 5, but row 1 starts at 6 (not 5) — a one-character
-    // gap for the space `wrap_line_into_rows` consumed at the break.
-    // col 5 *is* that consumed space, not a position on row 1, so it
-    // must stay on row 0 (trailing the last visible character) rather
-    // than being redirected to row 1's row_start (6) — redirecting it
-    // was the original bug: row_start(6) > char_col(5) underflowed any
-    // `char_col - row_start` a caller computed downstream.
+    // Soft break: col 5 is the consumed space and stays on row 0.
     let rows = vec![(0, 0, 5), (0, 6, 11)];
     assert_eq!(visual_row_for_line_col(&rows, 0, 5), 0);
 }
@@ -1171,14 +1017,6 @@ fn test_visual_row_for_line_col_second_logical_line() {
 
 #[test]
 fn test_visual_row_step_up_into_wrapped_continuation_row() {
-    // Line 0 wraps into two rows: [0,5) and [6,11) ("hello"/"world").
-    // Line 1 is short: [0,3). Standing at the start of line 1 (row 2,
-    // col 0) and pressing Up must land on line 0's *second* row (the
-    // wrapped continuation), not jump to the very start of line 0.
-    // No paragraph data (`&[]`): every character falls back to the same
-    // uniform size, so pixel-preserving and index-preserving resolve
-    // identically here — this is exercising the row-boundary logic, not
-    // the font-size-aware column math (covered separately below).
     let rows = vec![(0, 0, 5), (0, 6, 11), (1, 0, 3)];
     assert_eq!(
         visual_row_step(&rows, 2, 0, -1, &[], 11.0, 1.0, FONT_FAMILY,),
@@ -1222,14 +1060,6 @@ fn test_visual_row_step_up_past_first_row_is_none() {
     );
 }
 
-/// The reported bug: cursor near the end of an 11pt line, pressing `k`
-/// to move up onto a larger-sized (Block-style, 16pt) row landed the
-/// cursor "half way across the screen leftward" — carrying the raw
-/// character index (18) onto the larger row put it at column 18 there
-/// too, but 16pt characters are wider, so column 18 on that row sits
-/// far past where column 18 sat on the narrower 11pt row. The fix must
-/// land at the *pixel-equivalent* column instead: 18 * 6.6px (11pt) /
-/// 9.6px (16pt) rounds to column 12, not 18.
 #[test]
 fn test_visual_row_step_lands_on_pixel_equivalent_column_across_a_font_size_change() {
     let paragraphs = vec![
@@ -1326,14 +1156,8 @@ fn test_highlight_color_hex_unknown_name_falls_back() {
     );
 }
 
-/// The 16 names `docx_parser` writes as `w:highlight` must all render as a
-/// real color here — otherwise a document Word accepts would come back
-/// grey. This is what keeps the two lists from drifting apart.
-/// `render_segment` packs the palette's selection color into RGBA as
-/// `(rgb << 8) | 0x80`. Spec 6.4 fixed the selection at #264F78 at ~50%
-/// opacity, so packing that exact value must still reproduce the literal
-/// this refactor replaced — that's what proves the theming didn't quietly
-/// change how a selection looks.
+/// The names must match `docx_parser`'s highlight list, and selection alpha packing must reproduce
+/// #264F78.
 #[test]
 fn test_selection_alpha_packing_preserves_the_original_color() {
     assert_eq!((0x264F78u32 << 8) | 0x80, 0x264F7880);
@@ -1481,19 +1305,7 @@ fn test_darken_for_light_text_result_is_no_longer_light() {
     ));
 }
 
-// ── Diagnostic: isolate the per-keystroke cost on a large loaded document ──
-//
-// Reproduces the "editing a loaded .docx is slower than a blank tab"
-// report on a single ~15k-char paragraph (the realistic worst case: a
-// debate card is one giant paragraph). Times three independent things
-// that all run on every keystroke of a real edit, with GPUI's own
-// (expensive, locked, hashed) `layout_width` deliberately excluded from
-// (3) via a synthetic width closure — so this isolates the mutation
-// path (1), the undo-snapshot clone (2), and the wrap algorithm's own
-// cost (3) from the one thing this sandbox can't measure (real font
-// shaping, which needs a live GPUI `App`). Run with
-// `cargo test bench_diagnostic -- --nocapture` to see the printed
-// numbers; not a pass/fail regression test.
+// Diagnostic timings, not a pass/fail benchmark: `cargo test bench_diagnostic -- --nocapture`.
 #[test]
 fn bench_diagnostic_large_document_per_keystroke_costs() {
     let big_text: String = "the quick brown fox jumps over the lazy dog ".repeat(340); // ~15,300 chars, one giant paragraph
@@ -1508,28 +1320,16 @@ fn bench_diagnostic_large_document_per_keystroke_costs() {
     }
     let insert_100_elapsed = t0.elapsed();
 
-    // (2) One paragraphs.clone(), the same clone push_undo_snapshot and
-    //     TextEditor::render() both pay on every non-coalesced keystroke
-    //     and every frame respectively.
     let t1 = Instant::now();
     let _cloned = state.workspace().tabs[0].document.paragraphs().to_vec();
     let clone_elapsed = t1.elapsed();
 
-    // (3) build_visual_rows over the full document with a synthetic,
-    //     branch-free width closure — isolates the wrap algorithm's own
-    //     cost from real font-shaping cost (which this headless sandbox
-    //     cannot measure without a live GPUI App).
     let lines = document_lines(&state.workspace().tabs[0].document.content());
     let mut synthetic_width_of = |_: usize, _: usize, c: char| if c == ' ' { 4.0 } else { 8.4 };
     let t2 = Instant::now();
     let _rows = build_visual_rows(&lines, usable_wrap_width(800.0), &mut synthetic_width_of);
     let wrap_elapsed = t2.elapsed();
 
-    // How many times a wrap pass over this document calls the real,
-    // expensive text_system.layout_width path before vs. after the
-    // per-call cache added to char_width_fn: before, once per character
-    // occurrence; after, once per *unique* character (the cache's own
-    // hit path never reaches layout_width again for a repeat).
     let occurrences = big_text.chars().count();
     let unique: std::collections::HashSet<char> = big_text.chars().collect();
 
@@ -1547,31 +1347,12 @@ fn bench_diagnostic_large_document_per_keystroke_costs() {
         occurrences as f64 / unique.len() as f64,
     );
 
-    // Sanity bound only (catches an accidental infinite loop / O(n^3)
-    // blowup) — not the diagnostic signal itself, which is the printed
-    // numbers above.
     assert!(insert_100_elapsed.as_secs() < 5);
 }
 
 #[test]
 fn bench_diagnostic_row_cache_hit_vs_miss_on_large_heavily_formatted_document() {
-    // Unlike the bench above (one giant single-run paragraph), this
-    // builds a document shaped like a real heavily-formatted case file:
-    // many paragraphs, each with several runs (mixed bold/italic/
-    // highlight spans within the same line, the way Bold+Highlight+Cite
-    // formatting actually looks) — the shape performance_plan.md flagged
-    // as multiplying render cost on top of raw document length, since
-    // more runs per line means more span-clipping/element work per row.
-    //
-    // Measures what `RowCache` (uniform_list_plan.md Part 1, now wired
-    // into `render()`) actually buys: a cache MISS pays the full
-    // clone-and-rewrap cost `render()` used to pay on *every* frame; a
-    // cache HIT is just `Rc::clone`ing the same 5 fields. Deliberately
-    // doesn't vary scroll position (top vs. deep in the document) the
-    // way the plan originally sketched — under the caching built so far,
-    // the whole document is wrapped either way regardless of scroll
-    // offset; a scroll-position-dependent cost only appears once
-    // uniform_list (Part 2 / step 4) limits work to the visible range.
+    // Many-run document: compares a RowCache miss with a hit.
     let paragraph_count = 500;
     let runs_per_paragraph = 6;
     let mut paragraphs = Vec::with_capacity(paragraph_count);
@@ -1597,7 +1378,7 @@ fn bench_diagnostic_row_cache_hit_vs_miss_on_large_heavily_formatted_document() 
             runs,
             heading: 0,
             alignment: Alignment::default(),
-            unsupported_xml: None,
+            ..Default::default()
         });
     }
     let content: String = paragraphs
@@ -1646,16 +1427,13 @@ fn bench_diagnostic_row_cache_hit_vs_miss_on_large_heavily_formatted_document() 
         miss_elapsed.as_nanos() as f64 / (hit_elapsed.as_nanos().max(1) as f64),
     );
 
-    // The actual diagnostic signal is the printed numbers above; this is
-    // just a sanity bound confirming the cache is doing its job at all,
-    // not a specific performance target.
     assert!(
         hit_elapsed < miss_elapsed,
         "a cache hit must be cheaper than a full rebuild"
     );
 }
 
-// ── row_cache_is_valid (uniform_list_plan.md Part 1) ─────────────────────
+// ── row_cache_is_valid ─────────────────────
 
 fn test_row_cache(tab_id: usize, content_version: u64, viewport_width: f32, zoom: f32) -> RowCache {
     RowCache {
@@ -1731,7 +1509,7 @@ fn para_plain(text: &str) -> Paragraph {
         runs: vec![run_plain(text)],
         heading: 0,
         alignment: Alignment::default(),
-        unsupported_xml: None,
+        ..Default::default()
     }
 }
 
@@ -1759,7 +1537,7 @@ fn card_para(text: &str, heading: u8) -> Paragraph {
         runs: vec![run_plain(text)],
         heading,
         alignment: Alignment::default(),
-        unsupported_xml: None,
+        ..Default::default()
     }
 }
 
@@ -1798,7 +1576,7 @@ fn test_fold_hides_body_rows_that_invisibility_would_keep() {
         runs: vec![hl_run("highlighted body")],
         heading: 0,
         alignment: Alignment::default(),
-        unsupported_xml: None,
+        ..Default::default()
     }];
     let rows = vec![(0usize, 0usize, 16usize)];
 
@@ -1823,7 +1601,7 @@ fn test_hidden_wrap_rows_marks_only_fully_hidden_rows() {
             runs: vec![run_plain("plain "), hl_run("read this")],
             heading: 0,
             alignment: Alignment::default(),
-            unsupported_xml: None,
+            ..Default::default()
         },
         // 1: body text with nothing marked — goes.
         para_plain("unread body text"),
@@ -1833,7 +1611,7 @@ fn test_hidden_wrap_rows_marks_only_fully_hidden_rows() {
             runs: vec![run_plain("a tag")],
             heading: 4,
             alignment: Alignment::default(),
-            unsupported_xml: None,
+            ..Default::default()
         },
     ];
     let rows = vec![(0usize, 0usize, 15usize), (1, 0, 16), (2, 0, 5)];
@@ -1857,7 +1635,7 @@ fn test_hidden_wrap_rows_judges_each_wrapped_row_separately() {
         runs: vec![run_plain("aaaaa"), hl_run("bbbbb")],
         heading: 0,
         alignment: Alignment::default(),
-        unsupported_xml: None,
+        ..Default::default()
     }];
     // Row 0 covers only the plain run, row 1 only the highlighted one.
     let rows = vec![(0usize, 0usize, 5usize), (0, 5, 10)];
@@ -1882,9 +1660,6 @@ fn test_hidden_rows_get_no_display_slot() {
         f32::INFINITY,
     );
 
-    // The middle row is gone from the paint list entirely — that is the
-    // vertical gap closing. Each surviving row occupies ROW_SUBDIVISIONS
-    // slots (blanks first, content last).
     let n = ROW_SUBDIVISIONS;
     assert_eq!(display_to_wrap.len(), 2 * n);
     assert_eq!(
@@ -1956,10 +1731,6 @@ fn test_spell_cache_keyed_on_line_text_not_position() {
     assert!(cache.borrow().entries.contains_key("hello wrold"));
 }
 
-/// The staleness path: adding a word to the user dictionary has to drop
-/// cached entries, or already-checked lines keep squiggling a word the
-/// user just accepted. The cache key is the line's text, which a
-/// dictionary edit doesn't change, so nothing else would catch this.
 #[test]
 fn test_spell_cache_invalidated_by_user_dictionary_growth() {
     let cache = Rc::new(RefCell::new(SpellCache::default()));
@@ -1986,9 +1757,6 @@ fn test_row_cache_is_valid_when_everything_matches() {
 
 #[test]
 fn test_row_cache_is_valid_false_when_tab_id_differs() {
-    // A different tab could coincidentally share the same
-    // content_version/width/zoom — tab_id must be checked, or a tab
-    // switch could serve another tab's stale wrapped rows.
     let cache = test_row_cache(1, 5, 800.0, 1.0);
     assert!(!row_cache_is_valid_for(
         &cache, 2, 5, 800.0, 1.0, 1.0, false, false, 0
@@ -2003,9 +1771,6 @@ fn test_row_cache_is_valid_false_when_content_version_differs() {
     ));
 }
 
-/// The divider-drag freeze fix: a width change normally invalidates, but
-/// while dragging the stale tables are reused rather than paying a
-/// full-document re-wrap per pane per mouse-move.
 #[test]
 fn test_row_cache_survives_a_width_change_while_the_divider_is_dragging() {
     let cache = test_row_cache(1, 5, 800.0, 1.0);
@@ -2055,7 +1820,7 @@ fn test_row_cache_is_valid_false_when_zoom_differs() {
 }
 
 // ── slot_count_for_paragraph / expand_rows_for_display ────────────────────
-// (card-style row-overlap fix — handoff.md)
+// card-style row overlap
 
 fn plain_paragraph() -> Paragraph {
     Paragraph {
@@ -2063,7 +1828,7 @@ fn plain_paragraph() -> Paragraph {
         runs: vec![Run::default()],
         heading: 0,
         alignment: Alignment::default(),
-        unsupported_xml: None,
+        ..Default::default()
     }
 }
 
@@ -2080,16 +1845,10 @@ fn pocket_paragraph() -> Paragraph {
         }],
         heading: 1,
         alignment: Alignment::default(),
-        unsupported_xml: None,
+        ..Default::default()
     }
 }
 
-/// The actual bug fix: settings.conf's real 11pt default
-/// (`normal_text_size_half_points: 22` — `AppState::new`'s own default)
-/// must produce a *shorter* row than the old fixed 20px, not the same
-/// one — 20px was calibrated for a stale 14px reference that predates
-/// the configurable default-size setting, which is why 11pt body text
-/// read as "far too much space between lines."
 #[test]
 fn test_line_height_tracks_normal_size_not_the_stale_14px_reference() {
     let default_normal_size_px = 22.0 / 2.0; // AppState::new's normal_text_size_half_points
@@ -2100,9 +1859,7 @@ fn test_line_height_tracks_normal_size_not_the_stale_14px_reference() {
     assert!(line_height_px(default_normal_size_px, 1.0) < line_height_px(18.0, 1.0));
 }
 
-// `normal_size_px: 14.0` in these tests matches the pre-fix hardcoded
-// `FONT_SIZE_PX` reference these numeric expectations were tuned
-// against — see `line_height_px`/`LINE_HEIGHT_RATIO`.
+// `normal_size_px: 14.0` matches `FONT_SIZE_PX`.
 #[test]
 fn test_slot_count_plain_paragraph_is_one_slot() {
     assert_eq!(
@@ -2143,11 +1900,6 @@ fn test_slot_count_scales_with_zoom() {
 
 #[test]
 fn test_slot_count_tag_needs_only_one_slot() {
-    // Mirrors AppState::apply_card_style(CardStyleKind::Tag): bold +
-    // FontSize(26 half-points = 13px), heading level 4. Unconditional
-    // now (`para.heading == 4` short-circuits before the size math runs)
-    // — see the function's own doc comment for why, confirmed against a
-    // real Verbatim reference file.
     let para = Paragraph {
         list: None,
         runs: vec![Run {
@@ -2157,7 +1909,7 @@ fn test_slot_count_tag_needs_only_one_slot() {
         }],
         heading: 4,
         alignment: Alignment::default(),
-        unsupported_xml: None,
+        ..Default::default()
     };
     assert_eq!(
         slot_count_for_paragraph(Some(&para), 1.0, 14.0, 1.0),
@@ -2165,16 +1917,7 @@ fn test_slot_count_tag_needs_only_one_slot() {
     );
 }
 
-/// Bug report: "Tags and Cites increase line spacing in vimbatim far
-/// more than they do in word". This is the case that actually exercised
-/// the bug — every other slot-count test here uses `normal_size_px:
-/// 14.0` (this file's stale `FONT_SIZE_PX` reference, at which 14.0 *
-/// `LINE_HEIGHT_RATIO` == `LINE_HEIGHT_PX` exactly), which coincidentally
-/// never crosses the old ceiling threshold for a 13px Tag/Cite run and
-/// masked this. The app's *real* default is 11px (22 half-points) —
-/// before the fix, 13/11 = 1.18x rounded up to 2 slots here; Word's own
-/// reference file shows Tag/Cite need no reserved room at all at their
-/// real relative size.
+/// Use the real 11px default: at 14px the rounding hides the problem.
 #[test]
 fn test_slot_count_tag_needs_only_one_slot_at_the_real_default_normal_size() {
     let para = Paragraph {
@@ -2186,7 +1929,7 @@ fn test_slot_count_tag_needs_only_one_slot_at_the_real_default_normal_size() {
         }],
         heading: 4,
         alignment: Alignment::default(),
-        unsupported_xml: None,
+        ..Default::default()
     };
     assert_eq!(
         slot_count_for_paragraph(Some(&para), 1.0, 11.0, 1.0),
@@ -2196,11 +1939,6 @@ fn test_slot_count_tag_needs_only_one_slot_at_the_real_default_normal_size() {
 
 #[test]
 fn test_slot_count_cite_needs_only_one_slot_at_the_real_default_normal_size() {
-    // Mirrors AppState::apply_cite_style: bold + FontSize(26 half-points
-    // = 13px) + Style(Cite) on a selection — no `heading` set at all
-    // (Cite is inline, not a whole-line card style), so this exercises
-    // the `r.style != Some(CardStyle::Cite)` run filter specifically,
-    // not the heading==4 short-circuit Tag uses.
     let para = Paragraph {
         list: None,
         runs: vec![Run {
@@ -2211,7 +1949,7 @@ fn test_slot_count_cite_needs_only_one_slot_at_the_real_default_normal_size() {
         }],
         heading: 0,
         alignment: Alignment::default(),
-        unsupported_xml: None,
+        ..Default::default()
     };
     assert_eq!(
         slot_count_for_paragraph(Some(&para), 1.0, 11.0, 1.0),
@@ -2221,15 +1959,12 @@ fn test_slot_count_cite_needs_only_one_slot_at_the_real_default_normal_size() {
 
 #[test]
 fn test_slot_count_heading_without_box_still_oversized() {
-    // heading_font_size_px(1, 1.0) == 24px, no box — 24 * 20/14 == 34.3px
-    // against a 20px line, so it still needs more than one line's worth
-    // of slots (and less than two full lines').
     let para = Paragraph {
         list: None,
         runs: vec![Run::default()],
         heading: 1,
         alignment: Alignment::default(),
-        unsupported_xml: None,
+        ..Default::default()
     };
     let slots = slot_count_for_paragraph(Some(&para), 1.0, 14.0, 1.0);
     assert!(
@@ -2240,10 +1975,6 @@ fn test_slot_count_heading_without_box_still_oversized() {
 
 #[test]
 fn test_slot_count_emphasis_boxed_alone_does_not_reserve_extra_slots() {
-    // A plain-size emphasis box now reserves `EMPHASIS_BOX_EXTRA_PX` of
-    // clearance so the ring cannot touch the one on the line above — but
-    // that is a fraction of a line, never a whole extra line the way the
-    // old whole-line quantum forced.
     let para = Paragraph {
         list: None,
         runs: vec![
@@ -2258,7 +1989,7 @@ fn test_slot_count_emphasis_boxed_alone_does_not_reserve_extra_slots() {
         ],
         heading: 0,
         alignment: Alignment::default(),
-        unsupported_xml: None,
+        ..Default::default()
     };
     let slots = slot_count_for_paragraph(Some(&para), 1.0, 11.0, 1.0);
     assert!(
@@ -2271,15 +2002,6 @@ fn test_slot_count_emphasis_boxed_alone_does_not_reserve_extra_slots() {
     );
 }
 
-/// Bug report: applying Emphasis to one word increased the line spacing
-/// of the entire paragraph. Root cause: unlike a card style (which sizes
-/// every run on the line), `apply_emphasis_style`'s optional size bump
-/// (`emphasis_change_size`) only touches the selected word, but this
-/// function's max-run-size scan didn't know that and reserved a spacer
-/// row for the whole paragraph over it. Real defaults:
-/// `normal_text_size_half_points == 22` (11px), `emphasis_size_half_points
-/// == 24` (12px) — mirrors one emphasized run in an otherwise-normal
-/// paragraph.
 #[test]
 fn test_slot_count_emphasis_size_bump_does_not_inflate_paragraph_slots() {
     let para = Paragraph {
@@ -2296,14 +2018,8 @@ fn test_slot_count_emphasis_size_bump_does_not_inflate_paragraph_slots() {
         ],
         heading: 0,
         alignment: Alignment::default(),
-        unsupported_xml: None,
+        ..Default::default()
     };
-    // The original report was that this cost the paragraph a *whole* extra
-    // line, which was true while a line was the smallest unit of
-    // reservation. The emphasis run is no longer excluded from the
-    // measurement — excluding it is what let its box overlap the line
-    // above — so it now costs the fraction of a line it actually needs,
-    // which is what the report was really objecting to.
     let plain = slot_count_for_paragraph(Some(&plain_paragraph()), 1.0, 11.0, 1.0);
     let slots = slot_count_for_paragraph(Some(&para), 1.0, 11.0, 1.0);
     assert!(
@@ -2389,10 +2105,6 @@ fn test_expand_rows_for_display_inserts_spacers_before_oversized_row() {
         f32::INFINITY,
     );
 
-    // Row 0 (Pocket) occupies `slots` display rows: blanks first, so the
-    // box's real overflow direction (upward, out of a bottom-aligned
-    // row) has somewhere empty to land, then the content itself. Row 1
-    // (plain) follows with its own `plain` slots.
     let mut expected = std::iter::repeat_n(None, slots - 1).collect::<Vec<_>>();
     expected.push(Some(0));
     expected.extend(std::iter::repeat_n(None, plain - 1));
@@ -2418,10 +2130,6 @@ fn line_spacing_scales_row_height_and_one_is_the_old_behaviour() {
     assert!(line_height_px(11.0, 0.8) < line_height_px(11.0, 1.0));
 }
 
-/// Spacing has to reach the slot reservation too, not just the row's
-/// `.h()` — otherwise tightening the spacing shrinks every row while
-/// `slot_count_for_paragraph` keeps reserving against the old height and
-/// card-style lines start overlapping again.
 #[test]
 fn tighter_line_spacing_reserves_more_slots_for_an_oversized_line() {
     let single = slot_count_for_paragraph(Some(&pocket_paragraph()), 1.0, 11.0, 1.0);
@@ -2437,10 +2145,6 @@ fn tighter_line_spacing_reserves_more_slots_for_an_oversized_line() {
     );
 }
 
-/// Spacing changes `display_to_wrap`, so it must be part of the row
-/// cache's key — same reason `zoom` is. Without this the editor keeps
-/// painting the previous spacing's row table until something else
-/// (a keystroke, a resize) happens to invalidate it.
 #[test]
 fn row_cache_invalidates_when_line_spacing_changes() {
     let cache = test_row_cache(1, 5, 800.0, 1.0);
@@ -2454,9 +2158,7 @@ fn row_cache_invalidates_when_line_spacing_changes() {
 
 // ── document scrollbar ──────────────────────────────────────────────────
 
-/// The thumb has to span the track exactly: flush at the top when the
-/// document is at the top, flush at the bottom when fully scrolled.
-/// Anything else and the bar lies about where you are.
+/// The thumb must span the track exactly.
 #[test]
 fn scrollbar_thumb_spans_the_whole_track() {
     let (viewport, content) = (400.0f32, 2000.0f32);
@@ -2533,9 +2235,7 @@ fn scrollbar_thumb_is_clamped_at_both_ends() {
     );
 }
 
-/// Guards the degenerate frames: an unmeasured viewport, and a document
-/// that exactly fills the screen. Neither may divide by zero or produce
-/// a NaN that would lay out as a zero-height thumb.
+/// No divide-by-zero or NaN on degenerate frames.
 #[test]
 fn scrollbar_geometry_survives_a_document_that_fits_on_screen() {
     let exact =
@@ -2544,9 +2244,6 @@ fn scrollbar_geometry_survives_a_document_that_fits_on_screen() {
     assert!(exact.thumb_h.is_finite() && exact.travel.is_finite());
 }
 
-/// Bug report: the scrollbar "covers text". Wrapping has to stop short of
-/// the bar, and because `usable_wrap_width` also feeds click hit-testing,
-/// reserving it in that one place is what keeps the two in agreement.
 #[test]
 fn wrap_width_reserves_a_gutter_for_the_scrollbar() {
     let laid_out = usable_wrap_width(500.0);
@@ -2581,15 +2278,7 @@ fn scrollbar_fade_holds_then_fades() {
 
 // ── painted line box vs reserved row pitch ──────────────────────────────
 
-/// The invariant the highlight-overlap bug broke: whatever GPUI paints a
-/// line into must fit inside the space this file reserved for that line.
-///
-/// GPUI's default line height is `phi()` (1.618034), this file reserves at
-/// `LINE_HEIGHT_RATIO` (1.428571), and nothing bridged the two — so a
-/// highlight's background rectangle, which fills the whole line box, spilled
-/// into the line above. `Highlight_Cover.docx` is two plain default-size
-/// lines with one highlighted run each, which is why no font-size or
-/// emphasis fix could have addressed it.
+/// The painted line box must fit the reserved row, or highlights cover the line above.
 #[test]
 fn painted_line_box_never_exceeds_the_row_pitch_reserved_for_it() {
     for &font_px in &[8.0f32, 9.0, 11.0, 12.0, 14.0, 16.0, 24.0, 26.0] {
@@ -2608,11 +2297,7 @@ fn painted_line_box_never_exceeds_the_row_pitch_reserved_for_it() {
     }
 }
 
-/// The same invariant against whole paragraphs rather than bare sizes:
-/// for every shape the editor renders, the box GPUI paints the line into
-/// must fit inside the vertical space reserved for that line. This is
-/// what stops one line's highlight rectangle reaching into the line
-/// above, whatever the line contains.
+/// Same, for whole paragraphs of every shape.
 #[test]
 fn every_paragraph_shape_paints_inside_its_reserved_row() {
     let highlighted = |size: u16| Paragraph {
@@ -2628,7 +2313,7 @@ fn every_paragraph_shape_paints_inside_its_reserved_row() {
         ],
         heading: 0,
         alignment: Alignment::default(),
-        unsupported_xml: None,
+        ..Default::default()
     };
 
     let cases: Vec<(&str, Paragraph)> = vec![
@@ -2651,7 +2336,7 @@ fn every_paragraph_shape_paints_inside_its_reserved_row() {
                 ],
                 heading: 0,
                 alignment: Alignment::default(),
-                unsupported_xml: None,
+                ..Default::default()
             },
         ),
         ("pocket", pocket_paragraph()),
@@ -2666,7 +2351,7 @@ fn every_paragraph_shape_paints_inside_its_reserved_row() {
                 }],
                 heading: 4,
                 alignment: Alignment::default(),
-                unsupported_xml: None,
+                ..Default::default()
             },
         ),
         (
@@ -2682,7 +2367,7 @@ fn every_paragraph_shape_paints_inside_its_reserved_row() {
                 }],
                 heading: 0,
                 alignment: Alignment::default(),
-                unsupported_xml: None,
+                ..Default::default()
             },
         ),
         ("plain", plain_paragraph()),
@@ -2702,9 +2387,6 @@ fn every_paragraph_shape_paints_inside_its_reserved_row() {
     assert!(text_line_box_px(line_font_px(None, 1.0, 11.0)) <= line_height_px(11.0, 1.0));
 }
 
-/// The specific regression: at the real default the golden-ratio line box
-/// is materially taller than the row, which is the overlap the report
-/// describes. Pins the size of the problem being solved.
 #[test]
 fn gpui_default_golden_ratio_line_box_would_overlap_the_row_above() {
     const GPUI_DEFAULT_LINE_HEIGHT: f32 = 1.618_034; // gpui `phi()`
@@ -2720,24 +2402,9 @@ fn gpui_default_golden_ratio_line_box_would_overlap_the_row_above() {
     );
 }
 
-// ── line-spacing continuity and overlap ─────────────────────────────────
-//
-// These pin the measured relationship between the vertical space
-// `slot_count_for_paragraph` reserves for a line and the space that
-// line's runs actually paint. Where the two disagree, the surplus lands
-// on the line above (`row_div` bottom-aligns and does not clip), which is
-// what every reported overlap has in common.
+// ── line-spacing continuity and overlap ──
 
-/// Height a paragraph's tallest run really paints, by the same arithmetic
-/// `slot_count_for_paragraph` uses internally — but with none of its
-/// exclusions applied.
 fn painted_height_px(para: &Paragraph, zoom: f32, normal_size_px: f32) -> f32 {
-    /*
-     * Mirrors slot_count_for_paragraph's `needed_px` with the `!= Cite`
-     * and `heading == 4` filters removed, so the difference between this
-     * and `reserved_height_px` is exactly the space a run can paint into
-     * but was never given.
-     */
     let run_max_px = para
         .runs
         .iter()
@@ -2762,13 +2429,6 @@ fn reserved_height_px(para: &Paragraph, zoom: f32, normal_size_px: f32) -> f32 {
         * row_slot_px(normal_size_px, 1.0, zoom)
 }
 
-/// Bug report: "font size 12-22 both increase the distance between lines
-/// equally when changing sizes with the text size button, this is harsh."
-///
-/// With one `uniform_list` row per line, every size from 12pt to 22pt
-/// reserved exactly two lines — a single doubling at 12pt and then no
-/// change at all across the next ten points. Subdividing the row grid has
-/// to turn that one cliff into a staircase.
 #[test]
 fn font_sizes_twelve_to_twentytwo_no_longer_all_get_the_same_line_height() {
     let heights: Vec<usize> = (12..=22)
@@ -2781,7 +2441,7 @@ fn font_sizes_twelve_to_twentytwo_no_longer_all_get_the_same_line_height() {
                 }],
                 heading: 0,
                 alignment: Alignment::default(),
-                unsupported_xml: None,
+                ..Default::default()
             };
             slot_count_for_paragraph(Some(&para), 1.0, 11.0, 1.0)
         })
@@ -2804,14 +2464,6 @@ fn font_sizes_twelve_to_twentytwo_no_longer_all_get_the_same_line_height() {
     );
 }
 
-/// Bug report: "the Emphasis boxes on size 12 font overlap such that the
-/// top of a box on a lower line is above the bottom of a box from the
-/// line above it."
-///
-/// Real defaults: `normal_text_size_half_points == 22` (11px) and
-/// `emphasis_size_half_points == 24` (12px). The emphasis box is an inset
-/// box-shadow — paint only, drawn at the span's exact bounds — so the row
-/// pitch has to exceed the painted height or consecutive boxes touch.
 #[test]
 fn emphasis_box_at_size_twelve_has_clearance_from_the_line_above() {
     let para = Paragraph {
@@ -2829,7 +2481,7 @@ fn emphasis_box_at_size_twelve_has_clearance_from_the_line_above() {
         ],
         heading: 0,
         alignment: Alignment::default(),
-        unsupported_xml: None,
+        ..Default::default()
     };
     let pitch = reserved_height_px(&para, 1.0, 11.0);
     let painted = painted_height_px(&para, 1.0, 11.0);
@@ -2839,8 +2491,6 @@ fn emphasis_box_at_size_twelve_has_clearance_from_the_line_above() {
     );
 }
 
-/// The same run without a box: no longer excluded from the reservation,
-/// so its glyphs stay inside the row reserved for them.
 #[test]
 fn emphasis_run_no_longer_paints_past_the_row_reserved_for_it() {
     let para = Paragraph {
@@ -2856,18 +2506,13 @@ fn emphasis_run_no_longer_paints_past_the_row_reserved_for_it() {
         ],
         heading: 0,
         alignment: Alignment::default(),
-        unsupported_xml: None,
+        ..Default::default()
     };
     assert!(reserved_height_px(&para, 1.0, 11.0) >= painted_height_px(&para, 1.0, 11.0));
 }
 
-/// Still broken, deliberately: Cite is excluded from the reservation, and
-/// `heading == 4` (Tag) returns before `box_format` is ever read. Both
-/// exclusions were added to stop Tag/Cite reserving a *whole* extra line
-/// the way the old one-row-per-line quantum forced. Subdividing the grid
-/// removes that reason — the cost would now be a fraction of a line — but
-/// dropping them changes how every existing Tag and Cite lays out, so it
-/// stays a deliberate decision rather than a side effect of this fix.
+/// Known and deliberate: Cite, and boxed Tag, can paint past their reservation; reserving for them
+/// would change every Tag/Cite layout.
 #[test]
 fn cite_and_boxed_tag_still_paint_past_their_reservation() {
     let cite = Paragraph {
@@ -2884,7 +2529,7 @@ fn cite_and_boxed_tag_still_paint_past_their_reservation() {
         ],
         heading: 0,
         alignment: Alignment::default(),
-        unsupported_xml: None,
+        ..Default::default()
     };
     assert!(
         painted_height_px(&cite, 1.0, 11.0) > reserved_height_px(&cite, 1.0, 11.0),
@@ -2901,7 +2546,7 @@ fn cite_and_boxed_tag_still_paint_past_their_reservation() {
         }],
         heading: 4,
         alignment: Alignment::default(),
-        unsupported_xml: None,
+        ..Default::default()
     };
     let overflow =
         painted_height_px(&boxed_tag, 1.0, 11.0) - reserved_height_px(&boxed_tag, 1.0, 11.0);
@@ -2948,6 +2593,7 @@ fn test_list_item_ordinal_counts_within_contiguous_run() {
             list: Some(ListItem {
                 kind: ListKind::BulletSolid,
                 level: 0,
+                marker: None,
             }),
             ..Paragraph::default()
         },
@@ -2959,6 +2605,7 @@ fn test_list_item_ordinal_counts_within_contiguous_run() {
             list: Some(ListItem {
                 kind: ListKind::BulletSolid,
                 level: 0,
+                marker: None,
             }),
             ..Paragraph::default()
         },
@@ -2977,6 +2624,7 @@ fn test_list_item_ordinal_counts_within_contiguous_run() {
             list: Some(ListItem {
                 kind: ListKind::BulletSolid,
                 level: 0,
+                marker: None,
             }),
             ..Paragraph::default()
         },
@@ -2997,6 +2645,7 @@ fn test_list_item_ordinal_ignores_nested_levels() {
         list: Some(ListItem {
             kind: ListKind::NumberDecimalDot,
             level,
+            marker: None,
         }),
         ..Paragraph::default()
     };
@@ -3006,14 +2655,6 @@ fn test_list_item_ordinal_ignores_nested_levels() {
     assert_eq!(list_item_ordinal(&paragraphs, 3), 2);
 }
 
-/// Confirmed against real Word (`Lists.docx`'s six-different-bullets and
-/// seven-different-numbers examples, each immediately consecutive
-/// paragraphs): changing `ListKind` starts a new run even with no
-/// non-list paragraph between them — a bullet-style row's ordinal
-/// doesn't matter visually, but a numbered row's does, and an earlier
-/// version of this function (breaking only on `list.is_some()` going
-/// false) silently let a style change continue the previous run's
-/// count instead of restarting it.
 #[test]
 fn test_list_item_ordinal_restarts_on_list_kind_change_with_no_break_between() {
     let paragraphs = vec![
@@ -3025,6 +2666,7 @@ fn test_list_item_ordinal_restarts_on_list_kind_change_with_no_break_between() {
             list: Some(ListItem {
                 kind: ListKind::NumberDecimalDot,
                 level: 0,
+                marker: None,
             }),
             ..Paragraph::default()
         },
@@ -3036,6 +2678,7 @@ fn test_list_item_ordinal_restarts_on_list_kind_change_with_no_break_between() {
             list: Some(ListItem {
                 kind: ListKind::NumberDecimalDot,
                 level: 0,
+                marker: None,
             }),
             ..Paragraph::default()
         },
@@ -3049,6 +2692,7 @@ fn test_list_item_ordinal_restarts_on_list_kind_change_with_no_break_between() {
             list: Some(ListItem {
                 kind: ListKind::NumberUpperRoman,
                 level: 0,
+                marker: None,
             }),
             ..Paragraph::default()
         },
@@ -3058,16 +2702,16 @@ fn test_list_item_ordinal_restarts_on_list_kind_change_with_no_break_between() {
     assert_eq!(list_item_ordinal(&paragraphs, 2), 1);
 }
 
-// ── Phase 2: multi-level marker cascade ──────────────────────────────────
+// ── multi-level marker cascade ──────────────────────────────────
 
 #[test]
 fn test_list_marker_text_for_level_0_matches_the_picked_style() {
     assert_eq!(
-        list_marker_text_for_level(ListKind::BulletSolid, 0, 1),
+        list_marker_text(ListKind::BulletSolid.at_level(0), 1),
         list_marker_text(ListKind::BulletSolid, 1)
     );
     assert_eq!(
-        list_marker_text_for_level(ListKind::NumberUpperRoman, 0, 4),
+        list_marker_text(ListKind::NumberUpperRoman.at_level(0), 4),
         list_marker_text(ListKind::NumberUpperRoman, 4)
     );
 }
@@ -3076,55 +2720,45 @@ fn test_list_marker_text_for_level_0_matches_the_picked_style() {
 fn test_list_marker_text_for_level_cascades_regardless_of_level_0_style() {
     // Two different level-0 styles should converge to the same level-1/2 marker.
     assert_eq!(
-        list_marker_text_for_level(ListKind::BulletCheckmark, 1, 1),
-        list_marker_text_for_level(ListKind::BulletSolid, 1, 1),
+        list_marker_text(ListKind::BulletCheckmark.at_level(1), 1),
+        list_marker_text(ListKind::BulletSolid.at_level(1), 1),
     );
     assert_eq!(
-        list_marker_text_for_level(ListKind::NumberUpperRoman, 1, 3),
-        list_marker_text_for_level(ListKind::NumberLowerLetterParen, 1, 3),
+        list_marker_text(ListKind::NumberUpperRoman.at_level(1), 3),
+        list_marker_text(ListKind::NumberLowerLetterParen.at_level(1), 3),
     );
 }
 
 #[test]
 fn test_list_marker_text_for_level_bullet_cascade_values() {
-    // Confirmed against the *complete* ilvl 0-8 range dumped from real
-    // Word (docx_parser::cascade_level_xml's own doc comment has the
-    // full history): level 1 -> hollow 'o', level 2 -> filled square,
-    // level 3 -> plain solid bullet again, repeating every 3. Level 3
-    // specifically is what an earlier, ilvl-0/1/2-only version of this
-    // cascade got wrong (it repeated level 2's filled square instead).
-    assert_eq!(list_marker_text_for_level(ListKind::BulletSolid, 1, 1), "o");
+    assert_eq!(list_marker_text(ListKind::BulletSolid.at_level(1), 1), "o");
     assert_eq!(
-        list_marker_text_for_level(ListKind::BulletSolid, 2, 1),
+        list_marker_text(ListKind::BulletSolid.at_level(2), 1),
         "\u{25aa}"
     );
     assert_eq!(
-        list_marker_text_for_level(ListKind::BulletSolid, 3, 1),
+        list_marker_text(ListKind::BulletSolid.at_level(3), 1),
         "\u{2022}"
     );
-    assert_eq!(list_marker_text_for_level(ListKind::BulletSolid, 4, 1), "o");
+    assert_eq!(list_marker_text(ListKind::BulletSolid.at_level(4), 1), "o");
 }
 
 #[test]
 fn test_list_marker_text_for_level_number_cascade_values() {
-    // level 1 -> lowerLetter, level 2 -> lowerRoman, level 3 -> decimal
-    // again, repeating every 3 — independent of the level-0 format
-    // (confirmed against NumberUpperRoman's own real-Word cascade,
-    // whose level 3 is also plain decimal, not upperRoman again).
     assert_eq!(
-        list_marker_text_for_level(ListKind::NumberDecimalDot, 1, 3),
+        list_marker_text(ListKind::NumberDecimalDot.at_level(1), 3),
         "c."
     );
     assert_eq!(
-        list_marker_text_for_level(ListKind::NumberDecimalDot, 2, 3),
+        list_marker_text(ListKind::NumberDecimalDot.at_level(2), 3),
         "iii."
     );
     assert_eq!(
-        list_marker_text_for_level(ListKind::NumberDecimalDot, 3, 3),
+        list_marker_text(ListKind::NumberDecimalDot.at_level(3), 3),
         "3."
     );
     assert_eq!(
-        list_marker_text_for_level(ListKind::NumberUpperRoman, 3, 3),
+        list_marker_text(ListKind::NumberUpperRoman.at_level(3), 3),
         "3."
     );
 }
@@ -3132,9 +2766,6 @@ fn test_list_marker_text_for_level_number_cascade_values() {
 #[test]
 fn test_line_col_from_mouse_position_accounts_for_list_gutter_width() {
     use gpui::{point, px, size, Bounds};
-    // A click at the same raw x lands on an earlier column when the row
-    // is a list paragraph's first row, since the gutter eats into the
-    // available text width before any character starts.
     let list_para = Paragraph {
         runs: vec![Run {
             text: "hello".into(),
@@ -3143,6 +2774,7 @@ fn test_line_col_from_mouse_position_accounts_for_list_gutter_width() {
         list: Some(ListItem {
             kind: ListKind::BulletSolid,
             level: 0,
+            marker: None,
         }),
         ..Paragraph::default()
     };
@@ -3191,10 +2823,7 @@ fn test_line_col_from_mouse_position_accounts_for_list_gutter_width() {
     );
 }
 
-/// Re-wrap looks up every character's run, for the whole document, after
-/// every edit. A linear scan of the paragraph's runs per character made that
-/// (chars × runs) — a heavily highlighted card paragraph has hundreds of
-/// runs — and froze large formatted files on every keystroke and paste.
+/// Guards against a per-character linear scan over runs.
 #[test]
 fn test_char_style_lookup_is_not_linear_in_run_count() {
     let runs: Vec<Run> = (0..5000)
@@ -3336,10 +2965,6 @@ fn test_rewrap_without_previous_rows_is_a_full_wrap() {
 
 // ── caret anchoring across relayout ──────────────────────────────────────
 
-/// Bug report: shrinking a large section scrolled the view by the amount
-/// shrunk. Shrink makes the text above the caret shorter, and the scroll
-/// offset is in pixels, so everything below slid up. The caret must stay
-/// where it was on screen.
 #[test]
 fn test_caret_stays_put_when_text_above_it_shrinks() {
     // Caret was 300px down the viewport, its row 1500px into the document.
@@ -3442,9 +3067,6 @@ fn test_picture_size_is_natural_size_scaled_to_fit() {
     );
 }
 
-/// Each picture's object character gets a span of its own, so `render_line`
-/// can paint it as an image while text typed into the same run (right after
-/// the picture) still paints as text with that run's formatting.
 #[test]
 fn test_object_spans_are_split_out_of_their_run() {
     use crate::editor::layout::split_object_spans;
@@ -3491,9 +3113,6 @@ fn test_picture_row_reserves_slots_for_its_height() {
     );
 }
 
-/// Word stores pictures as PNG/JPEG/GIF/BMP mostly; the format comes from
-/// the bytes, not the file name. Formats GPUI can't draw (EMF/WMF) get a
-/// placeholder instead.
 #[test]
 fn test_picture_format_is_detected_from_its_bytes() {
     use gpui::ImageFormat;
@@ -3514,9 +3133,6 @@ fn test_picture_format_is_detected_from_its_bytes() {
     assert_eq!(picture_format(b"\x01\0\0\0emf"), None);
 }
 
-/// Each picture on a visible row, with the display slot its row's content
-/// sits in — what the picture layer needs to find and position it. Rows
-/// hidden by invisibility mode or a fold have no picture to draw.
 #[test]
 fn test_picture_placements_find_each_visible_picture() {
     use crate::editor::layout::picture_placements;

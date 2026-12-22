@@ -1,35 +1,14 @@
 use crate::document::{FootnoteRef, NoteKind, VertAlign};
 use crate::docx_parser::{Alignment, CardStyle, Run};
 
-/// One copied paragraph's *paragraph-level* formatting: `(heading, alignment)`.
-///
-/// Runs alone can't express a card style. Pocket/Hat/Block/Tag are run-level
-/// bold/size/box **plus** `Paragraph.heading` and a centred `Paragraph.alignment`
-/// (`AppState::apply_card_style`), and only the run half used to reach the
-/// clipboard — so pasting four card-style lines produced four correctly-sized
-/// but structurally plain paragraphs.
+/// `(heading, alignment)` per copied paragraph; runs alone can't express card styles.
 pub type ParagraphAttrs = (u8, Alignment);
 
-/// Separates the paragraph-attribute section from the run section. A distinct
-/// byte (ASCII group separator) rather than reusing `\x1e` so metadata written
-/// by a build that predates paragraph attributes still decodes — it simply has
-/// no attribute section, and paste falls back to leaving paragraphs as the
-/// split left them.
+/// Separate byte so older metadata without paragraph attributes still decodes.
 const SECTION_SEP: char = '\x1d';
 
-/// Serializes copied plain text alongside its per-run *and* per-paragraph
-/// formatting so an in-app paste (Ctrl+V) can restore both. Stored as GPUI
-/// clipboard *metadata* (`ClipboardItem::new_string_with_metadata`), riding
-/// alongside the plain text every other app already sees — external apps that
-/// read only `.text()` are unaffected.
-///
-/// Two `\x1d`-separated sections. First the paragraph attributes, one
-/// `heading\x1falignment` record per copied paragraph, `\x1e`-separated. Then
-/// the runs: one per record (`\x1e`-separated), fields within a record
-/// separated by `\x1f`. A trailing text-per-run field would need escaping
-/// (text can contain `\x1e`/`\x1f` in theory); instead the byte length of each
-/// run's text is stored so `decode()` can slice the accompanying plain text
-/// (the clipboard's own `.text()`) without ambiguity.
+/// Clipboard metadata beside the plain text: paragraph records, `\x1d`, then run records. Runs
+/// store byte lengths into the text to avoid escaping.
 pub fn encode_with_lengths(runs: &[Run], paragraphs: &[ParagraphAttrs]) -> String {
     let paras = paragraphs
         .iter()
@@ -48,9 +27,10 @@ pub fn encode_with_lengths(runs: &[Run], paragraphs: &[ParagraphAttrs]) -> Strin
             };
             let va = r.vert_align.docx_val().unwrap_or("");
             format!(
-                "{}\x1f{}\x1f{va}\x1f{kind}\x1f{id}",
+                "{}\x1f{}\x1f{va}\x1f{kind}\x1f{id}\x1f{}",
                 encode_fields(r),
-                r.text.len()
+                r.text.len(),
+                r.comments.join(",")
             )
         })
         .collect::<Vec<_>>()
@@ -94,10 +74,7 @@ fn encode_fields(r: &Run) -> String {
         // Carried so a copied Cite or Analytic is still one after pasting —
         // the marker is what every command identifying them reads.
         r.style.map(|s| s.style_id()).unwrap_or(""),
-        // Appended after `style` rather than inserted earlier, so a payload
-        // from a build predating these two fields fails the field-count
-        // check cleanly (falls back to plain-text paste) instead of
-        // misreading a field.
+        // Appended last so older payloads fail the field count and paste as plain text.
         r.emphasis,
         r.emphasis_boxed,
     )
@@ -113,15 +90,7 @@ pub fn source(metadata: &str) -> Option<&str> {
     metadata.splitn(3, SECTION_SEP).nth(2)
 }
 
-/// Reconstructs the runs and paragraph attributes from `metadata` (this
-/// module's own encoding) and `plain_text` (the clipboard's own `.text()`, the
-/// source of truth for characters — metadata carries only formatting, per-run
-/// byte lengths, and per-paragraph markers).
-///
-/// Returns `None` on any malformed/foreign metadata (e.g. another app wrote
-/// unrelated metadata) so the caller can fall back to plain paste. Metadata
-/// with no paragraph section (written by a build predating it) decodes fine,
-/// with an empty attribute list.
+/// `None` for malformed or foreign metadata, so the caller pastes plain.
 pub fn decode(metadata: &str, plain_text: &str) -> Option<(Vec<Run>, Vec<ParagraphAttrs>)> {
     let mut sections = metadata.splitn(3, SECTION_SEP);
     let (para_section, run_section) = match (sections.next(), sections.next()) {
@@ -144,7 +113,7 @@ pub fn decode(metadata: &str, plain_text: &str) -> Option<(Vec<Run>, Vec<Paragra
     let mut offset = 0usize;
     for record in run_section.split('\x1e') {
         let fields: Vec<&str> = record.split('\x1f').collect();
-        if fields.len() != 15 && fields.len() != 18 {
+        if !matches!(fields.len(), 15 | 18 | 19) {
             return None;
         }
         let field = |i: usize| fields.get(i).copied().unwrap_or("");
@@ -165,6 +134,11 @@ pub fn decode(metadata: &str, plain_text: &str) -> Option<(Vec<Run>, Vec<Paragra
             return None;
         }
         runs.push(Run {
+            comments: field(18)
+                .split(',')
+                .filter(|id| !id.is_empty())
+                .map(str::to_string)
+                .collect(),
             text: plain_text[offset..offset + len].to_string(),
             bold: fields[0].parse().ok()?,
             italic: fields[1].parse().ok()?,
@@ -248,10 +222,6 @@ mod tests {
         assert_eq!(decoded, vec![run]);
     }
 
-    /// A 13-field run record (pre-emphasis-fields format, 12 formatting
-    /// fields + length) fails the new field-count check and falls back to
-    /// plain text, the same as any other malformed metadata — not a silent
-    /// misread of the two appended fields.
     #[test]
     fn rejects_pre_emphasis_field_run_record() {
         let legacy_fields = [
@@ -261,10 +231,6 @@ mod tests {
         assert_eq!(decode(&legacy, "hi"), None);
     }
 
-    /// Metadata written before the paragraph section existed has no `\x1d`,
-    /// and must still paste (runs only) rather than being rejected outright —
-    /// otherwise a copy made in an older build, still sitting on the
-    /// clipboard, silently degrades to plain text.
     #[test]
     fn decodes_legacy_metadata_with_no_paragraph_section() {
         let run = Run {
@@ -297,10 +263,7 @@ mod tests {
 
     #[test]
     fn rejects_metadata_whose_lengths_dont_match_the_text() {
-        // "hi" is a different byte length than "hello" (decode only checks
-        // total length, not content, so a same-length swap would slip
-        // through undetected — that's an inherent, documented limitation,
-        // not what this test is exercising).
+        // Only total length is checked, not content.
         let run = Run {
             text: "hello".into(),
             ..Run::default()
@@ -318,6 +281,7 @@ mod tests {
                 kind: crate::document::NoteKind::Endnote,
                 id: "4".into(),
             }),
+            comments: vec!["1".into(), "7".into()],
             ..Run::default()
         };
         let encoded = encode_with_lengths(std::slice::from_ref(&run), &[]);

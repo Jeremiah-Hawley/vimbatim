@@ -16,11 +16,7 @@ jiff          = "0.2"
 quick-xml     = "0.41"
 zip           = "2"
 spellbook = "0.4.2"
-# Reads a font file's own name table to get the exact family name Word
-# itself would write into `<w:rFonts>` — used by `font_import.rs` to
-# identify an imported .ttf/.otf/.zip's family and weight/style, and (as a
-# dev-dependency before this) by main.rs's
-# test_bundled_fonts_register_as_one_family_with_four_distinct_faces.
+# Reads a font's family name and style from its name table (font import and tests).
 ttf-parser = "0.25"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -29,31 +25,15 @@ arboard = "3"
 [dev-dependencies]
 gpui = { git = "https://github.com/zed-industries/zed", rev = "ced90fc636c4ede05402befc38a63bae7fd741bd", features = ["test-support"] }
 
-# cargo-bundle (closed_beta_plan.md §1) reads this to build Vimbatim.app on
-# macOS. `icon` is deliberately omitted — no .icns exists in the repo yet;
-# cargo-bundle falls back to a generic app icon until one is added.
-# `resources` copies the bundled defaults into Contents/Resources/ — without
-# it, cargo-bundle never creates a Resources dir at all (no cp target to
-# copy into after the fact).
-#
-# Only default_settings.conf ships. The user's own settings.conf is no longer
-# read from the bundle at all: it lives in the per-user data directory and is
-# seeded from this file on first launch (src/state.rs's `ensure_settings_file`),
-# because a bundle is read-only under Gatekeeper translocation and writing into
-# one breaks its code signature.
+# macOS bundle. No .icns yet. `resources` must be listed or no Resources dir is created.
+# Only default_settings.conf ships: the bundle is read-only, user settings live in ~/.vimbatim.
 [package.metadata.bundle]
 name = "Vimbatim"
 identifier = "com.vimbatim.app"
 short_description = ".docx editor for collegiate policy debate"
 resources = ["default_settings.conf"]
 
-# cargo-generate-rpm (closed_beta_plan_5platforms.md §1) builds the Fedora
-# .rpm from these assets after `cargo build --release` — no hand-written
-# .spec file. default_settings.conf ships into /usr/bin/ alongside the
-# binary (not /usr/share/) so state.rs's bundled_default_settings_path()
-# finds it via its existing "beside current_exe()" lookup with zero Rust
-# changes — see the plan doc for why that's an acceptable non-FHS tradeoff
-# for a closed beta.
+# Fedora .rpm. default_settings.conf goes beside the binary, where the app looks for it.
 [package.metadata.generate-rpm]
 # Packaging metadata only: no project license has been declared yet.
 license = "Unspecified"

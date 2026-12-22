@@ -1,16 +1,7 @@
 name: Beta build
 
-# closed_beta_plan_5platforms.md §2: manually triggered per beta round, not
-# on every push, so testers only see deliberately-cut builds. Artifacts from
-# a workflow run are only visible to repo collaborators — that's what keeps
-# this "not a public GitHub Release" while still using free native build
-# machines for every OS/arch here (GPUI's Metal/DirectX/X11+Vulkan backends
-# can't be cross-compiled from a different host).
-#
-# matrix.include with an explicit `label` per entry, not a plain `os:` list
-# — two Windows entries and two macOS entries would otherwise share the same
-# runner.os, which breaks both the `if:` conditions below and
-# upload-artifact's requirement that artifact names be unique per run.
+# Manually triggered, so testers only get deliberate builds. Each OS/arch builds natively.
+# `matrix.include` with a unique `label`: artifact names and `if:` conditions need it.
 on:
   workflow_dispatch:
 
@@ -58,9 +49,7 @@ jobs:
     steps:
       - name: Install Fedora build deps
         if: matrix.label == 'fedora-x86_64'
-        # bare fedora:latest has neither git (build.rs shells out to
-        # `git rev-parse` for VIMBATIM_GIT_SHA) nor any of GPUI's native
-        # deps. Starting-point list — expect to iterate on it.
+        # fedora:latest lacks git (needed by build.rs) and GPUI's native deps.
         run: |
           dnf install -y git gcc gcc-c++ clang cmake pkgconf-pkg-config \
             curl openssl-devel wayland-devel libxkbcommon-x11-devel \
@@ -84,12 +73,7 @@ jobs:
 
       - name: Bundle .app
         if: matrix.label == 'macos-x86_64' || matrix.label == 'macos-arm64'
-        # --format osx: cargo-bundle otherwise also builds its own .dmg by
-        # default, which we don't use (our own .dmg below adds
-        # FIRST_LAUNCH.txt alongside the .app, which cargo-bundle's doesn't).
-        # settings.conf lands in Contents/Resources/ via [package.metadata.
-        # bundle].resources in Cargo.toml — cargo-bundle creates that
-        # directory itself, unlike a manual cp into a bundle it just built.
+        # --format osx skips cargo-bundle's own .dmg; ours adds FIRST_LAUNCH.txt.
         run: cargo bundle --release --format osx
 
       - name: Create .dmg
@@ -119,9 +103,7 @@ jobs:
 
       - name: Zip
         if: matrix.label == 'windows-x86_64' || matrix.label == 'windows-arm64'
-        # Compress-Archive is built into PowerShell on every Windows runner
-        # — no 7z install step, and identical on both windows-latest and the
-        # newer windows-11-arm image.
+        # Compress-Archive is built into every Windows runner.
         shell: pwsh
         run: |
           Compress-Archive -Path dist/Vimbatim-Windows -DestinationPath "dist/Vimbatim-${{ matrix.label }}.zip"

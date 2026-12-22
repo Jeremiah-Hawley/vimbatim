@@ -1,12 +1,11 @@
+use crate::state::PromptKind;
 use gpui::prelude::*;
 use gpui::*;
 
 use crate::theme::{color, radius, space};
 use crate::{document::TabId, state::AppState};
 
-/// Drag payload for tab reordering. Carries the source tab index and title.
-/// Implements `Render` because GPUI uses the payload value as the ghost view
-/// that floats under the cursor while dragging.
+/// Tab drag payload, also the drag preview.
 #[derive(Clone)]
 struct TabDragPayload {
     from_idx: usize,
@@ -37,40 +36,23 @@ impl Render for TabDragPayload {
     }
 }
 
-/// The tab bar rendered at the top of the window.
-///
-/// Shows one styled button per open tab, a "+" new-tab button immediately after
-/// the last tab, an empty drag region, and an "×" close-app button on the far right.
+/// The tab bar at the top of the window.
 pub struct TabBar {
     state: Entity<AppState>,
     /// Id of the tab currently being renamed via double-click, if any.
     /// `None` means every tab renders its plain (non-editable) title.
     renaming_tab_id: Option<TabId>,
-    /// The in-progress new title while `renaming_tab_id` is `Some` — not
-    /// written back to `AppState` until Enter commits it (`Escape` discards
-    /// it instead).
     rename_buffer: String,
-    /// Claims keyboard focus for the inline rename input so `on_key_down`
-    /// actually receives keystrokes — mirrors `settings_modal.rs`'s
-    /// `focus_handle`/`track_focus`/`on_key_down` capture pattern, the only
-    /// working precedent for a focus-driven text-capture input in this
-    /// codebase (see `handle_rename_key`).
+    /// Focus for the inline rename input.
     rename_focus: FocusHandle,
-    /// Open state of the tab bar's right-click menu, `None` when closed.
-    ///
-    /// View state, not `AppState` — unlike the file explorer's menu nothing
-    /// outside this bar needs to know it's open, and its own
-    /// `on_mouse_down_out` dismisses it, so `main_window.rs`'s root handler
-    /// stays untouched.
+    /// Right-click menu state (view-only).
     context_menu: Option<TabContextMenu>,
 }
 
 /// What a tab-bar right-click landed on.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum TabContextTarget {
-    /// A tab, held by its stable `Tab.id` rather than an index: the "Save As"
-    /// item awaits a native file dialog, during which tabs can be reordered
-    /// or closed out from under a stored index.
+    /// Held by id: the Save As dialog is async and tabs can move.
     Tab(TabId),
     /// The "+" button — only "Open Last Closed Tab" applies.
     NewTabButton,
@@ -86,12 +68,6 @@ struct TabContextMenu {
 
 impl TabBar {
     pub fn new(state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
-        /*
-         * Constructs a TabBar backed by the shared AppState entity. All tab data
-         * lives in AppState so the bar is purely a rendering layer. Takes `cx`
-         * (matching `FormattingRibbon::new`'s and `SettingsModal::new`'s existing
-         * precedent) so it can mint its own `rename_focus` handle up front.
-         */
         TabBar {
             state,
             renaming_tab_id: None,
@@ -122,18 +98,8 @@ impl TabBar {
             .child(label)
     }
 
-    /// The tab bar's right-click menu.
-    ///
-    /// Rendered by `render` as a sibling of the whole bar, deliberately *not*
-    /// inside `tab_scroll_area` — that container is `overflow_x_scroll`, which
-    /// would clip the panel.
-    ///
-    /// Save/Save As take a tab index directly (`save_tab`/`save_tab_as`)
-    /// rather than switching tabs and dispatching the global actions: the
-    /// Save As action resolves `active_tab` *after* awaiting the file dialog,
-    /// so a tab switch while the dialog is open would save the wrong
-    /// document. The id→index lookup happens after the await here for the
-    /// same reason.
+    /// Outside `tab_scroll_area`, which would clip it. Saves by id rather than the global action,
+    /// which reads `active_tab` after the await.
     fn render_context_menu(
         &self,
         menu: TabContextMenu,
@@ -232,9 +198,6 @@ impl TabBar {
                         cx.listener(move |this, _ev, _window, cx| {
                             this.context_menu = None;
                             cx.notify();
-                            // Seed the dialog from *this* tab's own folder and
-                            // name, the same way the toolbar's Save As seeds
-                            // from the active one.
                             let (dir, suggested) = {
                                 let st = s.read(cx);
                                 let tab = st.workspace().tabs.iter().find(|t| t.id == tab_id);
@@ -397,15 +360,7 @@ impl TabBar {
         cx.notify();
     }
 
-    /// Key handler for the inline rename input, armed via `track_focus` +
-    /// `on_key_down` once double-click sets `renaming_tab_id`. Mirrors
-    /// `state.rs`'s `capture_vim_line_input` state machine (Escape cancels,
-    /// Enter commits, Backspace pops, everything else resolves to a literal
-    /// char via `vim_find_target_char` — the same helper vim's own
-    /// Command/Search line-input uses, so shifted punctuation etc. behaves
-    /// identically here) — reimplemented locally rather than shared since
-    /// that state machine lives on `AppState`/per-tab fields, and this
-    /// buffer is transient UI state that belongs on `TabBar` itself.
+    /// Rename input keys: Escape cancels, Enter commits.
     fn handle_rename_key(
         &mut self,
         event: &KeyDownEvent,
@@ -445,9 +400,7 @@ impl TabBar {
 }
 
 impl TabBar {
-    /// Key handler for the "New Speech Doc" name input: same state machine as
-    /// `handle_rename_key`, but the buffer lives in `AppState` (`ui.speech_prompt`)
-    /// so the action handler can open it. An empty answer cancels.
+    /// Speech doc name input; empty cancels.
     fn handle_speech_key(
         &mut self,
         event: &KeyDownEvent,
@@ -467,40 +420,27 @@ impl TabBar {
 
 impl Render for TabBar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        /*
-         * Renders the full tab bar:
-         *
-         *   [Tab 0] [Tab 1] … [+]  <── drag region ──>  [—] [□] [×]
-         *
-         * The drag region is an invisible flex-1 spacer marked as WindowControlArea::Drag
-         * so clicking and dragging it moves the window on supported platforms.
-         * It shrinks automatically as fixed-width siblings (new-tab, minimize,
-         * maximize, close) are added — flexbox reflows the flex_1 spacer
-         * rather than letting any fixed-width sibling get covered or overlap
-         * another, so the minimize/maximize buttons need no special-case
-         * layout code of their own (found_bugs.md's own note to "make sure
-         * the two new buttons don't cover" the new-tab button/tab-scroll
-         * area is already satisfied by this existing flex arrangement).
-         *
-         * Tab elements require an `.id()` so GPUI can track hover/click state
-         * across frames. We use named_usize IDs to ensure uniqueness.
-         */
+        // `.id()` is needed for click state.
         let is_maximized = window.is_maximized();
         let state = self.state.read(cx);
         let p = state.current_palette();
         let accent_alt = p.accent_alt;
         let tabs = state.workspace().tabs.clone();
         let active_idx = state.workspace().active_tab;
-        // The secondary pane's tab is marked so it's clear which half of a
-        // split a document lives in — it is not `active_tab` unless that pane
-        // also has focus.
+        // Mark the secondary pane's tab.
         let secondary_idx = state.pane_tab_index(crate::state::Pane::Secondary);
         let speech_id = state.speech_tab_id();
         let speech_prompt = state.ui().speech_prompt.clone();
-        let prompt_label = if state.ui().quick_card_prompt {
-            "Quick Card name"
-        } else {
-            "Speech doc name"
+        let prompt_label = match &state.ui().prompt_kind {
+            PromptKind::QuickCard => "Quick Card name".to_string(),
+            PromptKind::SpeechDoc => "Speech doc name".to_string(),
+            PromptKind::BlockGroup(path) => {
+                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                match state.block_groups() {
+                    groups if groups.is_empty() => format!("New block group for {name}"),
+                    groups => format!("Block group for {name} (Tab: {})", groups.join(", ")),
+                }
+            }
         };
         let _ = state;
         if speech_prompt.is_some() && !self.rename_focus.is_focused(window) {
@@ -551,19 +491,10 @@ impl Render for TabBar {
                 let tab_id = ElementId::named_usize("tab", tab.id.0);
                 let close_id = ElementId::named_usize("tab-close", tab.id.0);
                 let rename_input_id = ElementId::named_usize("tab-rename-input", tab.id.0);
-                // Raw (un-prefixed) title — `title` above may carry a "● "
-                // modified-indicator prefix, which the rename buffer should
-                // never start pre-populated with.
+                // Raw title, without the modified "● " prefix.
                 let tab_id_for_rename = tab.id;
                 let tab_title_for_rename = tab.title.clone();
 
-                // While this tab is being renamed, swap its title label for
-                // a focused, editable input; every other tab keeps the
-                // plain (unclickable-for-typing) title div. Both arms are
-                // boxed into AnyElement so the if/else can return one type —
-                // mirrors settings_modal.rs's `render_action_row` (its
-                // `right_side: AnyElement` local), the working precedent for
-                // this exact "swap a label for a focus-driven input" shape.
                 let is_renaming = renaming_tab_id == Some(tab.id);
                 let title_area: AnyElement = if is_renaming {
                     div()
@@ -575,10 +506,7 @@ impl Render for TabBar {
                         .truncate()
                         .text_sm()
                         .text_color(tab_text)
-                        // Stop the mouse-down from bubbling to the parent tab
-                        // div's own on_mouse_down above, which would
-                        // otherwise immediately re-trigger set_active_tab or
-                        // (on a stray double-click) re-arm renaming.
+                        // stop_propagation, or the tab's mouse-down re-triggers.
                         .on_mouse_down(MouseButton::Left, |_ev, _window, cx| cx.stop_propagation())
                         .child(format!("{rename_buffer}\u{258f}")) // trailing "▏" as a simple text-cursor stand-in
                         .into_any_element()
@@ -615,9 +543,6 @@ impl Render for TabBar {
                             .active(move |s| s.bg(rgb(chrome_active)))
                     })
                     .when(is_active, move |d| d.border_t_1().border_color(rgb(accent)))
-                    // Tab shown in the split's second pane: a bottom rule in
-                    // the alternate accent, so it reads as "open elsewhere"
-                    // rather than competing with the active tab's top rule.
                     .when(Some(idx) == secondary_idx, move |d| {
                         d.border_b_2().border_color(rgb(accent_alt))
                     })
@@ -637,11 +562,7 @@ impl Render for TabBar {
                             }
                         }),
                     )
-                    // Click tab body → switch to this tab; double-click (or
-                    // more — matches file_explorer.rs's own `>= 2` double-click
-                    // threshold) instead arms inline rename mode and claims
-                    // keyboard focus for `rename_focus` so `handle_rename_key`
-                    // starts receiving keystrokes.
+                    // Double-click renames.
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
@@ -650,12 +571,6 @@ impl Render for TabBar {
                                 this.rename_buffer = tab_title_for_rename.clone();
                                 this.rename_focus.clone().focus(window, cx);
                             } else {
-                                // Switching tabs abandons any in-progress rename
-                                // on another tab (no separate blur-tracking
-                                // machinery — this covers the actual reachable
-                                // case, since the rename input's own
-                                // stop_propagation keeps clicks inside it from
-                                // ever reaching here).
                                 this.renaming_tab_id = None;
                                 this.rename_buffer.clear();
                                 this.state.update(cx, |s, cx| {
@@ -681,10 +596,7 @@ impl Render for TabBar {
                             );
                         }),
                     )
-                    // Begin drag — carry the source index and title as payload.
-                    // Plain closure (not cx.listener): on_drag constructor signature is
-                    // Fn(&T, Point<Pixels>, &mut Window, &mut App) -> Entity<W>, which does
-                    // not match cx.listener's output signature.
+                    // Plain closure: `on_drag`'s signature doesn't fit `cx.listener`.
                     .on_drag(
                         TabDragPayload {
                             from_idx: idx,
@@ -700,11 +612,6 @@ impl Render for TabBar {
                             cx.new(|_| ghost)
                         },
                     )
-                    // Tab title label (or, mid-rename, the inline input
-                    // built above). `.truncate()` (overflow_hidden +
-                    // whitespace_nowrap + text_ellipsis) clips the back of a
-                    // long name with "…" instead of wrapping it onto a
-                    // second line.
                     .child(title_area)
                     // Speech doc pill, in the title's own color like the "●" marker.
                     .when(speech_id == Some(tab.id), move |d| {
@@ -720,15 +627,8 @@ impl Render for TabBar {
                                 .child("Speech"),
                         )
                     })
-                    // Close button (×) — stop_propagation prevents the click from
-                    // bubbling to the parent tab div's on_click (set_active_tab).
-                    // GPUI's on_click registers its own internal MouseDownEvent
-                    // listener that does NOT stop propagation (it ignores cx),
-                    // so the mouse-down phase alone would otherwise still reach
-                    // the parent tab div's on_mouse_down (switch/rename) before
-                    // this on_click's request_close_tab fires. Explicit
-                    // on_mouse_down + stop_propagation here closes that gap —
-                    // same pattern as the rename-input div above.
+                    // stop_propagation on mouse-down too: `on_click` alone lets the tab's handler
+                    // fire first.
                     .child(
                         div()
                             .id(close_id)
@@ -762,10 +662,6 @@ impl Render for TabBar {
             })
             .collect();
 
-        // Number of tabs at render time — the insert-before position that
-        // means "past the last tab", which is what the two trailing drop
-        // targets below pass to `move_tab` (see its own doc comment: refusing
-        // this value is what made the last slot unreachable by dragging).
         let tab_count = tabs.len();
 
         // "+" button sits immediately after the last tab
@@ -817,20 +713,8 @@ impl Render for TabBar {
                 12.0,
             ));
 
-        // Invisible spacer that fills remaining width. macOS/Linux drag the window via
-        // start_window_move() on mouse-down. On Windows that call is a no-op — dragging
-        // instead requires this region to report WindowControlArea::Drag so WM_NCHITTEST
-        // returns HTCAPTION, which is also what gives real Aero-snap and
-        // double-click-to-maximize. Harmless to set on every platform: macOS/Linux never
-        // consult on_hit_test_window_control's result for the drag case, so the
-        // start_window_move() path below still does the work there.
-        //
-        // It doubles as the second "drop a tab here to send it to the end"
-        // target (the "+" button is the first). The drop target is a child
-        // div rather than this one: `window_control_area(Drag)` makes Windows
-        // hit-test the region as HTCAPTION, which is exactly what a drop needs
-        // *not* to be swallowed by. A plain, unmarked child covering the same
-        // area gives GPUI's own drag-and-drop something ordinary to land on.
+        // `WindowControlArea::Drag` is how Windows drags; elsewhere `start_window_move` does. The
+        // drop target is a child because the drag area is hit-tested as the caption.
         let drag_region = div()
             .flex_1()
             .h_full()
@@ -871,13 +755,6 @@ impl Render for TabBar {
         // never squeezed or scrolled away when many tabs are open.
         let new_btn_fixed = new_btn.flex_none();
 
-        // Minimize/Maximize (found_bugs.md Forgotten Implicit Feature) —
-        // real platform-level window controls, not a fullscreen toggle:
-        // `Window::minimize_window`/`zoom_window` call straight through to
-        // the platform window (`zoom_window` is GPUI's real maximize/restore
-        // toggle, named after macOS's own "zoom" term for it). Styled
-        // identically to `close_btn` below for a consistent three-button
-        // cluster.
         let minimize_btn = div()
             .id("window-minimize-btn")
             .flex()
@@ -902,21 +779,8 @@ impl Render for TabBar {
                 16.0,
             ));
 
-        // Icon reflects current state: "□" to maximize, "❐" (restore) once
-        // already maximized — same convention Windows/most Linux DEs use.
-        //
-        // GPUI's Windows backend (`zoom()`, gpui_windows/src/window.rs) is
-        // unconditionally SW_MAXIMIZE — it never restores, unlike macOS/X11/
-        // Wayland's `zoom()`, which genuinely toggle. Marking this div
-        // WindowControlArea::Max routes Windows clicks through its native
-        // HTMAXBUTTON hit-test path instead (events.rs's
-        // handle_nc_mouse_up_msg), which *does* check is_maximized() and
-        // toggles correctly — same trick as the drag region above. The
-        // on_click below still fires alongside that native path (GPUI
-        // doesn't stop propagation for it), so it's gated off on Windows to
-        // avoid firing the broken always-maximize on top of the correct
-        // native toggle; macOS/Linux never consult the window-control hit
-        // test for clicks, so they still need on_click to actually work.
+        // Windows `zoom()` never restores, so use the native `Max` hit area and skip `on_click`
+        // there.
         let maximize_btn = div()
             .id("window-maximize-btn")
             .flex()
@@ -956,14 +820,7 @@ impl Render for TabBar {
             .border_color(rgb(p.border))
             .hover(move |s| s.bg(rgb(p.chrome_hover)).text_color(rgb(p.text)))
             .active(move |s| s.bg(rgb(p.chrome_active)))
-            // Routes through AppState::request_close_app rather than
-            // quitting directly, so a dirty tab gets a Save/Discard/Cancel
-            // dialog (close_confirm.rs) instead of silently losing edits.
-            // request_close_app resolves pending_close back to None on its
-            // own (via confirm_close_discard) when nothing is unsaved — that
-            // "still None right after the call" is this GPUI layer's own
-            // signal to quit immediately, since the pure state layer has no
-            // way to call cx.quit() itself.
+            // `pending_close` still `None` means nothing is unsaved: quit now.
             .on_click(cx.listener(|this, _ev, _window, cx| {
                 let should_quit = this.state.update(cx, |s, cx| {
                     s.request_close_app();
@@ -990,7 +847,7 @@ impl Render for TabBar {
                 .on_key_down(cx.listener(Self::handle_speech_key))
                 .on_mouse_down(MouseButton::Left, |_ev, _window, cx| cx.stop_propagation())
                 .flex_none()
-                .w(px(260.0))
+                .min_w(px(260.0))
                 .px(px(space::SM))
                 .flex()
                 .items_center()

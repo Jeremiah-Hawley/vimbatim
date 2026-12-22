@@ -1,12 +1,4 @@
-//! Visual tokens for the Vimbatim GPUI chrome.
-//!
-//! The first theme is a dark, Word-aware document workbench: compact,
-//! precise, and quiet enough that the document remains the primary surface.
-//! Values are kept as named hex/spacing tokens so later settings-backed
-//! themes can swap palettes without rewriting each view. When theme switching
-//! lands, keep this module's names as the stable semantic contract and add
-//! palette modules behind it (for example `workbench_dark`, `classic_light`,
-//! or `terminal_dark`) rather than reading raw colors in each component.
+//! Theme palettes and visual tokens.
 
 use std::path::Path;
 
@@ -20,19 +12,11 @@ pub enum ThemeKind {
     EverforestDark,
     RosePine,
     Kanagawa,
-    /// Settings -> Themes -> Import Theme. Deliberately absent from `all()`
-    /// (the settings modal only offers it as a pill once `AppState.custom_theme`
-    /// is actually loaded) and from `dark_palette`/`light_palette` in any
-    /// meaningful sense — its real colors live in `AppState.custom_theme`
-    /// at runtime, not in this `const fn`'s compiled-in table, so resolving
-    /// a palette for it must go through `AppState::current_palette`, never
-    /// the bare `palette()` free function.
+    /// Imported theme; not in `all()`, and resolved only through `AppState::current_palette`.
     Custom,
 }
 
-/// Light or dark variant of whichever `ThemeKind` is selected. Orthogonal to
-/// the theme itself: every theme ships both, so switching mode keeps the user's
-/// chosen palette family and only swaps its lightness.
+/// Every theme ships light and dark.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ThemeMode {
     Dark,
@@ -141,10 +125,7 @@ impl ThemeKind {
         }
     }
 
-    /// `"custom"` must resolve to `ThemeKind::Custom` explicitly rather than
-    /// falling through the `_` arm — that arm means "unrecognized", and
-    /// silently downgrading a saved "custom" choice to Workbench Dark on
-    /// every launch would make Import Theme un-persistable.
+    /// Must be explicit, or a saved "custom" falls back to the default.
     pub fn from_conf_value(value: &str) -> ThemeKind {
         match value.trim().to_ascii_lowercase().as_str() {
             "catppuccin-mocha" | "catppuccin" => ThemeKind::CatppuccinMocha,
@@ -369,23 +350,12 @@ pub(crate) const fn dark_palette(kind: ThemeKind) -> Palette {
             highlight: 0xe6c384,
             selection: 0x2d4f67,
         },
-        // Never actually resolved through here — `AppState::current_palette`
-        // intercepts `ThemeKind::Custom` and returns the loaded
-        // `AppState.custom_theme` instead, since this `const fn` has no
-        // access to runtime state. This arm exists only so the match stays
-        // exhaustive; Workbench Dark is a harmless, visibly-wrong-if-ever-hit
-        // placeholder.
+        // Unused in practice: `current_palette` handles Custom.
         ThemeKind::Custom => dark_palette(ThemeKind::WorkbenchDark),
     }
 }
 
-/// The light counterpart of each theme, taken from that palette family's own
-/// published light variant rather than computed — Catppuccin Latte, Tokyo Night
-/// Day, Gruvbox light, Nord's Snow Storm, Everforest light, Rosé Pine Dawn, and
-/// Kanagawa Lotus. Mechanically inverting a dark palette's lightness gives
-/// accents that were tuned against a dark background and wash out on a light
-/// one, so these are authored, not derived. Workbench Light has no upstream and
-/// mirrors Workbench Dark's structure.
+/// Hand-authored light variants; inverting dark palettes washes out accents.
 pub(crate) const fn light_palette(kind: ThemeKind) -> Palette {
     match kind {
         ThemeKind::WorkbenchDark => Palette {
@@ -629,9 +599,7 @@ pub fn save_theme_color_mode(path: &Path, mode: ThemeColorMode) -> std::io::Resu
     save_setting_line(path, "theme_color_mode", mode.conf_value())
 }
 
-/// `Palette`'s 20 fields, always in this same order — every writer/reader of
-/// theme TOML in this module uses it, so a template, an export, and the
-/// parser's expectations can never quietly drift apart.
+/// Field order shared by the theme template, export and parser.
 const PALETTE_FIELDS: [&str; 20] = [
     "app_bg",
     "editor_bg",
@@ -681,10 +649,7 @@ fn palette_field(p: &Palette, name: &str) -> Option<u32> {
     })
 }
 
-/// Builds a `Palette` from a `field name -> hex value` map, requiring every
-/// one of `PALETTE_FIELDS` to be present — a template with a missing or
-/// misspelled key fails the whole import rather than silently substituting
-/// a color nobody asked for.
+/// Every field is required.
 fn palette_from_fields(values: &std::collections::HashMap<&str, u32>) -> Option<Palette> {
     let mut p = Palette {
         app_bg: 0,
@@ -745,9 +710,7 @@ fn palette_to_toml_lines(p: &Palette) -> String {
         .join("\n")
 }
 
-/// Parses one `[dark]`/`[light]` section's `key = "hex"` lines (quotes
-/// optional, `#` comments and blank lines ignored) into a `Palette` — `None`
-/// if any of `PALETTE_FIELDS` is missing or unparseable.
+/// `None` if any field is missing or bad.
 fn parse_palette_section(lines: &[&str]) -> Option<Palette> {
     let mut values = std::collections::HashMap::new();
     for line in lines {
@@ -766,11 +729,7 @@ fn parse_palette_section(lines: &[&str]) -> Option<Palette> {
     palette_from_fields(&values)
 }
 
-/// Downloadable starting point for Settings -> Themes -> Import Theme: a
-/// fully valid, directly-reimportable file (Workbench Dark's own colors,
-/// not placeholder gibberish) with `[dark]` and `[light]` sections the user
-/// edits in place — matching `default_settings.conf`'s own role as a
-/// pristine, complete example rather than an empty shell.
+/// A valid, reimportable template.
 pub fn custom_theme_template(dark: &Palette, light: &Palette) -> String {
     format!(
         "# Vimbatim custom theme.\n\
@@ -782,9 +741,7 @@ pub fn custom_theme_template(dark: &Palette, light: &Palette) -> String {
     )
 }
 
-/// Parses an imported theme file into its `(dark, light)` pair. `None` on
-/// anything malformed — a missing section or an incomplete/bad palette —
-/// so the caller can fall back rather than half-apply a broken theme.
+/// `None` if malformed.
 pub fn parse_custom_theme_toml(content: &str) -> Option<(Palette, Palette)> {
     let mut dark_lines = Vec::new();
     let mut light_lines = Vec::new();
@@ -880,14 +837,7 @@ fn blend(hex: u32, target: u32, amount: f32) -> u32 {
     (mix(16) << 16) | (mix(8) << 8) | mix(0)
 }
 
-/// A variant of `hex` that stays visible against the given mode's chrome.
-///
-/// A highlight color is chosen for how it looks behind black text on white
-/// paper, which is not the same thing as being readable as a swatch on app
-/// chrome: yellow all but disappears on a light panel, and a saturated blue
-/// disappears on a dark one. Only colors that would actually vanish are
-/// touched, and the blend keeps the hue recognisable — the point is still to
-/// show *which* color is selected.
+/// Adjusts a highlight color only if it would vanish on app chrome.
 pub fn visible_on_chrome(hex: u32, mode: ThemeMode) -> u32 {
     const TOO_DARK: f32 = 0.35;
     const TOO_LIGHT: f32 = 0.6;
@@ -948,10 +898,7 @@ mod visibility_tests {
         assert_eq!(visible_on_chrome(MID_GREY, ThemeMode::Light), MID_GREY);
     }
 
-    /// Adjusting must keep the colour recognisable — the button's whole job is
-    /// to say *which* highlight is selected, so the dominant channels have to
-    /// stay dominant. Magenta is the awkward case: it carries no green, so its
-    /// luminance (0.28) reads as dark even though it looks vivid.
+    /// Magenta reads dark by luminance though it looks vivid.
     #[test]
     fn adjusting_preserves_hue() {
         let channels = |hex: u32| (hex >> 16 & 0xFF, hex >> 8 & 0xFF, hex & 0xFF);
@@ -984,9 +931,6 @@ mod visibility_tests {
 mod tests {
     use super::*;
 
-    /// Perceived brightness, 0.0 (black) to 1.0 (white). Same BT.601 weighting
-    /// `text_editor::relative_luminance` uses, duplicated here rather than made
-    /// public — this is a test-only sanity check, not a rendering path.
     fn brightness(hex: u32) -> f32 {
         let r = ((hex >> 16) & 0xFF) as f32 / 255.0;
         let g = ((hex >> 8) & 0xFF) as f32 / 255.0;
@@ -1061,9 +1005,7 @@ mod tests {
         assert_eq!(ThemeMode::from_conf_value(""), ThemeMode::Dark);
     }
 
-    /// Guards the 160 hand-authored light hex values: a digit slipped in any
-    /// background or text entry shows up here as a light palette that isn't
-    /// actually light, or one whose text would vanish into its own background.
+    /// Catches a mistyped hex in a light palette.
     #[test]
     fn test_light_palettes_are_light_and_dark_palettes_are_dark() {
         for kind in ThemeKind::all() {

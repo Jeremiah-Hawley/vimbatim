@@ -1,7 +1,7 @@
 use gpui::prelude::*;
 use gpui::*;
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 
 use crate::state::{
@@ -10,16 +10,7 @@ use crate::state::{
 use crate::theme::{radius, space, Palette};
 use crate::timer::Timer;
 
-/// Drag payload used solely to identify a sidebar-resize drag to
-/// `MainWindow`'s `on_drag_move` handler (`main_window.rs`) — GPUI
-/// discriminates `on_drag_move` listeners by payload type, so this carries
-/// no data of its own (the live mouse position comes from the drag event
-/// itself). Must implement `Render` because GPUI uses the payload as the
-/// ghost view that would follow the cursor while dragging; an invisible
-/// `gpui::Empty` is correct here since the resize is felt through the
-/// sidebar's own width changing live, not a floating ghost — mirrors
-/// `workspace::DraggedDock` in Zed's own dock-resize implementation, the
-/// reference this was built from.
+/// Sidebar-resize drag payload; renders nothing.
 #[derive(Clone)]
 pub struct SidebarResizePayload;
 
@@ -29,9 +20,7 @@ impl Render for SidebarResizePayload {
     }
 }
 
-/// What a Nav heading drag carries: the heading's line, and its text and
-/// colours for the label that follows the cursor (GPUI renders the payload
-/// itself as the drag preview).
+/// A Nav heading drag: line, text and colors for the drag preview.
 #[derive(Clone)]
 struct NavHeadingDrag {
     line_idx: usize,
@@ -55,47 +44,17 @@ impl Render for NavHeadingDrag {
     }
 }
 
-/// The collapsible file explorer sidebar shown on the left side of the window.
-///
-/// Has two modes (`AppState.sidebar_mode`), toggled by the Files/Nav button
-/// pair in its own header or the ribbon's Nav button:
-///   • Files (default): a recursive tree of directories and .docx files
-///     rooted at the working directory. Double-clicking a file opens it in
-///     a new tab.
-///   • Nav: an outline of the active tab's Pocket/Hat/Block/Tag headings,
-///     nested by type. Clicking one jumps the editor to that line.
-///
-/// Width is `AppState.sidebar_width`, changeable by dragging the resize
-/// handle on its right edge (`render`, bottom).
+/// The left sidebar: Files (tree of folders and .docx) or Nav (Pocket/Hat/Block/Tag outline).
 pub struct FileExplorer {
     state: Entity<AppState>,
     timer: Entity<Timer>,
-    /// Line indices (into the active tab's content) of Nav headings the
-    /// user has collapsed, hiding their nested headings. View-only UI
-    /// state — unlike the file tree's own expand/collapse (`FileNode::Dir.
-    /// expanded`, stored in `AppState` since file-tree structure is itself
-    /// shared app state), nothing else needs to know or persist this, so it
-    /// lives here rather than being threaded through `AppState`. Cleared
-    /// implicitly by nothing — collapsed state for a line index survives
-    /// edits elsewhere in the document, same as the file tree's `expanded`
-    /// flags survive unrelated file operations.
-    nav_collapsed: HashSet<usize>,
-    /// Nav's "Show Heading Level 1–4" filter: `Some(n)` hides every heading
-    /// deeper than `n` from the outline (the document itself is untouched).
-    ///
-    /// A *filter applied before* `build_nav_entries`, deliberately not a bulk
-    /// write into `nav_collapsed`: that function derives `has_children` from
-    /// the immediately-following heading alone, so a collapsed heading whose
-    /// next neighbour isn't deeper arms no skip at all and its descendants
-    /// leak back into view (`Pocket(1), Block(3), Hat(2)` at level 2 would
-    /// still show the Block). Filtering is correct by construction, and the
-    /// two mechanisms stay independent — per-heading arrows keep working
-    /// inside whatever the filter left visible.
+    /// Collapsed Nav headings (view-only state), keyed per tab by heading rather than line so it
+    /// survives edits and moves.
+    nav_collapsed: HashSet<(crate::document::TabId, HeadingKey)>,
+    /// "Show Heading Level N" filter. Applied before `build_nav_entries`: bulk collapsing would
+    /// leak descendants when levels skip.
     nav_max_level: Option<u8>,
-    /// Claims keyboard focus for the context menu's inline rename input so
-    /// its `on_key_down` actually receives keystrokes. Same
-    /// `focus_handle`/`track_focus`/`on_key_down` trio `tab_bar.rs` uses for
-    /// its own inline tab rename — see `handle_rename_key`.
+    /// Focus for the context menu's rename input.
     rename_focus: FocusHandle,
     /// Nav search (E11): the query typed above the outline, the "in text"
     /// toggle (also match inside each section), and the input's focus.
@@ -104,9 +63,7 @@ pub struct FileExplorer {
     nav_focus: FocusHandle,
     /// The tab the query was typed against; switching tabs clears it.
     nav_query_tab: Option<crate::document::TabId>,
-    /// Nav multi-select (E12): Shift/Ctrl-clicked heading lines, the
-    /// Shift-click anchor, and the (tab, content_version) they were picked
-    /// at. Any edit or tab switch clears them.
+    /// Nav multi-select: lines, Shift anchor, and the (tab, content_version) they belong to.
     nav_selected: BTreeSet<usize>,
     nav_anchor: Option<usize>,
     nav_selected_at: Option<(crate::document::TabId, u64)>,
@@ -114,12 +71,6 @@ pub struct FileExplorer {
 
 impl FileExplorer {
     pub fn new(state: Entity<AppState>, timer: Entity<Timer>, cx: &mut Context<Self>) -> Self {
-        /*
-         * Constructs the FileExplorer. File tree data lives in AppState so that
-         * the rest of the app can react to file changes without querying the
-         * sidebar directly. Takes `cx` (like `TabBar::new`) only to mint its
-         * own `rename_focus` handle up front.
-         */
         FileExplorer {
             state,
             timer,
@@ -136,12 +87,7 @@ impl FileExplorer {
         }
     }
 
-    /// Key handler for the context menu's rename input. Byte-for-byte the
-    /// same little state machine `tab_bar.rs::handle_rename_key` runs
-    /// (Escape cancels, Enter commits, Backspace pops, everything else
-    /// resolves to a literal through `vim_find_target_char` so shifted
-    /// punctuation behaves) — the buffer just lives in `FileContextMenu`
-    /// instead of on the view, since the menu owns its own mode.
+    /// Rename input keys; mirrors `tab_bar.rs::handle_rename_key`.
     fn handle_rename_key(
         &mut self,
         event: &KeyDownEvent,
@@ -217,10 +163,7 @@ impl FileExplorer {
         cx.notify();
     }
 
-    /// One clickable row in either right-click menu — the shape every item in
-    /// `render_context_menu`/`render_nav_context_menu` had been spelling out
-    /// by hand. `danger` swaps the text for the destructive red the Delete
-    /// item already used.
+    /// One menu row; `danger` uses the destructive color.
     fn menu_item(
         id: &'static str,
         label: impl Into<SharedString>,
@@ -254,15 +197,6 @@ impl FileExplorer {
     }
 
     fn create_new_file(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        /*
-         * Creates a new blank .docx file in the working directory via
-         * `AppState::create_new_docx_in`, shared with the right-click
-         * menu's "New File" (which targets wherever was clicked instead of
-         * always the tree's root).
-         *
-         * In a future iteration this should open a modal asking for a custom name
-         * rather than auto-generating one.
-         */
         let dir = self.state.read(cx).workspace().working_directory.clone();
         self.state.update(cx, |s, cx| {
             if let Err(e) = s.create_new_docx_in(&dir) {
@@ -275,11 +209,6 @@ impl FileExplorer {
         cx.notify();
     }
 
-    /// Recursively renders a single FileNode and (if expanded) its children.
-    ///
-    /// Returns `AnyElement` so the two arms of the match can have different
-    /// concrete element types (`Div` vs `Stateful<Div>`) while still unifying
-    /// into a single return type for Rust's type checker.
     fn render_node(
         node: &FileNode,
         depth: usize,
@@ -288,14 +217,7 @@ impl FileExplorer {
         state_handle: &Entity<AppState>,
         _cx: &mut Context<FileExplorer>,
     ) -> AnyElement {
-        /*
-         * Renders one row in the tree:
-         *   • Directory → shows a chevron that toggles expand/collapse on click
-         *   • File      → opens the file on double-click (click_count == 2)
-         *
-         * Indentation is achieved with left-padding proportional to `depth`.
-         * IDs are derived from the filesystem path so they are stable across renders.
-         */
+        // Directories toggle on click; files open on double-click.
         let indent = px((depth * 16) as f32);
 
         match node {
@@ -342,10 +264,8 @@ impl FileExplorer {
                                     cx.notify();
                                 });
                             })
-                            // Right-click: open the context menu targeting
-                            // this directory ("New File" creates inside it).
-                            // stop_propagation so the sidebar body's own
-                            // Background right-click handler doesn't also fire.
+                            // stop_propagation: the sidebar's background handler must not also
+                            // fire.
                             .on_mouse_down(MouseButton::Right, move |ev, _window, cx| {
                                 cx.stop_propagation();
                                 let position = (ev.position.x.as_f32(), ev.position.y.as_f32());
@@ -450,11 +370,7 @@ impl FileExplorer {
                             .detach();
                         }
                     })
-                    // Right-click: open the context menu targeting this
-                    // file ("Delete" acts on it; "New File" creates
-                    // alongside it, in its parent directory).
-                    // stop_propagation so the sidebar body's own Background
-                    // right-click handler doesn't also fire.
+                    // stop_propagation: the sidebar's background handler must not also fire.
                     .on_mouse_down(MouseButton::Right, move |ev, _window, cx| {
                         cx.stop_propagation();
                         let position = (ev.position.x.as_f32(), ev.position.y.as_f32());
@@ -475,25 +391,8 @@ impl FileExplorer {
         }
     }
 
-    /// Renders the file explorer's right-click menu (`AppState.file_context_menu`,
-    /// found_bugs.md's Forgotten Implicit Feature) as a floating panel pinned
-    /// to the click position via GPUI's `anchored()` (window-relative
-    /// coordinates, matching `MouseDownEvent.position`) wrapped in
-    /// `deferred()` so it paints above the file tree regardless of where it
-    /// sits in the element tree — the same two primitives Zed's own
-    /// context menus are built on.
-    ///
-    /// Three states, checked in that order:
-    ///   • "Delete <name>? Confirm / Cancel" once "Delete" has been clicked
-    ///     once (`FileContextMenu.confirming_delete`) — a real filesystem
-    ///     delete has no undo, so it isn't one click.
-    ///   • the rename input, once "Rename" has been clicked
-    ///     (`FileContextMenu.rename_buffer`).
-    ///   • otherwise the item list, whose contents depend on the target:
-    ///     open/duplicate/copy/rename/delete for a File, open-all/paste for a
-    ///     Dir, create-only for Background. "Delete" is File-only —
-    ///     deleting a whole directory tree needs stronger confirmation than
-    ///     this menu offers.
+    /// Right-click menu in one of three states: delete confirm (deletion can't be undone), rename
+    /// input, or item list. Delete is files-only.
     fn render_context_menu(
         menu: FileContextMenu,
         has_copied_file: bool,
@@ -504,9 +403,6 @@ impl FileExplorer {
         cx: &mut Context<FileExplorer>,
     ) -> AnyElement {
         let (x, y) = menu.position;
-        // Clicking "Rename" has to claim focus from inside a plain (non-
-        // listener) click closure, which only gets `&mut App` — so the handle
-        // is cloned up front rather than reached for through `cx`.
         let rename_focus_for_click = rename_focus.clone();
 
         let panel = if menu.confirming_delete {
@@ -599,11 +495,8 @@ impl FileExplorer {
                 )
                 .into_any_element()
         } else if let Some(buffer) = menu.rename_buffer.clone() {
-            // Rename mode. `stop_propagation` on left mouse-down is
-            // load-bearing here, not just tidiness: `main_window.rs`'s root
-            // handler calls `window.blur()` on every click that reaches it,
-            // which would drop `rename_focus` and stop the input receiving
-            // keystrokes after the very first click inside it.
+            // stop_propagation is required: the root handler blurs on click, dropping
+            // `rename_focus`.
             div()
                 .flex()
                 .flex_col()
@@ -653,17 +546,15 @@ impl FileExplorer {
                 FileContextMenuTarget::Dir(p) => Some(p.clone()),
                 _ => None,
             };
-            // "Paste File" only appears once "Copy File" has put something on
-            // the (in-memory) clipboard — an always-visible dead item would be
-            // worse than no item. `dir_path` is already `None` for anything
-            // but a folder, so that half needs no separate check.
             let can_paste = has_copied_file;
+            let block_path = file_path
+                .clone()
+                .filter(|p| {
+                    p.extension()
+                        .is_some_and(|e| e.eq_ignore_ascii_case("docx"))
+                })
+                .or(dir_path.clone());
 
-            // Every item closes the menu as part of its own state update:
-            // several of these (`create_file_at_context_menu_location`,
-            // `confirm_context_menu_delete`) already `take()` the menu
-            // themselves, and the rest call `close_file_context_menu`
-            // explicitly, so no item leaves a stale panel behind.
             div()
                 .flex()
                 .flex_col()
@@ -756,6 +647,22 @@ impl FileExplorer {
                     ))
                     .child(Self::menu_separator(p))
                 })
+                .when_some(block_path, |d, path| {
+                    let state = state_handle.clone();
+                    d.child(Self::menu_item(
+                        "ctx-block-group",
+                        "Add to block group\u{2026}",
+                        false,
+                        p,
+                        move |_, _, cx| {
+                            state.update(cx, |s, cx| {
+                                s.close_file_context_menu();
+                                s.ask_block_group(path.clone());
+                                cx.notify();
+                            });
+                        },
+                    ))
+                })
                 // ── Dir-only: open everything inside it / cut / rename it ───
                 .when_some(dir_path.clone(), |d, path| {
                     let open_all = state_handle.clone();
@@ -763,9 +670,6 @@ impl FileExplorer {
                     let cut = state_handle.clone();
                     let rename_focus_for_dir_click = rename_focus_for_click.clone();
                     let (p1, p2, p3) = (path.clone(), path.clone(), path);
-                    // Seed with the folder's full name — unlike a file, a
-                    // folder has no extension for `rename_path` to re-apply,
-                    // so there's nothing to strip off first.
                     let dir_name = p2
                         .file_name()
                         .and_then(|n| n.to_str())
@@ -857,10 +761,7 @@ impl FileExplorer {
                         state_handle.clone(),
                     );
                     let (p1, p2, p3) = (path.clone(), path.clone(), path.clone());
-                    // Seed the rename buffer with the stem, not the full file
-                    // name — `rename_path` re-applies `.docx` via
-                    // `with_docx_extension`, so the extension is never the
-                    // user's to retype (or to accidentally delete).
+                    // Seed with the stem: `rename_path` re-adds `.docx`.
                     let stem = path
                         .file_stem()
                         .and_then(|s| s.to_str())
@@ -928,10 +829,6 @@ impl FileExplorer {
                     ))
                     .child(Self::menu_separator(p))
                 })
-                // ── Paste (folders only, and only with something on the
-                // file clipboard). Labelled for what the pending entry
-                // actually is: a cut moves the original, a copy duplicates
-                // it, and the two are easy to mistake once the menu is open.
                 .when_some(dir_path.filter(|_| can_paste), |d, path| {
                     let paste = state_handle.clone();
                     let label = if pending_cut {
@@ -1022,11 +919,8 @@ impl FileExplorer {
                 .into_any_element()
         };
 
-        // The root-level dismiss handler in main_window.rs never sees editor
-        // clicks — text_editor.rs stops propagation on its own mouse-down.
-        // `on_mouse_down_out` is dispatched in the capture phase, so it fires
-        // regardless of who stops the bubble phase later. Wrapping here covers
-        // both panel branches with one handler.
+        // `on_mouse_down_out` runs in the capture phase, so it dismisses even though the editor
+        // stops propagation.
         let dismiss_state = state_handle.clone();
         deferred(
             anchored()
@@ -1050,21 +944,8 @@ impl FileExplorer {
         .into_any_element()
     }
 
-    /// Nav mode's right-click menu. Same `deferred(anchored(...))` +
-    /// `on_mouse_down_out` construction as the file tree's, since both float
-    /// over the same sidebar.
-    ///
-    /// On a heading: Select / Copy / Cut / Delete "Heading and Contents", all
-    /// four built on the single `select_heading_and_contents` +
-    /// existing-operation pairing (see `AppState::heading_contents_range`) —
-    /// Copy and Cut then dispatch the app's own `CopyAction`/`CutAction`, so
-    /// they get the rich-clipboard encoding rather than a second, plainer
-    /// copy path. Those actions are registered on `App` (globally, in
-    /// `main_window.rs`), so dispatching them from the sidebar works without
-    /// the editor holding focus.
-    ///
-    /// Always: the four "Show Heading Level N" rows, which set the view-only
-    /// `nav_max_level` filter (clicking the active level clears it).
+    /// Nav right-click menu: Select/Copy/Cut/Delete heading and contents, plus level filter rows.
+    /// Copy/Cut dispatch the global actions for rich clipboard.
     fn render_nav_context_menu(
         menu: crate::state::NavContextMenu,
         multi: Option<Vec<usize>>,
@@ -1251,12 +1132,7 @@ impl FileExplorer {
         .into_any_element()
     }
 
-    /// Applies (or, on the level that's already applied, clears) the Nav
-    /// outline's "Show Heading Level N" filter. Shared by the right-click
-    /// menu's rows and the optional 1/2/3/4 button strip, so the two can
-    /// never drift apart. Level 4 is "everything", which is what no filter
-    /// already means — so it clears rather than setting a redundant `Some(4)`
-    /// that the buttons would then paint as active.
+    /// Level 4 means no filter; clicking the active level clears it.
     fn set_nav_max_level(&mut self, level: u8) {
         self.nav_max_level = if self.nav_max_level == Some(level) || level >= 4 {
             None
@@ -1265,11 +1141,6 @@ impl FileExplorer {
         };
     }
 
-    /// One half of the Files/Nav header toggle: highlighted when it
-    /// matches the sidebar's current mode, click sets `AppState.sidebar_mode`
-    /// to `mode` otherwise. A plain closure (not `cx.listener`) since it
-    /// only ever needs `state_handle`, never `FileExplorer`'s own fields —
-    /// same pattern `render_node`'s click handlers already use.
     fn render_mode_toggle_btn(
         id: &'static str,
         icon: gpui::Svg,
@@ -1314,43 +1185,7 @@ impl FileExplorer {
             .child(label)
     }
 
-    /// Keeps Nav's collapse state on the same headings after a section
-    /// move. It's keyed by line, like the editor's folds, so without this a
-    /// collapsed heading's arrow would land on whatever slid into its line.
-    fn follow_section_move(&mut self, moved: Option<crate::document_ops::SectionMove>) {
-        if let Some(moved) = moved {
-            self.nav_collapsed = self
-                .nav_collapsed
-                .iter()
-                .map(|&line| moved.new_index(line))
-                .collect();
-        }
-    }
-
-    /// Same for a Ctrl-drag copy: headings at or past the copy shift down by
-    /// its length.
-    fn follow_section_copy(&mut self, copied: Option<std::ops::Range<usize>>) {
-        if let Some(r) = copied {
-            let n = r.len();
-            self.nav_collapsed = self
-                .nav_collapsed
-                .iter()
-                .map(|&line| if line >= r.start { line + n } else { line })
-                .collect();
-        }
-    }
-
-    /// Renders the Nav mode's heading outline: every line in the active tab
-    /// whose `Paragraph.heading` is 1–4 (Pocket/Hat/Block/Tag — set by
-    /// `AppState::apply_card_style`), nested by actual document structure
-    /// (see `build_nav_entries`) rather than raw heading level, so a
-    /// heading's collapse arrow hides exactly the headings between it and
-    /// its next sibling — not an unrelated, fixed set of "everything at a
-    /// deeper type". Clicking a row's text jumps the editor to that line
-    /// via `AppState::jump_to_line`; clicking its arrow (present only when
-    /// it has nested headings) toggles `self.nav_collapsed` instead. Shows
-    /// a placeholder message instead of an empty list when the active tab
-    /// has no headings yet.
+    /// Outline nested by document structure, not raw heading level.
     fn render_nav_tree(
         &self,
         state_handle: &Entity<AppState>,
@@ -1362,11 +1197,7 @@ impl FileExplorer {
             return div().into_any_element();
         };
 
-        // content and paragraphs are always kept 1:1 (one paragraph per
-        // line) — the same pairing wikifi_export.rs's own heading walk uses.
-        // `nav_max_level` (the "Show Heading Level N" filter) is applied right
-        // here, before any tree building — see the field's own doc comment for
-        // why it isn't expressed as a bulk collapse instead.
+        // content and paragraphs are 1:1. The level filter applies before tree building.
         let headings = nav_headings(
             &tab.document.content(),
             tab.document.paragraphs(),
@@ -1375,10 +1206,6 @@ impl FileExplorer {
             self.nav_search_text,
         );
 
-        // Right-click on empty Nav space — offers only the "Show Heading
-        // Level" rows, since there's no heading under the cursor to act on.
-        // Shared by the placeholder and the list, so the level filter is
-        // reachable even from a document with nothing (left) to show.
         let background_right_click = {
             let state_clone = state_handle.clone();
             move |ev: &MouseDownEvent, _window: &mut Window, cx: &mut App| {
@@ -1411,7 +1238,14 @@ impl FileExplorer {
                 .into_any_element();
         }
 
-        let entries = build_nav_entries(&headings, &self.nav_collapsed);
+        let tab_id = tab.id;
+        let keys = heading_keys(&tab.document.content(), tab.document.paragraphs());
+        let collapsed: HashSet<usize> = keys
+            .iter()
+            .filter(|(_, key)| self.nav_collapsed.contains(&(tab_id, (*key).clone())))
+            .map(|(&line, _)| line)
+            .collect();
+        let entries = build_nav_entries(&headings, &collapsed);
         // Display-only, recomputed from the current paragraphs each render.
         let card_nums = if state.preferences().card_numbers {
             crate::document_ops::card_numbers(tab.document.paragraphs())
@@ -1419,13 +1253,7 @@ impl FileExplorer {
             Vec::new()
         };
 
-        // Which row the cursor is currently "inside" — the last shown heading
-        // at or before the cursor's line. Because `entries` is already the
-        // filtered, non-collapsed set, scanning it (rather than the raw
-        // heading list) is what makes this land on "whichever the lowest level
-        // currently shown is": when a Tag is hidden by the level filter or by
-        // a collapsed parent, the nearest ancestor that *is* shown highlights
-        // instead of nothing at all.
+        // Highlights the last *shown* heading at or before the cursor.
         let active_line_idx = current_nav_line_idx(&entries, state.cursor_line_col().0);
         let visible: std::rc::Rc<[usize]> = entries.iter().map(|e| e.line_idx).collect();
 
@@ -1438,7 +1266,8 @@ impl FileExplorer {
             .children(entries.into_iter().map(|entry| {
                 let indent = px((entry.depth as f32) * 16.0);
                 let line_idx = entry.line_idx;
-                let is_collapsed = self.nav_collapsed.contains(&line_idx);
+                let is_collapsed = collapsed.contains(&line_idx);
+                let collapse_key = keys.get(&line_idx).map(|key| (tab_id, key.clone()));
                 let is_current = active_line_idx == Some(line_idx);
                 let is_selected = self.nav_selected.contains(&line_idx);
                 let visible = visible.clone();
@@ -1451,11 +1280,7 @@ impl FileExplorer {
                     .flex_row()
                     .items_center()
                     .h(px(24.0))
-                    // Same treatment the file list already gives the open
-                    // file — fill plus an accent bar on the leading edge —
-                    // so "where am I" reads the same way in both sidebar
-                    // modes. The indent is reduced by the bar's own width so
-                    // adding it doesn't shift the row's text sideways.
+                    // Accent bar like the open file; indent reduced so text doesn't shift.
                     .bg(if is_selected {
                         rgb(p.accent_wash)
                     } else if is_current {
@@ -1471,10 +1296,7 @@ impl FileExplorer {
                     })
                     .pl(indent + px(space::SM - 2.0))
                     .pr(px(space::SM))
-                    // Drag a heading onto another to move its whole section
-                    // (everything up to the next heading of equal or higher
-                    // rank) directly above that one. The accent line along
-                    // this row's top edge is where it will land.
+                    // Drag moves the whole section above the target.
                     .on_drag(
                         NavHeadingDrag {
                             line_idx,
@@ -1489,23 +1311,16 @@ impl FileExplorer {
                     .on_drop(cx.listener(move |this, drag: &NavHeadingDrag, window, cx| {
                         // ponytail: no "+" drag preview; add it if users ask.
                         let copy = window.modifiers().secondary();
-                        let (moved, copied) = this.state.update(cx, |s, cx| {
-                            let r = if copy {
-                                (None, s.copy_heading_section(drag.line_idx, line_idx))
+                        this.state.update(cx, |s, cx| {
+                            if copy {
+                                s.copy_heading_section(drag.line_idx, line_idx);
                             } else {
-                                (s.move_heading_section(drag.line_idx, line_idx), None)
-                            };
+                                s.move_heading_section(drag.line_idx, line_idx);
+                            }
                             cx.notify();
-                            r
                         });
-                        this.follow_section_move(moved);
-                        this.follow_section_copy(copied);
                         cx.notify();
                     }))
-                    // Right-click a heading: the Select/Copy/Cut/Delete
-                    // "Heading and Contents" items, plus the level rows.
-                    // stop_propagation so the list's own background
-                    // right-click handler doesn't retarget it to Background.
                     .on_mouse_down(
                         MouseButton::Right,
                         move |ev: &MouseDownEvent, _window, cx| {
@@ -1520,10 +1335,7 @@ impl FileExplorer {
                             });
                         },
                     )
-                    // Arrow: only present when this heading has nested
-                    // headings to collapse. A fixed-width spacer otherwise,
-                    // so leaf headings' text still lines up with siblings
-                    // that do have one.
+                    // Spacer keeps leaf headings aligned.
                     .child(if entry.has_children {
                         let arrow_id = ElementId::named_usize("nav-arrow", line_idx);
                         div()
@@ -1534,8 +1346,10 @@ impl FileExplorer {
                             .text_xs()
                             .text_color(rgb(p.text_muted))
                             .on_click(cx.listener(move |this, _ev, _window, cx| {
-                                if !this.nav_collapsed.remove(&line_idx) {
-                                    this.nav_collapsed.insert(line_idx);
+                                if let Some(key) = &collapse_key {
+                                    if !this.nav_collapsed.remove(key) {
+                                        this.nav_collapsed.insert(key.clone());
+                                    }
                                 }
                                 cx.notify();
                             }))
@@ -1590,10 +1404,7 @@ impl FileExplorer {
                             }),
                     )
             }))
-            // Below the last heading: drop a heading here to move its section
-            // to the bottom of the document. Tall enough to hit easily even
-            // when the list fills the panel; the accent line on its top edge
-            // marks the spot, same as dropping onto a heading.
+            // Drop target for moving a section to the end.
             .child(
                 div()
                     .id("nav-drop-end")
@@ -1603,18 +1414,15 @@ impl FileExplorer {
                     })
                     .on_drop(cx.listener(|this, drag: &NavHeadingDrag, window, cx| {
                         let copy = window.modifiers().secondary();
-                        let (moved, copied) = this.state.update(cx, |s, cx| {
-                            let r = if copy {
+                        this.state.update(cx, |s, cx| {
+                            if copy {
                                 // Past the end clamps to "append".
-                                (None, s.copy_heading_section(drag.line_idx, usize::MAX))
+                                s.copy_heading_section(drag.line_idx, usize::MAX);
                             } else {
-                                (s.move_heading_section_to_end(drag.line_idx), None)
-                            };
+                                s.move_heading_section_to_end(drag.line_idx);
+                            }
                             cx.notify();
-                            r
                         });
-                        this.follow_section_move(moved);
-                        this.follow_section_copy(copied);
                         cx.notify();
                     })),
             )
@@ -1622,9 +1430,7 @@ impl FileExplorer {
     }
 }
 
-/// Nav multi-select click: plain click selects only `line`; `toggle`
-/// (Ctrl/Cmd) adds or removes it; `shift` selects the `visible` lines between
-/// `anchor` and `line`. Non-shift clicks move the anchor.
+/// Click selects, Ctrl/Cmd toggles, Shift selects the visible range.
 fn apply_nav_click(
     selected: &mut BTreeSet<usize>,
     anchor: &mut Option<usize>,
@@ -1652,16 +1458,7 @@ fn apply_nav_click(
     }
 }
 
-/// Which Nav row the cursor is currently inside: the last shown heading at or
-/// before `cursor_line`, or `None` when the cursor sits above the first one.
-///
-/// Beta feedback: "highlight the tag which you are currently operating in on
-/// the nav pane, or whichever the lowest level currently shown is". Taking
-/// `entries` — the already filtered and un-collapsed rows — rather than the
-/// raw heading list is what delivers the second half of that: when the Tag the
-/// cursor is really in is hidden behind the "Show Heading Level" filter or a
-/// collapsed parent, the nearest *visible* ancestor highlights instead of
-/// nothing at all.
+/// Last shown heading at or before the cursor, so a hidden Tag highlights its visible ancestor.
 fn current_nav_line_idx(entries: &[NavEntry], cursor_line: usize) -> Option<usize> {
     entries
         .iter()
@@ -1675,24 +1472,34 @@ fn current_nav_line_idx(entries: &[NavEntry], cursor_line: usize) -> Option<usiz
 struct NavEntry {
     line_idx: usize,
     text: String,
-    /// Nesting depth from actual document structure (0 = no ancestor
-    /// heading), NOT the raw `heading` level — a Tag with no preceding
-    /// Pocket/Hat/Block ancestor sits at depth 0, not depth 3.
+    /// Depth from document structure, not the raw heading level.
     depth: usize,
-    /// True when the next heading in document order has a numerically
-    /// greater `heading` value (i.e. is nested under this one) — controls
-    /// whether this row gets a collapse arrow at all.
     has_children: bool,
 }
 
-/// Turns a flat, document-order list of `(line_idx, heading_level, text)`
-/// into the actual tree Nav's collapse arrows operate on, using the same
-/// "a heading's children are everything up to the next heading at an
-/// equal-or-shallower level" rule Markdown/VSCode outline views use for a
-/// flat heading list. `collapsed` filters out any heading whose nearest
-/// collapsed ancestor's subtree it falls inside — nested collapse state is
-/// preserved even while hidden (an inner collapse isn't lost when its
-/// outer ancestor re-expands, since `collapsed` itself is untouched here).
+/// (level, text, occurrence among identical headings).
+type HeadingKey = (u8, String, usize);
+
+fn heading_keys(
+    content: &str,
+    paragraphs: &[crate::document::Paragraph],
+) -> HashMap<usize, HeadingKey> {
+    let mut seen: HashMap<(u8, &str), usize> = HashMap::new();
+    content
+        .split('\n')
+        .zip(paragraphs)
+        .enumerate()
+        .filter(|(_, (_, p))| p.heading != 0)
+        .map(|(line, (text, p))| {
+            let n = seen.entry((p.heading, text)).or_insert(0);
+            *n += 1;
+            (line, (p.heading, text.to_string(), *n))
+        })
+        .collect()
+}
+
+/// Flat headings to tree (children run to the next equal-or-shallower heading); inner collapse
+/// state survives an outer one.
 fn build_nav_entries(
     headings: &[(usize, u8, String)],
     collapsed: &HashSet<usize>,
@@ -1731,10 +1538,7 @@ fn build_nav_entries(
     entries
 }
 
-/// Nav search filter: the `line_idx` values to show for `query` — matches
-/// plus their ancestors, so each match stays in context. With `content`, a
-/// heading also matches when its section body contains `query`. Empty query
-/// shows everything. See `build_nav_entries` for the heading list shape.
+/// Matches plus their ancestors; with `content`, section bodies are searched too.
 fn nav_filter(
     headings: &[(usize, u8, String)],
     content: Option<&[crate::document::Paragraph]>,
@@ -1773,9 +1577,7 @@ fn nav_filter(
     keep
 }
 
-/// The outline rows to show: headings at or above `max_level`, narrowed by
-/// `nav_filter` for `query` (both filters apply). `search_text` also
-/// searches inside each section. `content` and `paragraphs` are 1:1.
+/// Level filter and search both apply.
 fn nav_headings(
     content: &str,
     paragraphs: &[crate::document::Paragraph],
@@ -1800,19 +1602,7 @@ fn nav_headings(
 
 impl Render for FileExplorer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        /*
-         * Renders the sidebar as a fixed-width 240px panel with two modes
-         * (AppState.sidebar_mode), both toggled by the same Files/Nav
-         * button pair in the header (and mirrored by the ribbon's own Nav
-         * button, formatting_ribbon.rs):
-         *   • Files: working-directory name + refresh/+ buttons, body is
-         *     the scrollable file tree built by render_node().
-         *   • Nav:   active tab's title, no refresh/+ (not applicable),
-         *     body is the heading outline built by render_nav_tree().
-         *
-         * The scroll container requires `.id()` before `.overflow_y_scroll()` because
-         * scroll state is tracked per-element-ID in GPUI.
-         */
+        // `.id()` must precede `.overflow_y_scroll()`.
         let state = self.state.read(cx);
         let active_tab_id = state
             .workspace()
@@ -2028,13 +1818,7 @@ impl Render for FileExplorer {
                             .child(title)
                     }),
             )
-            // ── Nav heading-fold buttons (Settings → Toggle Features) ────────
-            // Its own strip below the header rather than inside it: the header
-            // is a fixed 44px already carrying two lines of text and four
-            // buttons. This row carries the bottom rule, so it reads as "under
-            // the folder name, above the line" — where the feature was asked
-            // for. Runs the same `set_nav_max_level` the right-click menu's
-            // rows do, so the two can't disagree about what's showing.
+            // ── Nav heading-fold buttons ──
             .when(sidebar_mode == SidebarMode::Nav && nav_fold_buttons, |d| {
                 d.child(
                     div()
@@ -2047,9 +1831,6 @@ impl Render for FileExplorer {
                         .border_b_1()
                         .border_color(rgb(p.border))
                         .children((1u8..=4).map(|level| {
-                            // Level 4 shows everything, which is the same as
-                            // no filter — so it's the button that reads active
-                            // when nothing is filtered.
                             let is_active = nav_max_level.unwrap_or(4) == level;
                             div()
                                 .id(ElementId::named_usize("nav-fold-btn", level as usize))
@@ -2082,9 +1863,7 @@ impl Render for FileExplorer {
                         })),
                 )
             })
-            // ── Nav search (E11): query field and "in text" toggle ───────────
-            // Styled like the find bar's field; it draws its own caret since
-            // GPUI has no text input.
+            // ── Nav search: GPUI has no text input, so it draws its own caret ──
             .when(sidebar_mode == SidebarMode::Nav, |d| {
                 let focused = self.nav_focus.is_focused(window);
                 let search_text = self.nav_search_text;
@@ -2167,9 +1946,7 @@ impl Render for FileExplorer {
                         ),
                 )
             })
-            // ── Body: file tree or heading outline, depending on sidebar_mode ──
-            // `.id()` must come before `.overflow_y_scroll()` because GPUI tracks
-            // scroll position per unique element ID.
+            // ── Body: file tree or outline; `.id()` must precede `.overflow_y_scroll()` ──
             .child(match sidebar_mode {
                 SidebarMode::Files => {
                     div()
@@ -2177,10 +1954,6 @@ impl Render for FileExplorer {
                         .flex_1()
                         .overflow_y_scroll()
                         .py(px(space::XS))
-                        // Right-click on empty space (not a file/dir row, which
-                        // stop_propagation()s its own right-click first) — "New
-                        // File" creates at the tree's root; "Delete" has
-                        // nothing to act on.
                         .on_mouse_down(MouseButton::Right, {
                             let state_clone = state_handle.clone();
                             move |ev, _window, cx| {
@@ -2230,12 +2003,7 @@ impl Render for FileExplorer {
                     el.child(Self::render_nav_context_menu(menu, multi, p, &state_handle, cx))
                 },
             )
-            // ── Resize handle ────────────────────────────────────────────────
-            // A thin strip on the sidebar's right edge (the border shared
-            // with the text editor). Dragging it fires MainWindow's
-            // `on_drag_move::<SidebarResizePayload>` (main_window.rs), which
-            // covers the whole window so the drag keeps tracking even if
-            // the cursor slips off this 4px strip mid-drag.
+            // ── Resize handle: drag is handled window-wide in main_window.rs ──
             .child(
                 div()
                     .id("sidebar-resize-handle")
@@ -2258,15 +2026,24 @@ impl Render for FileExplorer {
 
 #[cfg(test)]
 mod tests {
-    // Import only what's needed, not `super::*` — file_explorer.rs has
-    // `use gpui::*;` at module scope, and gpui exports its own `test`
-    // attribute macro (for async GPUI tests) that shadows std's `#[test]`
-    // and sends the test-attribute expansion into infinite recursion if
-    // it's in scope here (same fix as text_editor.rs's own test module).
+    // Not `super::*`: gpui's `test` macro would shadow std's `#[test]`.
     use super::{
-        apply_nav_click, build_nav_entries, current_nav_line_idx, nav_filter, nav_headings,
+        apply_nav_click, build_nav_entries, current_nav_line_idx, heading_keys, nav_filter,
+        nav_headings,
     };
     use std::collections::{BTreeSet, HashSet};
+
+    #[test]
+    fn heading_keys_follow_a_heading_when_lines_shift() {
+        let h = |heading| crate::document::Paragraph {
+            heading,
+            ..Default::default()
+        };
+        let before = heading_keys("A\nA", &[h(1), h(1)]);
+        let after = heading_keys("body\nA\nA", &[h(0), h(1), h(1)]);
+        assert_ne!(before[&0], before[&1]);
+        assert_eq!((&before[&0], &before[&1]), (&after[&1], &after[&2]));
+    }
 
     #[test]
     fn plain_click_selects_one_and_toggle_adds_and_removes() {
@@ -2289,9 +2066,6 @@ mod tests {
         assert_eq!(sel, [2, 5, 9].into_iter().collect());
     }
 
-    /// (line_idx, heading_level, text) shorthand matching build_nav_entries'
-    /// own input shape, so test cases read as close to real headings as
-    /// possible without pulling in AppState/Paragraph.
     fn h(line_idx: usize, level: u8, text: &str) -> (usize, u8, String) {
         (line_idx, level, text.to_string())
     }
@@ -2328,9 +2102,6 @@ mod tests {
 
     #[test]
     fn a_tag_with_no_ancestor_sits_at_depth_zero_not_its_type_level() {
-        // A lone Tag (heading level 4) with nothing before it has no
-        // ancestor at all — it should render flush left, not indented as
-        // if it were nested three levels deep by raw type.
         let headings = vec![h(0, 4, "orphan tag")];
         let entries = build_nav_entries(&headings, &HashSet::new());
 
@@ -2377,11 +2148,6 @@ mod tests {
 
     #[test]
     fn collapsing_outer_heading_preserves_inner_collapse_state() {
-        // A Pocket containing a Hat, which itself contains a Block. Collapse
-        // both; only the Pocket's collapse should determine what's hidden
-        // right now, but the Hat's own collapsed flag must survive being
-        // hidden, so re-expanding the Pocket alone doesn't also silently
-        // re-expand the Hat.
         let headings = vec![h(0, 1, "Pocket"), h(1, 2, "Hat"), h(2, 3, "Block")];
         let mut collapsed = HashSet::new();
         collapsed.insert(0); // Pocket collapsed
@@ -2413,7 +2179,7 @@ mod tests {
         assert!(!entries[1].has_children); // Tag itself has nothing nested under it
     }
 
-    // ── current nav row (beta feedback: highlight the tag you are in) ────────
+    // ── current nav row ──
 
     #[test]
     fn current_nav_row_is_the_last_heading_at_or_before_the_cursor() {
@@ -2434,9 +2200,6 @@ mod tests {
         assert_eq!(current_nav_line_idx(&entries, 0), None);
     }
 
-    /// The "or whichever the lowest level currently shown is" half of the
-    /// request: with the Tag's parent collapsed, the Tag has no row to
-    /// highlight, so the visible ancestor takes it rather than nothing.
     #[test]
     fn current_nav_row_falls_back_to_the_nearest_visible_ancestor() {
         let headings = vec![h(0, 1, "Pocket"), h(4, 2, "Hat"), h(9, 4, "Tag")];
@@ -2494,7 +2257,6 @@ mod tests {
         assert_eq!(nav_filter(&headings, None, "GROW").len(), 1);
     }
 
-    // Review Focus 4: the level filter and the search both apply.
     #[test]
     fn nav_headings_applies_level_filter_and_query() {
         let paras = vec![

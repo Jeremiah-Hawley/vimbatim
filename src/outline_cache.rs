@@ -43,16 +43,20 @@ pub struct OutlineCache {
 }
 
 impl OutlineCache {
+    /// The cached file, if it hasn't changed on disk since.
+    pub fn get(&self, path: &Path, stamp: Option<DiskStamp>) -> Option<Arc<Vec<Paragraph>>> {
+        let (at, paragraphs) = self.entries.get(path)?;
+        (*at == stamp).then(|| paragraphs.clone())
+    }
+
     pub fn get_or_parse_with(
         &mut self,
         path: &Path,
         stamp: Option<DiskStamp>,
         parse: impl FnOnce(&Path) -> Result<Vec<Paragraph>, String>,
     ) -> Result<Arc<Vec<Paragraph>>, String> {
-        if let Some((s, v)) = self.entries.get(path) {
-            if *s == stamp {
-                return Ok(v.clone());
-            }
+        if let Some(v) = self.get(path, stamp) {
+            return Ok(v);
         }
         let v = Arc::new(parse(path)?);
         self.entries.insert(path.to_path_buf(), (stamp, v.clone()));

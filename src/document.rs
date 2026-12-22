@@ -136,6 +136,38 @@ impl DocumentBuffer {
         (p_idx, r_idx, offset)
     }
 
+    /// Whether changing `[start, end)` would alter part of a table. Deleting whole rows doesn't.
+    pub fn edit_hits_table(&self, start: usize, end: usize) -> bool {
+        if self.paragraphs.iter().all(|p| p.table.is_none()) {
+            return false;
+        }
+        let index = self.plain_text_index();
+        let line = |i: usize| {
+            let from = index.paragraph_starts[i];
+            (from, index.paragraph_starts[i + 1])
+        };
+        let first = self.resolve_position(start).0;
+        let last = self.resolve_position(end).0;
+        // Whole lines: the line `end` sits at the start of stays as it is.
+        let whole_lines = start < end && start == line(first).0 && end == line(last).0;
+        (first..=last).any(|i| {
+            let (from, next) = line(i);
+            // `next` is past the '\n', except after the last paragraph.
+            let to = next - usize::from(i + 1 < self.paragraphs.len());
+            self.paragraphs[i].table.is_some()
+                && !(whole_lines && i == last)
+                && (start == end || start > from || end < to)
+        })
+    }
+
+    /// Whether `[start, end]` touches any table row.
+    pub fn has_table_in(&self, start: usize, end: usize) -> bool {
+        let (first, last) = (self.resolve_position(start).0, self.resolve_position(end).0);
+        self.paragraphs[first..=last]
+            .iter()
+            .any(|p| p.table.is_some())
+    }
+
     /// Plain text derived from the canonical rich paragraph representation.
     pub fn content(&self) -> String {
         self.plain_text_index().text.clone()
@@ -176,7 +208,7 @@ impl Default for DocumentBuffer {
             runs: vec![Run::default()],
             heading: 0,
             alignment: Alignment::default(),
-            unsupported_xml: None,
+            ..Default::default()
         }])
     }
 }
@@ -187,15 +219,8 @@ impl From<usize> for TabId {
     }
 }
 
-/// A named debate style a run carries, independent of the visual formatting
-/// that style happens to apply.
-///
-/// Pocket/Hat/Block/Tag were previously identified only by
-/// `Paragraph.heading`, and Cite and Analytic by nothing at all — they were
-/// recognised by pattern-matching bold + a configured font size + a color,
-/// which mistakes any hand-formatted text that happens to match. A marker
-/// makes the intent explicit and survives a round-trip through the .docx as a
-/// `<w:rStyle>` reference.
+/// Named debate style marker, so detection doesn't guess from formatting; round-trips as
+/// `<w:rStyle>`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CardStyle {
     Pocket,
@@ -208,13 +233,7 @@ pub enum CardStyle {
 }
 
 impl CardStyle {
-    /// The `<w:rStyle w:val>` id written into the document.
-    ///
-    /// Namespaced so it cannot collide with a style a real Word document
-    /// defines. Word ignores a reference to a style id it doesn't know, so
-    /// these are harmless in any other editor — and this parser reads the id
-    /// back directly rather than resolving it through `styles.xml`, so the
-    /// marker survives even though nothing defines it there.
+    /// `<w:rStyle w:val>` id. Word ignores unknown ids; the parser reads it back directly.
     pub fn style_id(&self) -> &'static str {
         match self {
             CardStyle::Pocket => "VimbatimPocket",
@@ -227,21 +246,8 @@ impl CardStyle {
         }
     }
 
-    /// The `<w:rStyle>` id to write into a `.docx` for this style, or `None`
-    /// when nothing should be written.
-    ///
-    /// Pocket/Hat/Block/Tag write nothing: real Verbatim puts no run-level
-    /// style on them at all (verified against
-    /// `Verbatim_Formatting_To_Compare_To.docx` — their identity is entirely
-    /// `<w:pStyle w:val="HeadingN">`), and `from_heading` re-derives the marker
-    /// from the heading level at parse. Emitting `VimbatimPocket` and friends
-    /// only ever produced four `<w:rStyle>` references to styles that existed
-    /// in no stylesheet.
-    ///
-    /// Cite and Emphasis take Verbatim's own ids, so a card written here is the
-    /// same thing to Verbatim that one written there is. Analytic has no
-    /// Verbatim equivalent and keeps this app's id — defined in
-    /// `build_new_doc_styles_xml` so it resolves.
+    /// `None` for Pocket/Hat/Block/Tag: real Verbatim marks those only with `<w:pStyle>`. Cite and
+    /// Emphasis use Verbatim's ids; Analytic is defined in `build_new_doc_styles_xml`.
     pub fn docx_rstyle_id(&self) -> Option<&'static str> {
         match self {
             CardStyle::Pocket | CardStyle::Hat | CardStyle::Block | CardStyle::Tag => None,
@@ -259,14 +265,8 @@ impl CardStyle {
             "VimbatimAnalytic" | "AnalyticChar" | "Analytic" => Some(CardStyle::Analytic),
             "UndertagChar" | "Undertag" => Some(CardStyle::Undertag),
 
-            // LEGACY (remove once no file in circulation predates the switch
-            // to Verbatim's style ids — see `docx_rstyle_id`). Read-only: none
-            // of these four are written any more, and `VimbatimCite` is
-            // superseded by `Style13ptBold`, so every file converts on its next
-            // save. Dropping this arm early would silently strip the Cite
-            // marker from every document this app has already written — the
-            // direct bold and size would still look right, so nothing would
-            // announce it.
+            // LEGACY read-only ids from older saves; dropping these strips Cite from those
+            // documents.
             "VimbatimPocket" => Some(CardStyle::Pocket),
             "VimbatimHat" => Some(CardStyle::Hat),
             "VimbatimBlock" => Some(CardStyle::Block),
@@ -276,9 +276,6 @@ impl CardStyle {
         }
     }
 
-    /// The card style a Word heading level corresponds to, for documents
-    /// written elsewhere that carry `<w:pStyle w:val="Heading N"/>` but none
-    /// of this app's own markers.
     pub fn from_heading(level: u8) -> Option<CardStyle> {
         match level {
             1 => Some(CardStyle::Pocket),
@@ -290,21 +287,22 @@ impl CardStyle {
     }
 }
 
-/// The list style a paragraph carries, if any. `level` is always 0 in
-/// Phase 1 (single-level); Phase 2 uses 0-8, matching Word's own `w:ilvl`
-/// range.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ListItem {
+    /// The list's style at level 0.
     pub kind: ListKind,
     pub level: u8,
+    /// This level's own style, when the file gives one that `ListKind::at_level` wouldn't.
+    pub marker: Option<ListKind>,
 }
 
-/// One of the 13 real-Word list styles this app supports, exactly matching
-/// the reference file `Lists.docx`'s four examples (a plain bulleted list,
-/// a plain numbered list, six distinct bullet options, seven distinct
-/// number options). No open-ended "custom" variant — an unrecognized
-/// foreign list is classified to the nearest of these via
-/// `ListKind::classify`, never dropped or stored raw.
+impl ListItem {
+    pub fn marker_kind(&self) -> ListKind {
+        self.marker
+            .unwrap_or_else(|| self.kind.at_level(self.level))
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ListKind {
     BulletSolid,
@@ -323,10 +321,6 @@ pub enum ListKind {
 }
 
 impl ListKind {
-    /// `true` for the six bullet variants, `false` for the seven number
-    /// variants — used by the gallery UI to pick which button's menu a
-    /// style belongs in, and by marker rendering to decide whether to
-    /// paint a fixed glyph or a computed ordinal.
     pub fn is_bullet(&self) -> bool {
         matches!(
             self,
@@ -339,10 +333,21 @@ impl ListKind {
         )
     }
 
-    /// Resolves a parsed `(numFmt, lvlText, font)` triple to the nearest of
-    /// the 13 supported styles, per the exact fallback order in
-    /// `docs/superpowers/specs/2026-08-11-lists-design.md`'s "Data model"
-    /// section — never drops or represents a foreign list as raw data.
+    /// Word's default marker below level 0; must match `docx_parser::cascade_level_xml`.
+    pub fn at_level(self, level: u8) -> ListKind {
+        match (level, self.is_bullet()) {
+            (0, _) => self,
+            (1 | 4 | 7, true) => ListKind::BulletHollow,
+            (2 | 5 | 8, true) => ListKind::BulletSolidBox,
+            (_, true) => ListKind::BulletSolid,
+            (1 | 4 | 7, false) => ListKind::NumberLowerLetterDot,
+            (2 | 5 | 8, false) => ListKind::NumberLowerRoman,
+            (_, false) => ListKind::NumberDecimalDot,
+        }
+    }
+
+    /// Maps a foreign list's (numFmt, lvlText, font) to the nearest supported style; never drops
+    /// it.
     pub fn classify(num_fmt: &str, lvl_text: &str, font: Option<&str>) -> ListKind {
         match (num_fmt, lvl_text, font) {
             ("bullet", "\u{f0b7}", Some("Symbol")) => ListKind::BulletSolid,
@@ -413,18 +418,11 @@ pub struct FootnoteRef {
     pub id: String,
 }
 
-/// A single formatting run within a paragraph — the smallest unit of text with
-/// consistent styling. Word documents split paragraphs into runs whenever
-/// formatting changes (e.g., switching from plain to bold text).
-///
-/// Derives `Clone` so a tab's live `paragraphs` can be snapshotted into
-/// `undo_stack`/`redo_stack` alongside `content` (rich-text formatting plan,
-/// Phase 1) — none of these fields are expensive to clone.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct Run {
     pub text: String,
     pub bold: bool,
-    /// `<w:i/>` (rich-text formatting plan, Phase 1).
+    /// `<w:i/>`
     pub italic: bool,
     pub underline: bool,
     pub double_underline: bool,
@@ -432,7 +430,7 @@ pub struct Run {
     pub highlight: bool,
     pub highlight_color: String,
     pub size: u16,
-    /// `<w:rFonts w:ascii="...">` — `None` means "inherit the document
+    /// `<w:rFonts>`'s Latin font — `None` means "inherit the document
     /// default", same convention as `color` below.
     pub font: Option<String>,
     /// `<w:color w:val="RRGGBB">`, Word's own hex format. `None` (or
@@ -444,38 +442,26 @@ pub struct Run {
     pub whitespace_preserve: bool,
     /// The debate style this run was given, if any. See `CardStyle`.
     pub style: Option<CardStyle>,
-    /// Set by `AppState::apply_emphasis_style` — the Emphasis button's own
-    /// marker, independent of `bold`/`underline`/`box_format` (which
-    /// combination it applied is user-configurable and not itself proof the
-    /// text is "emphasized"). `remove_emphasis` reads this directly rather
-    /// than guessing from formatting.
     pub emphasis: bool,
-    /// The small inline emphasis box (rendered as a border directly on the
-    /// run's span — see `text_editor::apply_run_style`), distinct from
-    /// `box_format`'s paragraph-wide Pocket box.
+    /// Inline emphasis box around the run, unlike the paragraph-wide `box_format`.
     pub emphasis_boxed: bool,
     /// An inline picture this run holds. Its place in the text is one
     /// `OBJECT_CHAR` in `text`; see `Drawing`.
     pub drawing: Option<Drawing>,
-    /// `<w:vertAlign>`: superscript or subscript (rich-text plan, Phase 9 Task 1a).
+    /// `<w:vertAlign>`
     pub vert_align: VertAlign,
     /// The note this run refers to (its text is one `OBJECT_CHAR`).
     pub footnote: Option<FootnoteRef>,
+    /// Ids of the Word comments covering this run; saving writes each one's range around the runs
+    /// that still carry it.
+    pub comments: Vec<String>,
 }
 
-/// Stands in for an inline picture in a paragraph's text — U+FFFC, Unicode's
-/// own "object replacement character". Giving the picture one real character
-/// is what lets it be laid out, selected, deleted and undone like any other
-/// text, and keeps it attached to its run when the paragraph around it is
-/// edited.
+/// Stands in for an inline picture (U+FFFC) so it can be selected, edited and undone like text.
 pub const OBJECT_CHAR: char = '\u{FFFC}';
 
-/// An inline picture (`<w:drawing>`) read from a .docx.
-///
-/// The original element is kept verbatim and written back unchanged on save,
-/// so everything Vimbatim doesn't model about it (cropping, effects, alt
-/// text) survives. The image bytes stay in the original file's
-/// `word/media/`, found through `embed` (`docx_parser::image_bytes`).
+/// The original `<w:drawing>` is written back verbatim; image bytes stay in the source
+/// `word/media/`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Drawing {
     /// The whole `<w:drawing>…</w:drawing>` element.
@@ -506,18 +492,26 @@ pub struct Paragraph {
     pub alignment: Alignment, // left, center, right, justify
     /// The list style/level this paragraph carries, if any. See `ListItem`.
     pub list: Option<ListItem>,
-    /// Raw inner XML (everything between `<w:p...>` and `</w:p>`), captured
-    /// at parse time only when this paragraph contains one of a narrow,
-    /// explicit list of elements the app doesn't model (hyperlinks, inline
-    /// drawings, field codes, custom-mark note references) — see
-    /// `parse_document_xml`'s `UNSUPPORTED_INLINE_TAGS`. `Some` means
-    /// `rebuild_document_xml` re-emits this verbatim instead of rebuilding
-    /// from `runs`/`heading`/`alignment`. Cleared to `None` the instant this
-    /// paragraph is actually edited (`document_ops.rs`'s mutation choke
-    /// points), at which point whatever exotic content it had is
-    /// permanently, deliberately dropped — there's no way to keep e.g. a
-    /// hyperlink's target in sync with retyped text.
+    /// Raw paragraph XML, kept only for unmodelled inline elements and re-emitted on save. Cleared
+    /// (and that content dropped) once the paragraph is edited.
     pub unsupported_xml: Option<String>,
+    /// Set when this paragraph shows one row of a Word table. The row is read-only: saving writes
+    /// this XML, whatever `runs` says.
+    pub table: Option<TableRow>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TableRow {
+    /// Shared by the rows of one table, and compared by pointer to tell neighbouring tables apart.
+    pub table: std::sync::Arc<TableShell>,
+    pub xml: std::sync::Arc<str>,
+}
+
+/// A table's XML before its first row and after its last.
+#[derive(Debug, Default, PartialEq)]
+pub struct TableShell {
+    pub open: String,
+    pub close: String,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -529,15 +523,8 @@ pub enum Alignment {
     Justify,
 }
 
-/// for everything that doesn't override them.
-///
-/// Read so a document written in Word or Verbatim renders here with *its*
-/// defaults rather than this app's settings. It is deliberately kept as a
-/// document-level fallback and never folded into `Run`s: `run.size == 0` and
-/// `run.font == None` mean "inherit", and that is what keeps a saved file free
-/// of a redundant `<w:sz>` and `<w:rFonts>` on every single run. Baking these
-/// in would write them back out and freeze the document's default at whatever
-/// it happened to be the first time it was opened.
+/// Document defaults. Never fold into `Run`s: size 0 / font None mean "inherit" and must stay
+/// unwritten.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct DocDefaults {
     /// `<w:rPrDefault>`'s `<w:rFonts w:ascii>`, when the document names one.
@@ -547,19 +534,7 @@ pub struct DocDefaults {
     pub size: u16,
 }
 
-/// The settings-derived numbers a freshly created `.docx` bakes into its
-/// `word/styles.xml`: the document-wide defaults, each card style's size, and
-/// what Emphasis means here.
-///
-/// Passed in rather than read from `AppState`, because this module
-/// deliberately doesn't depend on `state`. `Default` holds the same constants
-/// `CardStyleKind::font_size` falls back to, so a caller with no settings to
-/// hand — a test, or a crash snapshot — still writes a conventional document.
-///
-/// The point of routing these through here at all is that Word had no idea
-/// what a Vimbatim document's defaults were: with no `<w:docDefaults>` it
-/// applied its own, which differ by Word version, so a blank document created
-/// here and one created in Verbatim didn't agree on body size or line spacing.
+/// Settings baked into a new .docx's styles.xml (without them Word applies its own defaults).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct NewDocStyle {
     /// Body text size, half-points (`normal_text_size`).
@@ -572,9 +547,6 @@ pub struct NewDocStyle {
     pub block_size: u16,
     pub tag_size: u16,
     pub cite_size: u16,
-    /// What Emphasis applies, so the `Emphasis` character style written into
-    /// the document matches what this app actually does rather than copying
-    /// Verbatim's fixed definition.
     pub emphasis_bold: bool,
     pub emphasis_underline: bool,
     pub emphasis_box: bool,
@@ -621,26 +593,9 @@ pub fn note_numbers(paragraphs: &[Paragraph]) -> Vec<String> {
 pub mod normalize {
     use super::Run;
 
-    /// Merges adjacent runs that share identical formatting into one, comparing
-    /// every `Run` field except `text`. Deletion can make two runs that
-    /// previously had unrelated text become textually adjacent — without this,
-    /// repeated edits would let paragraphs accumulate more and more same-format
-    /// runs indefinitely.
     pub fn merge_adjacent_same_format_runs(runs: &mut Vec<Run>) {
-        /*
-         * Empty runs go first, before the merge — they render nothing but are not
-         * harmless. `sync_insert_str_with_runs` inserts one character at a time
-         * and splits paragraphs as it goes, which strands an empty remnant of each
-         * source run in the paragraph the split left behind. A multi-line paste of
-         * Pocket/Hat/Block/Tag lines therefore ended with a paragraph holding
-         * `[("test", 0), ("", 26), ("", 32), ("", 44), ("", 52)]` — four invisible
-         * runs whose sizes and `box_format` still fed paragraph-level rendering
-         * (a spurious border) and got written straight back out to the .docx.
-         *
-         * The all-empty case is a genuinely blank paragraph: keep exactly one run,
-         * both to hold the invariant that a paragraph always has at least one and
-         * to preserve the formatting typing there should inherit.
-         */
+        // Drop empty runs first: they still affect rendering and get saved. An all-empty paragraph
+        // keeps one.
         if runs.iter().all(|r| r.text.is_empty()) {
             runs.truncate(1);
         } else {
@@ -671,6 +626,7 @@ pub mod normalize {
             && runs[i].drawing.is_none()
             && runs[i + 1].drawing.is_none()
             && runs[i].vert_align == runs[i + 1].vert_align
+            && runs[i].comments == runs[i + 1].comments
             // Same for a footnote reference: its run holds one object char.
             && runs[i].footnote.is_none()
             && runs[i + 1].footnote.is_none();
@@ -743,7 +699,7 @@ mod tests {
             }],
             heading: 0,
             alignment: Alignment::default(),
-            unsupported_xml: None,
+            ..Default::default()
         }]);
         buffer.debug_assert_valid(5, Some((0, 5)));
     }

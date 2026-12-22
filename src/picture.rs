@@ -34,9 +34,7 @@ pub fn image_ext(bytes: &[u8]) -> Option<&'static str> {
     }
 }
 
-/// Word's minimal inline picture markup, pointing at relationship `rel_id`.
-/// It declares its own `wp:` and `r:` prefixes: a document Vimbatim created
-/// declares only `w:` on its root (`fallback_preamble`).
+/// Declares its own `wp:`/`r:` prefixes: our new documents only declare `w:`.
 pub fn drawing_xml(rel_id: &str, cx_emu: u64, cy_emu: u64, doc_pr_id: u32) -> String {
     let name = format!("Picture {doc_pr_id}");
     format!(

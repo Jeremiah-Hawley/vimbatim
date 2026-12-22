@@ -1,13 +1,5 @@
-//! User-imported fonts (formatting_ribbon.rs's Font Family "+ Add Font"
-//! row): accepts a `.ttf`/`.otf` file, or a `.zip` containing one or more,
-//! registers the faces with GPUI so they render, and persists them to
-//! `recovery::app_data_dir()/fonts/<slug>/` so they survive a restart.
-//!
-//! No manifest file: a family's name is always re-derived by re-parsing one
-//! of its own face files with `ttf_parser` (the exact family name Word
-//! itself would write into `<w:rFonts>`, and the same check
-//! `main.rs`'s `assert_family_has_four_distinct_faces` already relies on for
-//! the bundled fonts) — nothing to fall out of sync.
+//! User-imported .ttf/.otf/.zip fonts, persisted under `app_data_dir()/fonts/<slug>/`. No manifest:
+//! family names are re-read from the files.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -46,15 +38,8 @@ fn is_font_entry(name: &str) -> bool {
     lower.ends_with(".ttf") || lower.ends_with(".otf")
 }
 
-/// Reads every usable face out of `path`: the file itself if it's a
-/// `.ttf`/`.otf`, or every `.ttf`/`.otf` entry inside it if it's a `.zip`.
-/// Entries that don't parse as a font (a `.zip`'s README/license files, a
-/// corrupt face) are silently skipped, not errors — only an empty result is.
-/// A `.zip` shipping the same face twice (e.g. both `.ttf` and `.otf` of the
-/// same weight, as real font distributions commonly do) keeps only the
-/// first: registering both would just be two identical faces under one
-/// (bold, italic) slot, which GPUI's own weight/style matching can't tell
-/// apart anyway (see `main.rs`'s `assert_family_has_four_distinct_faces`).
+/// Faces from a font file or zip; non-fonts are skipped and duplicate (bold, italic) slots keep the
+/// first.
 fn candidate_faces(path: &Path) -> Result<Vec<Face>, String> {
     const MAX_IMPORT_BYTES: u64 = 100 * 1024 * 1024;
     let metadata = std::fs::metadata(path).map_err(|e| format!("Couldn't stat file: {e}"))?;
@@ -131,10 +116,6 @@ fn slugify(name: &str) -> String {
         .collect()
 }
 
-/// Registers every face's bytes with GPUI, measures the family's click-math
-/// ratio (`text_editor::measure_advance_ratio`), and records it in the
-/// runtime registry (`text_editor::register_imported_font`) so it renders
-/// and appears in the picker immediately.
 fn activate_family(cx: &App, family: &str, dir: PathBuf, faces: &[Face]) -> Result<(), String> {
     let font_bytes = faces
         .iter()
@@ -148,21 +129,14 @@ fn activate_family(cx: &App, family: &str, dir: PathBuf, faces: &[Face]) -> Resu
     Ok(())
 }
 
-/// One imported family's result: its name, and whether it actually shipped
-/// a bold and/or italic face. `font_import_modal.rs` uses `has_bold`/
-/// `has_italic` to warn the user up front — a family missing one renders
-/// fine at its base weight, but pressing Bold/Italic on it won't visibly do
-/// anything, since there's no such face to switch to (not a bug, just an
-/// inherent limit of what the uploaded file contains).
+/// `has_bold`/`has_italic` drive the missing-style warning.
 pub struct FontImportOutcome {
     pub family: String,
     pub has_bold: bool,
     pub has_italic: bool,
 }
 
-/// One line per family missing a bold and/or italic face, or `None` if
-/// everything imported shipped both. Phrased as a heads-up, not an error —
-/// the import still succeeded.
+/// Warning (not error) for families missing bold or italic.
 pub fn missing_style_warning(outcomes: &[FontImportOutcome]) -> Option<String> {
     let lines: Vec<String> = outcomes
         .iter()
@@ -186,13 +160,8 @@ pub fn missing_style_warning(outcomes: &[FontImportOutcome]) -> Option<String> {
     }
 }
 
-/// Imports `path` (a `.ttf`, `.otf`, or `.zip`): parses it, writes each
-/// distinct family's faces to disk, and activates them. Returns one
-/// `FontImportOutcome` per family that became available. Re-importing the
-/// same family overwrites its stored faces (matches "import" reading as
-/// "make this the current version of that font", not "add a duplicate").
-/// Reads candidate faces off the UI thread, returning them so they can be
-/// saved and activated in `commit_install_faces`.
+/// Parses `path` off the UI thread; `commit_install_faces` saves and activates. Re-import
+/// overwrites.
 pub fn prepare_install(path: &Path) -> Result<Vec<Face>, String> {
     candidate_faces(path)
 }
@@ -207,9 +176,7 @@ pub fn commit_install_faces(cx: &App, faces: Vec<Face>) -> Result<Vec<FontImport
     for (family, faces) in by_family {
         let dir = fonts_root().join(slugify(&family));
         std::fs::create_dir_all(&dir).map_err(|e| format!("Couldn't save that font: {e}"))?;
-        // Clear out a previous version's face files first — otherwise a
-        // family that shrinks from 4 faces to 1 across two imports leaves
-        // the stale extra files behind for `load_persisted` to pick back up.
+        // Remove old face files first, or leftovers get loaded again.
         if let Ok(existing) = std::fs::read_dir(&dir) {
             for entry in existing.flatten() {
                 let _ = std::fs::remove_file(entry.path());
@@ -276,11 +243,7 @@ pub fn activate_persisted(cx: &App, families: Vec<PersistedFamily>) {
     }
 }
 
-/// Removes an imported font: drops it from the runtime registry (so it
-/// leaves the picker and stops rendering immediately — see
-/// `text_editor::unregister_imported_font`'s own doc comment for why the
-/// GPUI-side face bytes themselves linger, harmlessly, until restart) and
-/// deletes its face files from disk.
+/// Removes from the registry and deletes files; GPUI keeps the bytes until restart.
 pub fn remove(name: &str) -> Result<(), String> {
     if let Some(dir) = crate::text_editor::unregister_imported_font(name) {
         std::fs::remove_dir_all(dir)
@@ -300,10 +263,7 @@ mod tests {
     #[test]
     fn test_candidate_faces_extracts_only_ttf_and_otf_from_zip() {
         let faces = candidate_faces(&fixture_path()).unwrap();
-        // The real archive also ships .eot/.woff/.woff2/.md/.txt entries —
-        // this asserts those are all filtered out, leaving exactly the one
-        // (ttf, otf) pair collapsed to one face by the (family, bold,
-        // italic) dedupe.
+        // Non-font entries are filtered and the ttf/otf pair dedupes to one face.
         assert_eq!(
             faces.len(),
             1,

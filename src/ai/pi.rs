@@ -1,9 +1,5 @@
-//! Pi coding agent CLI provider (`pi -p --mode json`).
-//!
-//! Pi has no MCP client, so Vimbatim's document tools reach it through a
-//! small extension (`pi_bridge.ts`) that registers each tool of the local
-//! MCP server and forwards calls over HTTP. Pi has no permission prompts
-//! either; edits still go through Vimbatim's own approval cards.
+//! Pi CLI provider. Pi has no MCP client or permission prompts; `pi_bridge.ts` forwards tool calls
+//! over HTTP.
 use crate::ai::{
     claude_code::{locate_named, search_dirs},
     provider::{spawn_streaming, AgentEvent, AgentProvider, TurnHandle, TurnRequest},
@@ -26,10 +22,8 @@ pub struct PiProvider {
     models: Arc<Mutex<Vec<String>>>,
 }
 impl PiProvider {
-    /// Starts from Pi's catalog file, then, unless the user picked an
-    /// `enabledModels` list, swaps in `pi --list-models` once it answers:
-    /// that's the only source that knows extension providers (such as
-    /// Antigravity) and which logins exist, but Pi takes seconds to start.
+    /// Catalog file first; `pi --list-models` replaces it when it answers (slow, but knows
+    /// extension providers).
     pub fn new(cli_override: Option<&Path>) -> Self {
         let dir = pi_agent_dir();
         let enabled = enabled_models(&dir.join("settings.json"));
@@ -63,9 +57,7 @@ impl PiProvider {
     }
 }
 
-/// `pi --list-models` prints a table: a `provider model ...` header, then
-/// one model per row. Columns are padded with two or more spaces, and some
-/// model names (Omniroute's) contain single spaces.
+/// Columns are padded with 2+ spaces; model names may contain single spaces.
 fn listed_models(out: &str) -> Vec<String> {
     out.lines()
         .filter_map(|l| {
@@ -161,9 +153,7 @@ fn summary(input: &Value) -> String {
         .unwrap_or_default()
 }
 
-/// Turns Pi's JSON event stream into agent events. A failed model call is
-/// an assistant message with `stopReason: "error"`, but Pi may retry it, so
-/// the error is only reported if it's still the last word when Pi settles.
+/// A failed model call may be retried, so report the error only if it is last when Pi settles.
 #[derive(Default)]
 pub struct Parser {
     last_error: Option<String>,
@@ -352,7 +342,11 @@ mod tests {
         got.sort();
         assert_eq!(
             got,
-            vec!["anthropic/claude-opus-4-8", "openai-codex/gpt-5.4", "openai-codex/gpt-5.6-luna"]
+            vec![
+                "anthropic/claude-opus-4-8",
+                "openai-codex/gpt-5.4",
+                "openai-codex/gpt-5.6-luna"
+            ]
         );
     }
 }

@@ -1,12 +1,4 @@
-/*
- * Speech timer: a countdown/stopwatch view shown in the sidebar or its
- * original dock, plus the WPM readout that turns a selection and a
- * duration into "how fast would I have to read this".
- *
- * `TimerState` (held by `AppState`) is plain data and arithmetic with no GPUI
- * in it, so the parsing, formatting and elapsed maths below are unit-tested
- * directly. The `Timer` view at the bottom is the thin rendering shell.
- */
+// Speech timer and WPM readout. `TimerState` is gpui-free.
 
 use gpui::prelude::*;
 use gpui::*;
@@ -23,13 +15,7 @@ pub enum TimerMode {
     Stopwatch,
 }
 
-/// The timer's whole model: how much time has been banked from previous run
-/// segments, and when the current one (if any) started.
-///
-/// Storing `running_since: Option<Instant>` rather than decrementing a counter
-/// on a tick means the displayed time is always derived from the real clock —
-/// a dropped or late repaint can't make the timer drift, which is the failure
-/// mode that matters when someone is timing a speech with it.
+/// Derived from `Instant`s rather than tick-counting, so repaints can't drift it.
 #[derive(Clone, Debug)]
 pub struct TimerState {
     pub visible: bool,
@@ -73,9 +59,7 @@ impl TimerState {
         self.stop_at(Instant::now());
     }
 
-    /// Banks the lap's *elapsed* time, not the displayed one: in countdown mode
-    /// the display runs backwards, and "lap at 4:12 remaining" is far less
-    /// useful than "this lap took 48s".
+    /// Laps record elapsed time, even in countdown.
     pub fn lap(&mut self) {
         self.laps.push(self.elapsed());
     }
@@ -107,9 +91,7 @@ impl TimerState {
         self.elapsed_at(Instant::now())
     }
 
-    /// What the big readout shows: time remaining when counting down (floored
-    /// at zero, so an overrun sits at 0:00 rather than going negative), time
-    /// elapsed when counting up.
+    /// Remaining (floored at zero) or elapsed.
     pub fn displayed(&self) -> Duration {
         self.displayed_at(Instant::now())
     }
@@ -186,13 +168,7 @@ impl TimerState {
     }
 }
 
-/// Parses the duration box: `"90"` (seconds), `"1:30"` (m:ss), `"1:02:03"`
-/// (h:mm:ss). Returns `None` for anything else — empty, non-numeric, or more
-/// than three parts — so the caller can leave the timer unstartable rather
-/// than guess at a length.
-///
-/// Deliberately does *not* require the minutes/seconds parts to be < 60:
-/// `"0:90"` is a perfectly clear way to type ninety seconds.
+/// `90`, `1:30` or `1:02:03`; parts may exceed 59. `None` otherwise.
 pub fn parse_duration(text: &str) -> Option<Duration> {
     let text = text.trim();
     if text.is_empty() {
@@ -233,9 +209,7 @@ pub fn words_per_minute(words: usize, over: Duration) -> Option<u32> {
     Some((words as f64 * 60.0 / secs).round() as u32)
 }
 
-/// Timer presets: `Name=a,b,c,d` separated by `;` (three speech minutes, then
-/// prep minutes). Entries without exactly four numbers or without a name are
-/// skipped.
+/// `Name=a,b,c,d;...`; malformed entries are skipped.
 pub fn parse_profiles(s: &str) -> Vec<(String, [u16; 4])> {
     s.split(';')
         .filter_map(|entry| {
@@ -397,10 +371,7 @@ impl Timer {
         }
     }
 
-    /// Repaints while the clock runs. GPUI has no "render every frame" mode:
-    /// nothing about the app changes when a second passes, so the view has to
-    /// wake itself. Exits as soon as the timer stops, so a paused or closed
-    /// timer costs nothing.
+    /// Repaints once a second while running.
     fn start_ticking(&mut self, cx: &mut Context<Self>) {
         if self.ticking {
             return;
@@ -470,7 +441,7 @@ impl Timer {
                 kind: WindowKind::PopUp,
                 window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                     None,
-                    // ponytail: the plan's 260x170 clips the prep timer; sized
+                    // ponytail: 260x170 clips the prep timer; sized
                     // to the whole panel instead.
                     size(px(300.), px(460.)),
                     cx,
@@ -662,16 +633,11 @@ impl Timer {
             .into_any_element()
     }
 
-    /// The WPM line. Only shown while the clock is stopped: the whole point is
-    /// to answer "can I read this in that time", which is a question about a
-    /// duration sitting still.
+    /// Shown only while stopped.
     fn wpm_row(&self, p: Palette, cx: &Context<Self>) -> AnyElement {
         let state = self.state.read(cx);
         let words = state.spoken_words_in_selection();
-        // Elapsed, not `displayed()` — in Countdown mode `displayed()` is time
-        // *remaining*, the opposite of what a words-per-minute calculation
-        // needs (checklist: "Fix timer functionality to use the amount of
-        // time gone... currently it uses the time left on the clock").
+        // Elapsed, not `displayed()`, which is remaining time in countdown.
         let over = state.ui().timer.elapsed();
 
         let (label, muted) = match words {
@@ -789,9 +755,7 @@ impl Render for Timer {
             .flex_col()
             .gap(px(space::SM))
             .p(px(12.0))
-            // Without this every click inside the panel also reaches
-            // `MainWindow`'s window-spanning handlers (which blur focus and
-            // close menus) — the same trap documented in `settings_modal.rs`.
+            // Keep clicks from reaching MainWindow's handlers.
             .on_mouse_down(MouseButton::Left, |_ev, _window, cx| cx.stop_propagation())
             // ── Title row ────────────────────────────────────────────────
             .child(
@@ -1150,9 +1114,7 @@ impl Render for Timer {
 
 #[cfg(test)]
 mod tests {
-    // Named imports, not `use super::*` — that would re-glob `gpui::*`, whose
-    // own `test` attribute macro then shadows the standard one and expands
-    // into itself ("recursion limit reached while expanding `#[test]`").
+    // Not `super::*`: gpui's `test` macro would recurse with std's.
     use super::{
         format_duration, parse_duration, parse_profiles, parse_readers, read_seconds,
         words_per_minute, PrepTimerState, Reader, TimerMode, TimerState,
