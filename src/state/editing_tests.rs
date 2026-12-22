@@ -14790,7 +14790,7 @@ fn paste_uses_html_only_when_there_is_no_vimbatim_metadata() {
         bold: true,
         ..Run::default()
     }];
-    let meta = crate::rich_clipboard::encode_with_lengths(&runs, &[(0, Alignment::Left)]);
+    let meta = crate::rich_clipboard::encode_with_lengths(&runs, &[Default::default()]);
     let mut s = make_state("", 0, None);
     s.paste_clipboard("Tag", Some(&meta), Some("<h4>Other</h4>"));
     assert_eq!(s.workspace.tabs[0].document.content(), "Tag");
@@ -16130,4 +16130,84 @@ fn insert_block_lists_only_the_heading_levels_turned_on() {
     s.toggle_insert_block_level(0);
     read_blocks(&mut s);
     assert_eq!(block_rows(&s, &q)[0].pick, crate::blocks::Pick::Nothing);
+}
+
+/// `(text, list style)` per paragraph.
+fn list_lines(s: &AppState) -> Vec<(String, Option<ListKind>)> {
+    let paras = s.workspace.tabs[0].document.paragraphs().iter();
+    let text = |p: &Paragraph| p.runs.iter().map(|r| r.text.as_str()).collect();
+    paras.map(|p| (text(p), p.list.map(|l| l.kind))).collect()
+}
+
+/// Copies all of `from` and pastes it into `to` at `at`.
+fn paste_lines(from: &[Paragraph], to: &[Paragraph], at: usize) -> AppState {
+    let mut s = make_state_with_paragraphs(from.to_vec(), 0);
+    let len = s.workspace.tabs[0].document.content().len();
+    s.workspace.tabs[0].selection = Some((0, len));
+    let text = s.copy_selection().unwrap();
+    let meta = s.copy_selection_metadata();
+    let mut s = make_state_with_paragraphs(to.to_vec(), at);
+    s.workspace.tabs[0].cursor = at;
+    s.paste_clipboard(&text, Some(&meta), None);
+    s
+}
+
+fn listed(text: &str, kind: ListKind) -> Paragraph {
+    Paragraph {
+        list: Some(ListItem {
+            kind,
+            level: 0,
+            marker: None,
+        }),
+        ..para_plain(text)
+    }
+}
+
+#[test]
+fn pasted_lines_keep_their_own_list_style() {
+    use ListKind::{BulletArrow as Arrow, NumberDecimalDot as Num};
+    let from = [listed("a", Arrow), para_plain("body"), listed("b", Arrow)];
+    let line = |t: &str, k| (t.to_string(), k);
+    // After Enter at the end of a numbered item.
+    let s = paste_lines(&from, &[listed("one", Num), listed("", Num)], 4);
+    let pasted = [
+        line("a", Some(Arrow)),
+        line("body", None),
+        line("b", Some(Arrow)),
+    ];
+    assert_eq!(list_lines(&s)[0], line("one", Some(Num)));
+    assert_eq!(list_lines(&s)[1..], pasted);
+    let s = paste_lines(&from, &[para_plain("")], 0);
+    assert_eq!(list_lines(&s), pasted);
+}
+
+#[test]
+fn a_pasted_line_that_joins_existing_text_keeps_that_texts_list() {
+    use ListKind::{BulletArrow as Arrow, NumberDecimalDot as Num};
+    let line = |t: &str, k| (t.to_string(), Some(k));
+    let from = [listed("a", Arrow), listed("b", Arrow), listed("c", Arrow)];
+    let s = paste_lines(&from, &[listed("xy", Num)], 1);
+    let want = [line("xa", Num), line("b", Arrow), line("cy", Num)];
+    assert_eq!(list_lines(&s), want);
+    // A few words don't change the item they land in, or an empty one.
+    let s = paste_lines(&[para_plain("w")], &[listed("xy", Num)], 1);
+    assert_eq!(list_lines(&s), [line("xwy", Num)]);
+    let s = paste_lines(&[para_plain("w")], &[listed("", Num)], 0);
+    assert_eq!(list_lines(&s), [line("w", Num)]);
+}
+
+#[test]
+fn vim_put_keeps_the_yanked_lines_list_style() {
+    use ListKind::{BulletArrow as Arrow, NumberDecimalDot as Num};
+    let doc = vec![listed("a", Arrow), listed("one", Num), listed("two", Num)];
+    let mut s = make_state_with_paragraphs(doc, 0);
+    let meta = s.vim_range_metadata(0, 2);
+    s.write_vim_register("a\n".into(), meta, true);
+    s.workspace.tabs[0].cursor = 2;
+    s.vim_paste_register(false);
+    let kinds: Vec<_> = list_lines(&s)
+        .into_iter()
+        .map(|(_, k)| k.unwrap())
+        .collect();
+    assert_eq!(kinds, [Arrow, Num, Arrow, Num]);
 }

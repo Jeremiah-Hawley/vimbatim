@@ -1,6 +1,7 @@
 use super::vim::*;
 use super::vim_motion::*;
 use super::*;
+use crate::document_ops::PasteTarget;
 
 impl AppState {
     pub fn handle_vim_key(&mut self, key: &str, shift: bool, key_char: Option<&str>) -> bool {
@@ -906,13 +907,8 @@ impl AppState {
                 && !tab.document.content().ends_with('\n');
             let first_para = tab.document.resolve_position(insert_at).0;
             // A leading newline appends rather than splits, so `first_para` keeps its attributes.
-            let dest_attrs = (!needs_leading_newline)
-                .then(|| {
-                    tab.document
-                        .paragraphs()
-                        .get(first_para)
-                        .map(|p| (p.heading, p.alignment))
-                })
+            let target = (!needs_leading_newline)
+                .then(|| PasteTarget::at(tab.document.paragraphs(), insert_at))
                 .flatten();
             let insertion = if needs_leading_newline {
                 format!("\n{}", text)
@@ -936,7 +932,7 @@ impl AppState {
                 first_para + usize::from(needs_leading_newline),
                 spanned,
                 &attrs,
-                dest_attrs,
+                target,
             );
             tab.cursor = first_nonblank(&tab.document.content(), landing_start);
         } else {
@@ -946,18 +942,14 @@ impl AppState {
                 char_right(&tab.document.content(), tab.cursor)
             };
             let first_para = tab.document.resolve_position(at).0;
-            let dest_attrs = tab
-                .document
-                .paragraphs()
-                .get(first_para)
-                .map(|p| (p.heading, p.alignment));
+            let target = PasteTarget::at(tab.document.paragraphs(), at);
             buffer_insert_str_with_runs(&mut tab.document, at, &text, &runs);
             crate::document_ops::apply_pasted_paragraph_attrs(
                 tab.document.paragraphs_mut_slice(),
                 first_para,
                 spanned,
                 &attrs,
-                dest_attrs,
+                target,
             );
             let last_char_start = text.char_indices().last().map(|(i, _)| i).unwrap_or(0);
             tab.cursor = at + last_char_start;

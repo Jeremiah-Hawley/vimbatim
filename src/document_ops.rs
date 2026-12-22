@@ -1,6 +1,7 @@
 pub(crate) use crate::document::normalize::merge_adjacent_same_format_runs;
 use crate::document::{Alignment, CardStyle, DocumentBuffer, Paragraph, Run, VertAlign};
 use crate::docx_parser::UNSUPPORTED_INLINE_TAGS;
+use crate::rich_clipboard::ParagraphAttrs;
 use std::cmp::Ordering;
 use std::collections::HashSet;
 
@@ -632,19 +633,19 @@ pub fn runs_in_range(paragraphs: &[Paragraph], start: usize, end: usize) -> Vec<
     out
 }
 
-/// `(heading, alignment)` per copied paragraph. A range ending on a paragraph boundary does not
-/// include the next one.
+/// One entry per copied paragraph. A range ending on a paragraph boundary does not include the
+/// next one.
 pub fn paragraph_attrs_in_range(
     paragraphs: &[Paragraph],
     start: usize,
     end: usize,
-) -> Vec<(u8, Alignment)> {
+) -> Vec<ParagraphAttrs> {
     let mut attrs = Vec::new();
     let mut para_start = 0usize;
     for para in paragraphs {
         let para_end = para_start + para.runs.iter().map(|r| r.text.len()).sum::<usize>();
         if (start <= para_end && end > para_start) || (start == end && start == para_start) {
-            attrs.push((para.heading, para.alignment));
+            attrs.push(para.into());
         }
         para_start = para_end + 1; // the '\n' between paragraphs
     }
@@ -696,41 +697,74 @@ pub fn paragraphs_in_range(paragraphs: &[Paragraph], start: usize, end: usize) -
             } else {
                 runs
             };
-            let (heading, alignment) = match one {
-                true => (0, Alignment::default()),
+            let attrs = match one {
+                true => ParagraphAttrs::default(),
                 false => attrs.get(i).copied().unwrap_or_default(),
             };
             Paragraph {
                 runs,
-                heading,
-                alignment,
+                heading: attrs.heading,
+                alignment: attrs.alignment,
+                list: attrs.list.flatten(),
                 ..Default::default()
             }
         })
         .collect()
 }
 
+/// The paragraph a paste lands in, read before the insert.
+pub struct PasteTarget {
+    attrs: ParagraphAttrs,
+    text_before: bool,
+    text_after: bool,
+}
+
+impl PasteTarget {
+    pub fn at(paragraphs: &[Paragraph], offset: usize) -> Option<Self> {
+        let (p, run, ch) = resolve_position(paragraphs, offset);
+        let para = paragraphs.get(p)?;
+        let len = |runs: &[Run]| runs.iter().map(|r| r.text.len()).sum::<usize>();
+        let before = len(&para.runs[..run]) + ch;
+        Some(PasteTarget {
+            attrs: para.into(),
+            text_before: before > 0,
+            text_after: before < len(&para.runs),
+        })
+    }
+}
+
 /// Re-applies copied paragraph attributes, which `split_paragraph_at` resets. `attrs` may be a
-/// prefix (trailing newline copied); the leftover tail gets `dest_attrs`.
+/// prefix (trailing newline copied); the leftover tail gets the target's. A pasted line that joins
+/// existing text keeps that text's list, and so does a paste within one line.
 pub fn apply_pasted_paragraph_attrs(
     paragraphs: &mut [Paragraph],
     first_para: usize,
     spanned: usize,
-    attrs: &[(u8, Alignment)],
-    dest_attrs: Option<(u8, Alignment)>,
+    attrs: &[ParagraphAttrs],
+    target: Option<PasteTarget>,
 ) {
-    for (i, &(heading, alignment)) in attrs.iter().take(spanned).enumerate() {
-        if let Some(para) = paragraphs.get_mut(first_para + i) {
-            para.heading = heading;
-            para.alignment = alignment;
+    let last = spanned - 1;
+    for (i, copied) in attrs.iter().take(spanned).enumerate() {
+        let Some(para) = paragraphs.get_mut(first_para + i) else {
+            break;
+        };
+        para.heading = copied.heading;
+        para.alignment = copied.alignment;
+        let joins = target
+            .as_ref()
+            .filter(|t| last == 0 || (i == 0 && t.text_before) || (i == last && t.text_after));
+        if let Some(list) = copied.list {
+            para.list = joins.map_or(list, |t| t.attrs.list.flatten());
         }
     }
     if attrs.len() < spanned {
-        if let (Some((heading, alignment)), Some(para)) =
-            (dest_attrs, paragraphs.get_mut(first_para + spanned - 1))
-        {
-            para.heading = heading;
-            para.alignment = alignment;
+        if let (Some(target), Some(para)) = (target, paragraphs.get_mut(first_para + last)) {
+            para.heading = target.attrs.heading;
+            para.alignment = target.attrs.alignment;
+            // Plain text says nothing about lists: its lines continue the one they're in.
+            if !attrs.is_empty() {
+                para.list = target.attrs.list.flatten();
+            }
         }
     }
 }

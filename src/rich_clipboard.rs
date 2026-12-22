@@ -1,8 +1,25 @@
 use crate::document::{FootnoteRef, NoteKind, VertAlign};
-use crate::docx_parser::{Alignment, CardStyle, Run};
+use crate::document::{ListItem, ListKind, Paragraph};
+use crate::docx_parser::{Alignment, CardStyle, Run, LIST_KIND_TABLE};
 
-/// `(heading, alignment)` per copied paragraph; runs alone can't express card styles.
-pub type ParagraphAttrs = (u8, Alignment);
+/// Per copied paragraph; runs alone can't express these.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ParagraphAttrs {
+    pub heading: u8,
+    pub alignment: Alignment,
+    /// The outer `None` means the source didn't say (HTML, older metadata).
+    pub list: Option<Option<ListItem>>,
+}
+
+impl From<&Paragraph> for ParagraphAttrs {
+    fn from(p: &Paragraph) -> Self {
+        ParagraphAttrs {
+            heading: p.heading,
+            alignment: p.alignment,
+            list: Some(p.list),
+        }
+    }
+}
 
 /// Separate byte so older metadata without paragraph attributes still decodes.
 const SECTION_SEP: char = '\x1d';
@@ -12,7 +29,13 @@ const SECTION_SEP: char = '\x1d';
 pub fn encode_with_lengths(runs: &[Run], paragraphs: &[ParagraphAttrs]) -> String {
     let paras = paragraphs
         .iter()
-        .map(|(heading, alignment)| format!("{}\x1f{}", heading, encode_alignment(*alignment)))
+        .map(|p| {
+            let base = format!("{}\x1f{}", p.heading, encode_alignment(p.alignment));
+            match p.list {
+                Some(list) => format!("{base}\x1f{}", encode_list(list)),
+                None => base,
+            }
+        })
         .collect::<Vec<_>>()
         .join("\x1e");
     let runs = runs
@@ -36,6 +59,33 @@ pub fn encode_with_lengths(runs: &[Run], paragraphs: &[ParagraphAttrs]) -> Strin
         .collect::<Vec<_>>()
         .join("\x1e");
     format!("{paras}{SECTION_SEP}{runs}")
+}
+
+/// `kind,level,marker`, kinds by their place in `LIST_KIND_TABLE`; empty when not in a list.
+fn encode_list(list: Option<ListItem>) -> String {
+    let index = |k: ListKind| LIST_KIND_TABLE.iter().position(|row| row.0 == k);
+    let number = |k| index(k).map_or(String::new(), |i| i.to_string());
+    list.map_or(String::new(), |l| {
+        let marker = l.marker.map_or(String::new(), number);
+        format!("{},{},{marker}", number(l.kind), l.level)
+    })
+}
+
+/// The outer `None` is malformed.
+fn decode_list(s: &str) -> Option<Option<ListItem>> {
+    if s.is_empty() {
+        return Some(None);
+    }
+    let kind = |n: &str| Some(LIST_KIND_TABLE.get(n.parse::<usize>().ok()?)?.0);
+    let mut parts = s.split(',');
+    Some(Some(ListItem {
+        kind: kind(parts.next()?)?,
+        level: parts.next()?.parse().ok().filter(|l| *l <= 8)?,
+        marker: match parts.next()? {
+            "" => None,
+            n => Some(kind(n)?),
+        },
+    }))
 }
 
 fn encode_alignment(a: Alignment) -> u8 {
@@ -101,11 +151,16 @@ pub fn decode(metadata: &str, plain_text: &str) -> Option<(Vec<Run>, Vec<Paragra
     let mut paragraphs = Vec::new();
     if !para_section.is_empty() {
         for record in para_section.split('\x1e') {
-            let (heading, alignment) = record.split_once('\x1f')?;
-            paragraphs.push((
-                heading.parse().ok()?,
-                decode_alignment(alignment.parse().ok()?)?,
-            ));
+            let mut fields = record.split('\x1f');
+            paragraphs.push(ParagraphAttrs {
+                heading: fields.next()?.parse().ok()?,
+                alignment: decode_alignment(fields.next()?.parse().ok()?)?,
+                // Older metadata has no list field.
+                list: match fields.next() {
+                    Some(list) => Some(decode_list(list)?),
+                    None => None,
+                },
+            });
         }
     }
 
@@ -178,10 +233,10 @@ mod tests {
             size: 24,
             ..Run::default()
         };
-        let encoded = encode_with_lengths(std::slice::from_ref(&run), &[(0, Alignment::Left)]);
+        let encoded = encode_with_lengths(std::slice::from_ref(&run), &[ParagraphAttrs::default()]);
         let (decoded, paras) = decode(&encoded, "hello").unwrap();
         assert_eq!(decoded, vec![run]);
-        assert_eq!(paras, vec![(0, Alignment::Left)]);
+        assert_eq!(paras, vec![ParagraphAttrs::default()]);
     }
 
     #[test]
@@ -198,7 +253,7 @@ mod tests {
                 ..Run::default()
             },
         ];
-        let encoded = encode_with_lengths(&runs, &[(0, Alignment::Left)]);
+        let encoded = encode_with_lengths(&runs, &[ParagraphAttrs::default()]);
         let plain = "héllo world";
         let (decoded, _) = decode(&encoded, plain).unwrap();
         assert_eq!(decoded, runs);
@@ -250,15 +305,49 @@ mod tests {
             text: "x".into(),
             ..Run::default()
         };
-        let attrs = vec![
+        let attrs = [
             (1, Alignment::Center),
             (2, Alignment::Right),
             (3, Alignment::Justify),
             (0, Alignment::Left),
-        ];
+        ]
+        .map(|(heading, alignment)| ParagraphAttrs {
+            heading,
+            alignment,
+            list: None,
+        });
         let encoded = encode_with_lengths(&[run], &attrs);
         let (_, decoded) = decode(&encoded, "x").unwrap();
         assert_eq!(decoded, attrs);
+    }
+
+    #[test]
+    fn round_trips_every_list_style_and_no_list() {
+        let item = |kind, level, marker| ListItem {
+            kind,
+            level,
+            marker,
+        };
+        let kinds = LIST_KIND_TABLE.map(|row| Some(Some(item(row.0, 0, None))));
+        let nested = item(ListKind::BulletSolid, 8, Some(ListKind::NumberLowerRoman));
+        let mut lists = kinds.to_vec();
+        lists.extend([Some(Some(nested)), Some(None), None]);
+        let attrs: Vec<_> = lists
+            .into_iter()
+            .map(|list| ParagraphAttrs {
+                list,
+                ..Default::default()
+            })
+            .collect();
+        let run = Run {
+            text: "x".into(),
+            ..Run::default()
+        };
+        let encoded = encode_with_lengths(&[run], &attrs);
+        assert_eq!(decode(&encoded, "x").unwrap().1, attrs);
+        for bad in ["99,0,", "0,9,", "0", "0,0,99", "x,0,"] {
+            assert_eq!(decode_list(bad), None, "{bad}");
+        }
     }
 
     #[test]
@@ -268,7 +357,7 @@ mod tests {
             text: "hello".into(),
             ..Run::default()
         };
-        let encoded = encode_with_lengths(&[run], &[(0, Alignment::Left)]);
+        let encoded = encode_with_lengths(&[run], &[ParagraphAttrs::default()]);
         assert_eq!(decode(&encoded, "hi"), None);
     }
 

@@ -1,6 +1,6 @@
-use crate::document::{
-    normalize::merge_adjacent_same_format_runs, Alignment, CardStyle, Paragraph, Run,
-};
+use crate::document::{normalize::merge_adjacent_same_format_runs, CardStyle, Paragraph, Run};
+
+use crate::rich_clipboard::ParagraphAttrs;
 
 /// Block tags that end the current paragraph.
 const BLOCKS: [&str; 8] = ["p", "div", "li", "h1", "h2", "h3", "h4", "tr"];
@@ -295,7 +295,7 @@ pub fn html_to_paragraphs(html: &str, normal_size: u16) -> Vec<Paragraph> {
     out
 }
 
-pub fn paragraphs_to_paste(p: &[Paragraph]) -> (String, Vec<Run>, Vec<(u8, Alignment)>) {
+pub fn paragraphs_to_paste(p: &[Paragraph]) -> (String, Vec<Run>, Vec<ParagraphAttrs>) {
     let mut text = String::new();
     let mut runs = Vec::new();
     let mut meta = Vec::new();
@@ -311,7 +311,11 @@ pub fn paragraphs_to_paste(p: &[Paragraph]) -> (String, Vec<Run>, Vec<(u8, Align
             text.push_str(&r.text);
             runs.push(r.clone());
         }
-        meta.push((para.heading, para.alignment));
+        // Lists aren't read from HTML, so say nothing about them.
+        meta.push(ParagraphAttrs {
+            list: None,
+            ..para.into()
+        });
     }
     (text, runs, meta)
 }

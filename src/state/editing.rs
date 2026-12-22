@@ -3227,7 +3227,7 @@ impl AppState {
         ))
     }
 
-    /// Heading and alignment per selected paragraph; runs can't express card styles.
+    /// What each selected paragraph carries besides its runs.
     pub fn copy_selection_paragraph_attrs(
         &self,
     ) -> Option<Vec<crate::rich_clipboard::ParagraphAttrs>> {
@@ -3308,11 +3308,8 @@ impl AppState {
             tab.cursor = clamp_to_char_boundary(&tab.document.content(), tab.cursor);
             // Resolve before the insert moves offsets.
             let first_para = tab.document.resolve_position(tab.cursor).0;
-            let dest_attrs = tab
-                .document
-                .paragraphs()
-                .get(first_para)
-                .map(|p| (p.heading, p.alignment));
+            let target =
+                crate::document_ops::PasteTarget::at(tab.document.paragraphs(), tab.cursor);
             buffer_insert_str_with_runs(&mut tab.document, tab.cursor, text, runs);
             tab.cursor += text.len();
             tab.pending_reveal_cursor = true;
@@ -3323,7 +3320,7 @@ impl AppState {
                 first_para,
                 text.matches('\n').count() + 1,
                 paragraph_attrs,
-                dest_attrs,
+                target,
             );
         }
         if let Some(rec) = self.global_vim.vim_insertion_recording.as_mut() {

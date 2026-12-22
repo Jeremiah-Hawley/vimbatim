@@ -1768,7 +1768,7 @@ fn apply_run_prop(e: &BytesStart, run: &mut Run) {
 
 /// (kind, numFmt, lvlText, font) in `abstractNumId` order 0-12; order must stay stable across
 /// saves.
-const LIST_KIND_TABLE: [(ListKind, &str, &str, Option<&str>); 13] = [
+pub(crate) const LIST_KIND_TABLE: [(ListKind, &str, &str, Option<&str>); 13] = [
     (ListKind::BulletSolid, "bullet", "\u{f0b7}", Some("Symbol")),
     (ListKind::BulletHollow, "bullet", "o", Some("Courier New")),
     (
