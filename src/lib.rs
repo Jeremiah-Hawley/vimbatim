@@ -39,6 +39,7 @@ mod icons;
 mod keybinds;
 mod main_window;
 mod outline_cache;
+mod pdf;
 mod picture;
 mod preferences;
 mod quick_cards;

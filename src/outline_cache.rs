@@ -27,10 +27,11 @@ pub fn section(p: &[Paragraph], heading: usize) -> Vec<Paragraph> {
     section_end(p, heading).map_or(vec![], |e| p[heading..e].to_vec())
 }
 
-/// Every file path in tree order, depth first. No I/O.
+/// Every document's path in tree order, depth first; PDFs have no outline. No I/O.
 pub fn flatten_files(tree: &[FileNode]) -> Vec<PathBuf> {
     tree.iter()
         .flat_map(|n| match n {
+            FileNode::File { path, .. } if crate::state::is_pdf(path) => vec![],
             FileNode::File { path, .. } => vec![path.clone()],
             FileNode::Dir { children, .. } => flatten_files(children),
         })

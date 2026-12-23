@@ -24,6 +24,14 @@ for svg in icons/*.svg; do
     fi
 done
 
+# The OCR models and their license are compiled in.
+for f in det.onnx rec_en.onnx dict_en.txt LICENSE; do
+    if ! git ls-files --error-unmatch "assets/ocr/$f" >/dev/null 2>&1; then
+        echo "Error: assets/ocr/$f is not tracked by Git."
+        exit 1
+    fi
+done
+
 # Ensure the binary embeds the assets
 if ! grep -Fq '.with_assets(' src/lib.rs; then
     echo "Error: Application is not built with VimbatimAssets."

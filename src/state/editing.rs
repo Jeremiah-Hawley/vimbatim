@@ -977,6 +977,7 @@ impl AppState {
                 split_ratio: 0.5,
                 split_dragging: false,
                 speech_tab: None,
+                pdf: None,
             },
             ui,
             global_vim: GlobalVimState {

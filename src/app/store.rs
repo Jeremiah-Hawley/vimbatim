@@ -110,9 +110,9 @@ impl WorkspaceRepository for WorkspaceFs {
                     });
                 }
             } else if path.is_file()
-                && path
-                    .extension()
-                    .is_some_and(|e| e.eq_ignore_ascii_case("docx"))
+                && path.extension().is_some_and(|e| {
+                    e.eq_ignore_ascii_case("docx") || e.eq_ignore_ascii_case("pdf")
+                })
             {
                 let name = path.file_name().unwrap().to_string_lossy().into_owned();
                 // Omit backup/temp files that Word and LaTeX leave behind,

@@ -622,6 +622,14 @@ impl FileExplorer {
                         p,
                         move |_, _, cx| {
                             let path = p3.clone();
+                            if crate::state::is_pdf(&path) {
+                                side_pane.update(cx, |s, cx| {
+                                    s.close_file_context_menu();
+                                    s.open_pdf(path);
+                                    cx.notify();
+                                });
+                                return;
+                            }
                             let load_path = path.clone();
                             let state = side_pane.clone();
                             side_pane.update(cx, |s, cx| {
@@ -691,27 +699,27 @@ impl FileExplorer {
                                 use crate::app::repository::{
                                     DocumentRepository, WorkspaceRepository,
                                 };
-                                let loaded = cx
-                                    .background_executor()
-                                    .spawn(async move {
-                                        crate::app::store::WorkspaceFs
-                                            .scan_directory(&dir)
-                                            .unwrap_or_default()
-                                            .into_iter()
-                                            .filter_map(|node| match node {
-                                                crate::state::FileNode::File { path, .. } => {
-                                                    Some(path)
-                                                }
-                                                crate::state::FileNode::Dir { .. } => None,
-                                            })
-                                            .map(|path| {
-                                                let result = crate::app::store::DocumentStore
-                                                    .load_document(&path);
-                                                (path, result)
-                                            })
-                                            .collect::<Vec<_>>()
-                                    })
-                                    .await;
+                                let loaded =
+                                    cx.background_executor()
+                                        .spawn(async move {
+                                            crate::app::store::WorkspaceFs
+                                                .scan_directory(&dir)
+                                                .unwrap_or_default()
+                                                .into_iter()
+                                                .filter_map(|node| match node {
+                                                    crate::state::FileNode::File {
+                                                        path, ..
+                                                    } if !crate::state::is_pdf(&path) => Some(path),
+                                                    _ => None,
+                                                })
+                                                .map(|path| {
+                                                    let result = crate::app::store::DocumentStore
+                                                        .load_document(&path);
+                                                    (path, result)
+                                                })
+                                                .collect::<Vec<_>>()
+                                        })
+                                        .await;
                                 state.update(cx, |s, cx| {
                                     for (path, result) in loaded {
                                         s.complete_open_file(path, result);
