@@ -96,10 +96,11 @@ jobs:
         if: matrix.label == 'windows-x86_64' || matrix.label == 'windows-arm64'
         shell: bash
         run: |
-          mkdir -p dist/Vimbatim-Windows
+          mkdir -p dist/Vimbatim-Windows/licenses
           cp target/release/vimbatim.exe dist/Vimbatim-Windows/
           cp default_settings.conf dist/Vimbatim-Windows/
           cp FIRST_LAUNCH.txt dist/Vimbatim-Windows/README.txt
+          cp assets/*.LICENSE dist/Vimbatim-Windows/licenses/
 
       - name: Zip
         if: matrix.label == 'windows-x86_64' || matrix.label == 'windows-arm64'

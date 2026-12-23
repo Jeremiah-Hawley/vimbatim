@@ -46,18 +46,25 @@ fn open<'a>(
     (state, view, cx, path)
 }
 
-/// Three full-page pictures with no text.
+/// Three pages, each a full-page picture with no text.
 fn scan() -> Vec<u8> {
+    let page = |n: u8| {
+        format!(
+            "{n} 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 300 300]/Contents 4 0 R\
+             /Resources<</XObject<</I 5 0 R>>>>>>endobj\n"
+        )
+    };
     let image = "5 0 obj<</Type/XObject/Subtype/Image/Width 1/Height 1/BitsPerComponent 8\
                  /ColorSpace/DeviceGray/Length 1>>stream\nz\nendstream endobj\n";
+    let objects = format!("{image}{}{}", page(6), page(7));
     let one = pdf(
         "q 300 0 0 300 0 0 cm /I Do Q",
         "/XObject<</I 5 0 R>>",
-        image,
+        &objects,
     );
     String::from_utf8(one)
         .unwrap()
-        .replace("/Kids[3 0 R]/Count 1", "/Kids[3 0 R 3 0 R 3 0 R]/Count 3")
+        .replace("/Kids[3 0 R]/Count 1", "/Kids[3 0 R 6 0 R 7 0 R]/Count 3")
         .into_bytes()
 }
 
@@ -108,23 +115,30 @@ fn ocr_runs_one_page_at_a_time(cx: &mut TestAppContext) {
         v.run_ocr(cx);
         assert_eq!(v.ocr_running, first);
     });
-    // A PDF opened meanwhile waits for the page being read, whose result is dropped.
+    // Another PDF opened meanwhile must not get that page's text.
+    let other = path.with_extension("other.pdf");
+    std::fs::write(&other, hello(0)).unwrap();
     state.update(cx, |s, cx| {
-        s.close_pdf();
+        s.open_pdf(other.clone());
         cx.notify();
     });
     view.update(cx, |v, _| assert!(v.ocr_running.is_some()));
+    cx.run_until_parked();
+    view.update(cx, |v, _| {
+        assert_eq!(v.ocr_running, None);
+        let text = v.texts[0].as_ref().unwrap();
+        assert!(text.source == Source::Embedded);
+        assert_eq!(text.lines[0].text, "Hello world");
+        assert_eq!(v.slots[0].ocr, OcrState::No);
+    });
+    // And the pane still reads scans afterwards.
     state.update(cx, |s, cx| {
         s.open_pdf(path.clone());
         cx.notify();
     });
     cx.run_until_parked();
-    view.update(cx, |v, _| {
-        assert_eq!(v.ocr_running, None);
-        let first = v.texts[0].as_ref().unwrap();
-        assert!(first.source == Source::Ocr);
-        assert_eq!(v.slots[0].ocr, OcrState::Done);
-    });
+    view.update(cx, |v, _| assert_eq!(v.slots[0].ocr, OcrState::Done));
+    std::fs::remove_file(other).unwrap();
     std::fs::remove_file(path).unwrap();
 }
 
@@ -247,4 +261,33 @@ fn select_all_and_cut_in_the_pane_leave_the_document_alone(cx: &mut TestAppConte
         );
     });
     std::fs::remove_file(path).unwrap();
+}
+
+#[gpui::test]
+fn opening_the_same_pdf_again_picks_up_a_changed_file(cx: &mut TestAppContext) {
+    let (state, view, cx, path) = open("again", b"%PDF-1.4\njunk", cx);
+    let reopen = |cx: &mut VisualTestContext| {
+        state.update(cx, |s, cx| {
+            s.open_pdf(path.clone());
+            cx.notify();
+        });
+        cx.run_until_parked();
+    };
+    cx.run_until_parked();
+    view.update(cx, |v, _| assert!(v.error.is_some()));
+
+    std::fs::write(&path, scan()).unwrap();
+    reopen(cx);
+    view.update(cx, |v, _| {
+        assert_eq!(v.sizes.len(), 3);
+        v.scroll_to(100.0);
+    });
+    // Unchanged: keep the place.
+    reopen(cx);
+    view.update(cx, |v, _| assert_eq!(v.scrolled(), 100.0));
+
+    std::fs::write(&path, hello(0)).unwrap();
+    reopen(cx);
+    view.update(cx, |v, _| assert_eq!(v.sizes.len(), 1));
+    std::fs::remove_file(&path).unwrap();
 }

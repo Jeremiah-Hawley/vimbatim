@@ -565,8 +565,12 @@ impl AppState {
 
     /// Shows a PDF in the side pane, in place of the split (whose tab stays open).
     pub fn open_pdf(&mut self, path: PathBuf) {
+        if self.ui.read_mode {
+            self.toggle_read_mode();
+        }
         self.close_split();
         self.workspace.pdf = Some(path);
+        self.workspace.pdf_requests += 1;
         self.focus_editor();
     }
 

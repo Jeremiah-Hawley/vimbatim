@@ -476,6 +476,7 @@ pub(crate) fn make_state(
             split_dragging: false,
             speech_tab: None,
             pdf: None,
+            pdf_requests: 0,
         },
         ui: UiState::default(),
         global_vim: GlobalVimState {
@@ -2440,7 +2441,7 @@ fn a_new_document_is_a_complete_package_with_no_dangling_references() {
     let file = std::fs::File::open(&path).unwrap();
     let mut archive = zip::ZipArchive::new(file).unwrap();
     let names: Vec<String> = (0..archive.len())
-        .map(|i| archive.by_index(i).unwrap().name().to_string())
+        .map(|i| archive.by_index(i).unwrap().name().unwrap().to_string())
         .collect();
     for required in [
         "[Content_Types].xml",
@@ -14741,6 +14742,7 @@ fn an_undone_picture_writes_no_media() {
     let z = zip::ZipArchive::new(std::fs::File::open(&path).unwrap()).unwrap();
     assert_eq!(
         z.file_names()
+            .flatten()
             .filter(|n| n.starts_with("word/media/"))
             .count(),
         0
@@ -16362,4 +16364,22 @@ fn sidebar_lists_pdfs_but_open_all_and_nav_skip_them() {
     assert_eq!(s.workspace.pdf, None);
     assert_eq!(s.workspace.tabs.last().unwrap().title, "c.docx");
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn opening_a_pdf_leaves_read_mode() {
+    let mut s = make_state("draft", 0, None);
+    s.toggle_read_mode();
+    s.open_pdf("/x/a.pdf".into());
+    assert!(!s.ui.read_mode);
+}
+
+#[test]
+fn a_pdf_is_never_read_as_a_document() {
+    use crate::app::repository::DocumentRepository;
+    // The file doesn't exist: a message about anything else means it was looked for.
+    let error = crate::app::store::DocumentStore
+        .load_document(std::path::Path::new("/no/such/file.pdf"))
+        .unwrap_err();
+    assert!(error.to_string().contains("PDF"), "{error}");
 }

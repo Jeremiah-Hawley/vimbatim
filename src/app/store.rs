@@ -22,6 +22,10 @@ impl DocumentRepository for DocumentStore {
         ),
         AppError,
     > {
+        // `complete_open_file` shows PDFs in their own pane, without this result.
+        if crate::state::is_pdf(path) {
+            return Err(AppError::DocumentParse("a PDF is not a document".into()));
+        }
         if std::fs::metadata(path)
             .map_err(|e| AppError::DocumentParse(e.to_string()))?
             .len()

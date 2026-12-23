@@ -14,7 +14,8 @@ gpui_platform = { git = "https://github.com/zed-industries/zed", rev = "ced90fc6
 regex         = "1"
 jiff          = "0.2"
 quick-xml     = "0.41"
-zip           = "2"
+# Word files only use deflate; the default features add six more formats and encryption.
+zip           = { version = "9.0.5", default-features = false, features = ["deflate"] }
 spellbook = "0.4.2"
 # Reads a font's family name and style from its name table (font import and tests).
 ttf-parser = "0.25"
@@ -52,14 +53,17 @@ opt-level = 3
 name = "Vimbatim"
 identifier = "com.vimbatim.app"
 short_description = ".docx editor for collegiate policy debate"
-resources = ["default_settings.conf"]
+resources = ["default_settings.conf", "assets/*.LICENSE"]
 
 # Fedora .rpm. default_settings.conf goes beside the binary, where the app looks for it.
 [package.metadata.generate-rpm]
 # Packaging metadata only: no project license has been declared yet.
 license = "Unspecified"
+# RPM forbids the hyphen in "0.1.0-beta.1"; "~" sorts before the final release.
+version = "0.1.0~beta.1"
 summary = ".docx editor for collegiate policy debate"
 assets = [
     { source = "target/release/vimbatim", dest = "/usr/bin/vimbatim", mode = "755" },
     { source = "default_settings.conf", dest = "/usr/bin/default_settings.conf", mode = "644" },
+    { source = "assets/*.LICENSE", dest = "/usr/share/licenses/vimbatim/", mode = "644" },
 ]

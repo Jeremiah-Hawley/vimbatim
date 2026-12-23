@@ -7,6 +7,7 @@ use super::ocr::{ocr_scale, Ocr};
 use super::page::{guard, Extract, PdfFile};
 use super::text::{hit_test, selected_text, word_at, Line, PageText, Pos, Source};
 use crate::editor::geometry::scrollbar_geometry;
+use crate::file_safety::{disk_stamp, DiskStamp};
 use crate::keybinds::{CopyAction, CutAction, SelectAllAction};
 use crate::state::AppState;
 use crate::theme::{radius, space, Palette};
@@ -57,6 +58,10 @@ pub struct PdfView {
     /// The page area, measured while drawing.
     viewport: Bounds<Pixels>,
     path: Option<PathBuf>,
+    /// The file as it was when opened, to notice that it changed.
+    stamp: Option<DiskStamp>,
+    /// `workspace.pdf_requests` when last looked at.
+    requests: usize,
     /// Goes up with every PDF opened or closed, so results for an earlier one are dropped.
     generation: usize,
     file: Option<PdfFile>,
@@ -86,6 +91,8 @@ impl PdfView {
             scroll: ScrollHandle::new(),
             viewport: Bounds::default(),
             path: None,
+            stamp: None,
+            requests: 0,
             generation: 0,
             file: None,
             error: None,
@@ -106,10 +113,18 @@ impl PdfView {
 
     /// Follows `workspace.pdf`: loads a newly opened file, lets go of a closed one.
     fn sync(&mut self, cx: &mut Context<Self>) {
-        let path = self.state.read(cx).workspace().pdf.clone();
-        if path == self.path {
+        let workspace = self.state.read(cx).workspace();
+        let path = workspace.pdf.clone();
+        let asked_again = self.requests != workspace.pdf_requests;
+        self.requests = workspace.pdf_requests;
+        if path == self.path && !asked_again {
             return;
         }
+        let stamp = path.as_deref().and_then(disk_stamp);
+        if path == self.path && self.error.is_none() && stamp == self.stamp {
+            return;
+        }
+        self.stamp = stamp;
         // GPUI keeps a page's texture until told otherwise.
         for (image, _) in self.slots.drain(..).filter_map(|s| s.image) {
             cx.drop_image(image, None);

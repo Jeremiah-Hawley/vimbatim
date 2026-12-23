@@ -741,6 +741,8 @@ pub struct WorkspaceState {
     pub speech_tab: Option<TabId>,
     /// The PDF in the side pane. Never a tab: tabs are autosaved and restored as `.docx`.
     pub pdf: Option<PathBuf>,
+    /// Goes up with every request to open a PDF, so asking for the same one again is noticed.
+    pub pdf_requests: usize,
 }
 
 /// The shared application state, owned as a GPUI Model and read/written by all views.

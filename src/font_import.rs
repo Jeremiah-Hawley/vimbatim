@@ -64,7 +64,7 @@ fn candidate_faces(path: &Path) -> Result<Vec<Face>, String> {
                     Ok(entry) => entry,
                     Err(_) => continue,
                 };
-                if entry.is_dir() || !is_font_entry(entry.name()) {
+                if entry.is_dir() || !is_font_entry(&String::from_utf8_lossy(entry.name_raw())) {
                     continue;
                 }
                 expanded_bytes = expanded_bytes.saturating_add(entry.size());
