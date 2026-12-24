@@ -1,50 +1,121 @@
-# Description
-Vimbatim is a .docx editor (like Word, LibreOffice, or OpenOffice), designed specifically for collegiate policy debate. It's written in Rust and uses Zed Industries' GPUI crate for fast, GPU accelerated graphics and word processing. 
+# Vimbatim
 
-# Features
-## Verbatim Editing
-"Verbatim" style formatting, no need to switch to a new file organization pattern because vimbatim both uses the same formatting style as Verbatim, but is also completely backwards compatable with verbatim, so there's no need to refactor your backfiles or dropbox.
+Vimbatim is a `.docx` editor built for collegiate policy debate. It does the job of [Verbatim](https://github.com/ashtarcommunications/verbatim), the Word add-in most debaters use, without needing Word: the same Pockets, Hats, Blocks and Tags, the same F-keys, and the same `.docx` files. Your backfiles and team Dropbox work as they are, and teammates on Verbatim can open what you save.
 
-## Tab Menu
-We've all had to have 10 different word docs open in 10 different word windows, that sucks. Vimbatim solves this issue by having a scrollable tabs system, just like your internet browser, code editor, or note taking app. 
+It also has tabs, a PDF reader with OCR, optional Vim keys, and an optional AI sidebar. It's written in Rust on [GPUI](https://www.gpui.rs/), the GPU-accelerated toolkit behind the Zed editor.
 
-## Vim Motions
-Vimbatim has (limited) support for Vim motions, thus the name. This makes cutting cards and editing files faster and more efficient. 
-While support is currently limited to core Vim functionality, rest assured more will be added in the future.
+> **Vimbatim is in beta.** Keep backups of anything you can't lose, and check your speech doc before the round.
 
-## File-based settings
-All settings for vimbatim are stored in /settings.conf, this means that if you move devices the only thing you need to do to get all your preferred settings on your new machine is copy your old settings.conf menu into the new computer.
+[Features](#features) · [Install](#install) · [Shortcuts](#shortcuts) · [AI setup](#ai-setup-optional) · [Support](#support)
 
-## File Explorer
-Vimbatim also has a built in file explorer that's toggleable from the navigation bar we're all used to. This allows you to open new files in new tabs and search your folders directly from the word editor, no more alt-tabbing to file explorer to search the backfiles.
+## Features
 
-## PDF Reader
-Open a `.pdf` from the file explorer, the open dialog, or `:e`, and it appears beside your document. Drag to select text, then press Enter to insert it at your cursor, or copy it. With Vim mode on, `j` and `k` scroll the PDF. Broken lines and words split across lines are repaired for you.
+### Cutting cards
+- Card styles, condense, shrink, emphasis and highlighting on Verbatim's F-keys. Every shortcut can be changed.
+- Auto Cite, Copy Previous Cite, acronym highlighting and Extract Card.
+- Quick Cards, for text you insert again and again.
+- **Insert Block:** search the files you list in settings by `group/file/block` and drop a block in without opening its file.
 
-Scanned pages are read with OCR on your own computer; nothing is uploaded. OCR makes mistakes, so check that text against the page before you use it as evidence. Lines it was less sure of are underlined.
+### Files and tabs
+- Every document opens in a tab, so there are no more ten Word windows. Split the view to see two at once.
+- A sidebar with your folders and an outline of the current document.
+- Recovery of unsaved work after a crash, and previous versions of each file. Autosave is optional.
 
-OCR uses [PaddleOCR](https://github.com/PaddlePaddle/PaddleOCR)'s PP-OCRv5 models (Apache-2.0). Parts of the viewer follow [gpui-pdf](https://crates.io/crates/gpui-pdf) (MIT).
+### PDFs
+Open a `.pdf` beside your document and cut straight from it.
 
-Select text and choose **Highlight** or **Underline** (or use your usual shortcuts) to mark up the PDF. Marks are saved in the PDF itself, so other viewers show them, and they come along as real formatting when you paste or insert the text into your document. Ctrl+Z in the PDF takes the last mark back. Damaged, locked, signed and read-only PDFs can't be marked.
+- **Copy text cleanly.** Drag to select, then press Enter to insert it at your cursor. Broken lines and split words are repaired for you.
+- **Read scans.** OCR runs on your own computer; nothing is uploaded. It makes mistakes, so check the text against the page before you use it as evidence. Lines it was less sure of are underlined.
+- **Highlight and underline.** Marks come along as real formatting when you paste or insert the text.
+- **Mark cut sections** and jump between them with `[` and `]`. Right-click one to copy, rename or remove it, or to send it to the AI.
 
-**Mark cut section** bookmarks the selected text. Jump between sections with `[` and `]` or from the Sections list. Right-click a section to copy, rename or remove it, or, with AI on, to have it explained or cut into a card.
+> Marks are saved in the PDF itself, so other viewers show them. Ctrl+Z in the PDF takes the last one back. Damaged, locked, signed and read-only PDFs can't be marked.
 
-## One Setting to Rule Them All
-Because vimbatim is build from the ground up with debaters needs in mind, all your settings are in one place, no more having your word settings and verbatim settings in different places. All settings and keybinds can be changed from the same place - the settings menu.
+### In the round
+- Send cards to a speech doc with one key, and arrange it side by side with your files.
+- Save send docs, read docs and marked cards, and drop a marker where you stopped reading.
+- Speech and prep timers, word counts with read times at your own speed, and a distraction-free read mode.
 
-# How to install Vimbatim
+### Vim mode
+Off by default. It covers the core of Vim: Normal, Insert, Visual, Visual Line and Replace modes, motions, operators, text objects, registers, macros, search, `.` repeat, and commands such as `:w`, `:e` and `:%s`. You can also bind your own Normal-mode key sequences to Vimbatim's commands. It isn't all of Vim, and more is on the way.
 
+### Make it yours
+Eight color themes plus your own, custom fonts, sizes and highlight colors, all in one settings menu.
 
-# How you can support Vimbatim
-You can support Vimbatim buy donating at https://buymeacoffee.com/jeremiahhawley (my buy me a cofee page)
-or
-You can email me at uwyohawleyj@gmail.com with any ideas, suggestions, or to request to be a contributor.
+## Install
 
+There are no public downloads yet, so for now you build Vimbatim from source. When builds are ready, they'll be on the [Releases page](https://github.com/Jeremiah-Hawley/vimbatim/releases).
 
-# COMING SOON (V2.0)
-More Compact File Format,
-Knowledge Graph,
-Dropbox integration, 
-Slack integration, 
-Extension support, 
-AI powered card cutting
+1. Install [Rust](https://rustup.rs/) and [Git](https://git-scm.com/). On Windows, let the Rust installer add the Visual Studio C++ tools. On macOS, install Xcode.
+2. On Linux, install the build libraries. For Ubuntu or Debian:
+   ```sh
+   sudo apt-get install build-essential clang cmake pkg-config libssl-dev \
+     libwayland-dev libxkbcommon-x11-dev libxcb1-dev libx11-dev libvulkan-dev \
+     libfontconfig1-dev libfreetype6-dev libasound2-dev libzstd-dev
+   ```
+3. Download and run it:
+   ```sh
+   git clone https://github.com/Jeremiah-Hawley/vimbatim.git
+   cd vimbatim
+   cargo run --release
+   ```
+
+The first build takes a while; later ones are much faster.
+
+## Shortcuts
+
+These are the defaults; on a Mac, use Cmd for Ctrl. Change any of them in **Settings → Keybindings**.
+
+| Key | Does | Key | Does |
+|---|---|---|---|
+| F2 | Paste (smart) | F8 | Cite |
+| F3 | Condense | F9 | Underline |
+| F4 | Pocket | F10 | Emphasis |
+| F5 | Hat | F11 | Highlight |
+| F6 | Block | F12 | Clear formatting |
+| F7 | Tag | `` ` `` | Send to speech doc |
+| Ctrl+Shift+P | Insert Block | Ctrl+Shift+T | Timer |
+| Ctrl+Shift+R | Read mode | Ctrl+, | Settings |
+
+## AI setup (optional)
+
+AI is off until you turn it on. Vimbatim has no AI of its own: it runs a command-line agent you already have, either [Claude Code](https://code.claude.com/docs) or Pi.
+
+1. Install one of them and sign in.
+2. Turn on AI in **Settings → AI** and choose which one to use.
+
+It can cut a card from an article or a PDF section, write a cite from a link, underline a card, repair text and formatting, translate, or answer questions about your open documents. By default it asks before it edits. What you send goes to the agent's provider, under your own account. Check every card and cite it makes against the source.
+
+## Your settings
+
+Settings and shortcuts are in one file, so moving to a new computer means copying it across:
+
+- **Linux and macOS:** `~/.vimbatim/settings.conf`
+- **Windows:** `%APPDATA%\vimbatim\settings.conf`
+
+AI settings are in `ai.json` in the same folder.
+
+## Development
+
+```sh
+./run.sh            # build and launch
+cargo test          # run the tests
+```
+
+## Coming in 2.0
+
+- A more compact file format
+- Knowledge graph
+- Dropbox and Slack integration
+- Extensions
+
+## Support
+
+Two ways to help:
+
+- [Buy me a coffee](https://buymeacoffee.com/jeremiahhawley).
+- Email uwyohawleyj@gmail.com with ideas and bugs, or to ask about contributing. You can also [open an issue](https://github.com/Jeremiah-Hawley/vimbatim/issues).
+
+## Credits
+
+OCR uses the PP-OCRv5 models from [PaddleOCR](https://github.com/PaddlePaddle/PaddleOCR) (Apache-2.0). Parts of the PDF viewer follow [gpui-pdf](https://crates.io/crates/gpui-pdf) (MIT). License files for bundled fonts, models and code are in [`assets/`](assets).
