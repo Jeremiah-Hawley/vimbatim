@@ -2104,7 +2104,12 @@ impl AppState {
         if text.is_empty() {
             return;
         }
-        let processed = if self.preferences.paste_condense {
+        self.insert_str(&self.condensed_for_paste(text));
+    }
+
+    /// `text` with its line breaks replaced, if the user has that turned on.
+    pub(super) fn condensed_for_paste(&self, text: &str) -> String {
+        if self.preferences.paste_condense {
             let replacement = if self.preferences.paste_condense_pilcrow {
                 "¶"
             } else {
@@ -2113,8 +2118,7 @@ impl AppState {
             text.replace('\n', replacement)
         } else {
             text.to_string()
-        };
-        self.insert_str(&processed);
+        }
     }
 
     /// Card Menu → Standardize highlighting: repaints every highlighted run in

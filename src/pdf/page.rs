@@ -6,7 +6,7 @@ use hayro::hayro_interpret::hayro_cmap::BfString;
 use hayro::hayro_interpret::util::TransformExt;
 use hayro::hayro_interpret::{
     interpret_page, BlendMode, ClipPath, Context, Device, DrawMode, DrawProps, Image,
-    ImageDrawProps, InterpreterCache, InterpreterSettings, SoftMask,
+    ImageDrawProps, InterpreterCache, InterpreterSettings, RenderContent, SoftMask,
 };
 use hayro::hayro_syntax::{DecryptionError, LoadPdfError, Pdf};
 use hayro::kurbo::{Affine, BezPath, Point, Rect};
@@ -20,7 +20,7 @@ use std::sync::Arc;
 pub const MAX_SIDE: u32 = 4096;
 
 #[derive(Clone)]
-pub struct PdfFile(Arc<Pdf>);
+pub struct PdfFile(pub(super) Arc<Pdf>);
 
 pub struct Extract {
     pub text: PageText,
@@ -62,6 +62,10 @@ impl PdfFile {
     }
 
     pub fn from_bytes(bytes: Vec<u8>) -> Result<Self, String> {
+        Self::from_shared(Arc::new(bytes))
+    }
+
+    pub fn from_shared(bytes: Arc<Vec<u8>>) -> Result<Self, String> {
         guard(|| {
             let pdf = Pdf::new(bytes).map_err(|e| match e {
                 LoadPdfError::Decryption(DecryptionError::PasswordProtected) => {
@@ -116,6 +120,15 @@ impl PdfFile {
 
     /// `scale` is pixels per point, reduced if the page would pass `MAX_SIDE`.
     pub fn render(&self, page: usize, scale: f32) -> Result<Bitmap, String> {
+        self.draw(page, scale, RenderContent::all())
+    }
+
+    /// Without highlights, underlines and stamps, which get in the way of OCR.
+    pub fn render_unmarked(&self, page: usize, scale: f32) -> Result<Bitmap, String> {
+        self.draw(page, scale, RenderContent::PAGE)
+    }
+
+    fn draw(&self, page: usize, scale: f32, content: RenderContent) -> Result<Bitmap, String> {
         guard(|| {
             let page = self.0.pages().get(page).ok_or("No such page")?;
             let (w, h) = page.render_dimensions();
@@ -126,7 +139,10 @@ impl PdfFile {
             let pixmap = hayro::render(
                 page,
                 &RenderCache::new(),
-                &InterpreterSettings::default(),
+                &InterpreterSettings {
+                    render_content: content,
+                    ..Default::default()
+                },
                 &RenderSettings::default(),
                 &PixmapSettings {
                     x_scale: scale,

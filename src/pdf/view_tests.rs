@@ -1,8 +1,11 @@
 // Not `super::*`: its `gpui::*` brings in a `test` macro that shadows the one `#[gpui::test]`
 // expands to.
-use super::{OcrState, PdfView, Pos, Source};
-use crate::keybinds::{CopyAction, CutAction, SelectAllAction};
-use crate::pdf::page::tests::{hello, pdf};
+use super::{Edit, Kind, Menu, OcrState, Paint, PdfView, Pos, Source, Spot};
+use crate::keybinds::{
+    CopyAction, CutAction, HighlightAction, SelectAllAction, UnderlineAction, UndoAction,
+};
+use crate::pdf::marks::tests::whole;
+use crate::pdf::page::tests::{hello, pdf, FONT};
 use crate::state::AppState;
 use gpui::{
     div, point, prelude::*, px, Context, Entity, MouseButton, TestAppContext, VisualTestContext,
@@ -202,7 +205,7 @@ fn zoom_keeps_the_place_and_stops_at_its_limits(cx: &mut TestAppContext) {
             },
             end,
         ));
-        assert_eq!(v.selection_text(), "");
+        assert_eq!(v.selection_text().0, "");
     });
     std::fs::remove_file(path).unwrap();
 }
@@ -290,4 +293,313 @@ fn opening_the_same_pdf_again_picks_up_a_changed_file(cx: &mut TestAppContext) {
     reopen(cx);
     view.update(cx, |v, _| assert_eq!(v.sizes.len(), 1));
     std::fs::remove_file(&path).unwrap();
+}
+
+fn select(
+    view: &Entity<PdfView>,
+    cx: &mut VisualTestContext,
+    a: (usize, usize),
+    b: (usize, usize),
+) {
+    let at = |(page, col)| Pos { page, line: 0, col };
+    view.update_in(cx, |v, window, cx| {
+        v.selection = Some((at(a), at(b)));
+        window.focus(&v.focus, cx);
+        cx.notify();
+    });
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+fn marks_are_saved_copied_inserted_and_undone(cx: &mut TestAppContext) {
+    let source = whole(hello(0));
+    let (state, view, cx, path) = open("marks", &source, cx);
+    // Stand in for the app's own handlers, which act on the document.
+    let doc = state.clone();
+    cx.update(|_, cx| {
+        cx.on_action(move |_: &UndoAction, cx| doc.update(cx, |s, _| s.insert_str("undone")));
+    });
+    cx.run_until_parked();
+    select(&view, cx, (0, 0), (0, 5));
+    cx.dispatch_action(HighlightAction);
+    cx.dispatch_action(UnderlineAction);
+    cx.run_until_parked();
+    assert!(std::fs::metadata(&path).unwrap().len() > source.len() as u64);
+    view.update(cx, |v, _| {
+        assert_eq!(v.marks.len(), 2);
+        // Drawn again with the marks.
+        assert!(v.slots[0].image.as_ref().is_some_and(|i| i.1 > 0.0));
+    });
+
+    select(&view, cx, (0, 0), (0, 11));
+    cx.dispatch_action(CopyAction);
+    let item = cx.read_from_clipboard().unwrap();
+    assert_eq!(item.text().as_deref(), Some("Hello world"));
+    let marked = |s: &AppState| {
+        let p = s.workspace().tabs[0].document.paragraphs()[0].clone();
+        let runs = p.runs.into_iter().filter(|r| !r.text.is_empty());
+        runs.map(|r| (r.text, r.underline, r.highlight_color))
+            .collect::<Vec<_>>()
+    };
+    let wanted = [
+        ("Hello".to_string(), true, "yellow".to_string()),
+        (" world".to_string(), false, String::new()),
+    ];
+    let meta = item.metadata().cloned();
+    state.update(cx, |s, _| {
+        s.paste_clipboard("Hello world", meta.as_deref(), None);
+        assert_eq!(marked(s), wanted);
+        s.undo();
+    });
+    cx.simulate_keystrokes("enter");
+    state.update(cx, |s, _| assert_eq!(marked(s), wanted));
+
+    cx.dispatch_action(UndoAction);
+    cx.dispatch_action(UndoAction);
+    cx.run_until_parked();
+    assert_eq!(std::fs::read(&path).unwrap(), source);
+    view.update(cx, |v, _| assert!(v.marks.is_empty()));
+    state.update(cx, |s, _| {
+        assert_eq!(s.workspace().tabs[0].document.content(), "Hello world");
+    });
+    std::fs::remove_file(path).unwrap();
+}
+
+#[gpui::test]
+fn marks_are_saved_even_if_the_pdf_is_closed_at_once(cx: &mut TestAppContext) {
+    let (state, view, cx, path) = open("closing", &whole(hello(0)), cx);
+    cx.run_until_parked();
+    select(&view, cx, (0, 0), (0, 5));
+    view.update(cx, |v, cx| {
+        v.paint(Paint::Underline, cx);
+        v.mark_section(cx);
+    });
+    state.update(cx, |s, cx| {
+        s.close_pdf();
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let file = crate::pdf::page::PdfFile::open(&path).unwrap();
+    assert_eq!(crate::pdf::marks::read(&file).len(), 2);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[gpui::test]
+fn a_file_saved_by_another_program_is_reloaded_not_overwritten(cx: &mut TestAppContext) {
+    let (state, view, cx, path) = open("elsewhere", &whole(hello(0)), cx);
+    cx.run_until_parked();
+    select(&view, cx, (0, 0), (0, 5));
+    let theirs = whole(three_pages());
+    std::fs::write(&path, &theirs).unwrap();
+    cx.dispatch_action(HighlightAction);
+    cx.run_until_parked();
+    assert_eq!(std::fs::read(&path).unwrap(), theirs);
+    view.update(cx, |v, _| assert_eq!(v.sizes.len(), 3));
+    state.update(cx, |s, _| {
+        let told = s.notifications().last().unwrap().message.clone();
+        assert!(told.contains("another program"), "{told}");
+    });
+    std::fs::remove_file(path).unwrap();
+}
+
+/// Each says "Hello world".
+fn three_pages() -> Vec<u8> {
+    let page = |n: u8| {
+        format!(
+            "{n} 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 300 300]/Contents 4 0 R\
+             /Resources<</Font<</F 5 0 R>>>>>>endobj\n"
+        )
+    };
+    let bytes = pdf(
+        "BT /F 24 Tf 40 200 Td (Hello world) Tj ET",
+        "/Font<</F 5 0 R>>",
+        &format!("{FONT}{}{}", page(6), page(7)),
+    );
+    let text = String::from_utf8(bytes).unwrap();
+    text.replace("/Kids[3 0 R]/Count 1", "/Kids[3 0 R 6 0 R 7 0 R]/Count 3")
+        .into_bytes()
+}
+
+#[gpui::test]
+fn sections_are_bookmarks(cx: &mut TestAppContext) {
+    let (_, view, cx, path) = open("sections", &whole(three_pages()), cx);
+    cx.run_until_parked();
+    view.update(cx, |v, cx| {
+        v.scroll_to(f32::MAX);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    // Made out of order; the last two share the end of the file, where scrolling stops.
+    for (from, to) in [((1, 6), (2, 5)), ((0, 0), (0, 5)), ((2, 6), (2, 11))] {
+        select(&view, cx, from, to);
+        view.update(cx, |v, cx| v.mark_section(cx));
+        cx.run_until_parked();
+    }
+    let names = |v: &PdfView| {
+        v.sections()
+            .iter()
+            .map(|s| s.1.to_string())
+            .collect::<Vec<_>>()
+    };
+    view.update(cx, |v, _| {
+        assert_eq!(names(v), ["Hello", "world Hello", "world"]);
+        v.scroll_to(0.0);
+        v.jumped = None;
+    });
+    let at = |cx: &mut VisualTestContext| {
+        view.update(cx, |v, _| {
+            let id = v.jumped.unwrap().0;
+            v.sections().iter().position(|s| s.0 == id).unwrap()
+        })
+    };
+    let mut seen = Vec::new();
+    for key in ["]", "]", "]", "]", "[", "["] {
+        cx.simulate_keystrokes(key);
+        seen.push(at(cx));
+    }
+    assert_eq!(seen, [0, 1, 2, 2, 1, 0]);
+
+    // Right-click finds the section, whose text spans two pages.
+    let id = view.update(cx, |v, cx| {
+        let id = v
+            .section_at(Pos {
+                page: 2,
+                line: 0,
+                col: 2,
+            })
+            .unwrap();
+        assert_eq!(
+            v.section_at(Pos {
+                page: 1,
+                line: 0,
+                col: 1
+            }),
+            None
+        );
+        v.copy_section(id, cx);
+        id
+    });
+    let copied = cx.read_from_clipboard().and_then(|c| c.text());
+    assert_eq!(copied.as_deref(), Some("world Hello"));
+
+    view.update(cx, |v, _| {
+        let name = "Imp".into();
+        v.menu = Some(Menu::Rename {
+            at: point(px(0.0), px(0.0)),
+            id,
+            name,
+        });
+    });
+    cx.simulate_keystrokes("a c ] t enter");
+    cx.run_until_parked();
+    view.update(cx, |v, cx| {
+        assert_eq!(names(v), ["Hello", "Impac]t", "world"]);
+        v.edit(Edit::Remove(id), cx);
+    });
+    cx.run_until_parked();
+    view.update(cx, |v, _| assert_eq!(names(v), ["Hello", "world"]));
+    std::fs::remove_file(path).unwrap();
+}
+
+#[gpui::test]
+fn right_click_opens_the_section_menu(cx: &mut TestAppContext) {
+    let (_, view, cx, path) = open("right", &whole(hello(0)), cx);
+    cx.run_until_parked();
+    select(&view, cx, (0, 0), (0, 5));
+    cx.dispatch_action(HighlightAction);
+    view.update(cx, |v, cx| v.mark_section(cx));
+    cx.run_until_parked();
+    let spot = view.update(cx, |v, _| {
+        let q = v
+            .marks
+            .iter()
+            .find_map(|m| m.quads.first())
+            .copied()
+            .unwrap();
+        let x = v.page_left(0) + (q[0] + q[2]) / 2.0 * v.zoom;
+        let y = v.page_top(0) + (q[1] + q[3]) / 2.0 * v.zoom - v.scrolled();
+        v.viewport.origin + point(px(x), px(y))
+    });
+    cx.simulate_mouse_down(spot, MouseButton::Right, Default::default());
+    cx.run_until_parked();
+    view.update(cx, |v, _| match &v.menu {
+        Some(Menu::Context {
+            section, painted, ..
+        }) => {
+            assert!(section.is_some());
+            assert_eq!(painted.len(), 1);
+        }
+        _ => panic!("no menu"),
+    });
+    cx.simulate_keystrokes("escape");
+    view.update(cx, |v, _| assert!(v.menu.is_none()));
+    std::fs::remove_file(path).unwrap();
+}
+
+#[gpui::test]
+fn a_section_on_unread_pages_is_read_first(cx: &mut TestAppContext) {
+    let (_, view, cx, path) = open("unread", &whole(three_pages()), cx);
+    cx.run_until_parked();
+    view.update(cx, |v, cx| {
+        let end = Spot {
+            page: 2,
+            x: 300.0,
+            y: 95.0,
+        };
+        let start = Spot {
+            page: 0,
+            x: 0.0,
+            y: 95.0,
+        };
+        v.edit(
+            Edit::AddSection {
+                name: "all".into(),
+                start,
+                end,
+            },
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    view.update(cx, |v, cx| {
+        let id = v.marks[0].id;
+        assert!(matches!(v.marks[0].kind, Kind::Section { .. }));
+        v.texts[2] = None;
+        v.slots[2].text_asked = false;
+        v.copy_section(id, cx);
+        assert!(v.wanted.contains(&2));
+        cx.notify();
+    });
+    cx.run_until_parked();
+    view.update(cx, |v, cx| v.copy_section(v.marks[0].id, cx));
+    let copied = cx.read_from_clipboard().and_then(|c| c.text());
+    assert_eq!(
+        copied.as_deref(),
+        Some("Hello world Hello world Hello world")
+    );
+    std::fs::remove_file(path).unwrap();
+}
+
+#[gpui::test]
+fn the_highlight_key_works_in_the_pdf_but_not_while_renaming(cx: &mut TestAppContext) {
+    let (_, view, cx, path) = open("f11", &whole(hello(0)), cx);
+    cx.update(|_, cx| crate::keybinds::rebuild_keymap(cx, &crate::keybinds::Keybinds::defaults()));
+    cx.run_until_parked();
+    select(&view, cx, (0, 0), (0, 5));
+    cx.simulate_keystrokes("f11");
+    cx.run_until_parked();
+    view.update(cx, |v, cx| {
+        assert_eq!(v.marks.len(), 1);
+        v.menu = Some(Menu::Rename {
+            at: point(px(0.0), px(0.0)),
+            id: v.marks[0].id,
+            name: "x".into(),
+        });
+        cx.notify();
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes("f11");
+    cx.run_until_parked();
+    view.update(cx, |v, _| assert_eq!(v.marks.len(), 1));
+    std::fs::remove_file(path).unwrap();
 }

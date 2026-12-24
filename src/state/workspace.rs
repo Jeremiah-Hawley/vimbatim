@@ -579,9 +579,17 @@ impl AppState {
         self.focus_editor();
     }
 
-    /// Puts text selected in the PDF at the document's cursor.
-    pub fn insert_from_pdf(&mut self, text: &str) {
-        self.paste_text(text);
+    /// Puts text selected in the PDF at the document's cursor. `runs` has its marks, or is empty.
+    pub fn insert_from_pdf(&mut self, text: &str, runs: &[crate::document::Run]) {
+        if runs.is_empty() {
+            self.paste_text(text);
+        } else {
+            let mut runs = runs.to_vec();
+            for run in &mut runs {
+                run.text = self.condensed_for_paste(&run.text);
+            }
+            self.insert_str_with_runs(&self.condensed_for_paste(text), &runs);
+        }
         if let Some(tab) = self.workspace.tabs.get_mut(self.workspace.active_tab) {
             tab.pending_reveal_cursor = true;
         }

@@ -1340,6 +1340,15 @@ pub fn rebuild_keymap(cx: &mut App, keybinds: &Keybinds) {
     bindings.extend(bind_all(keybinds, ExtractUndertag, ExtractUndertagAction));
     bindings.extend(bind_all(keybinds, Emphasis, EmphasisAction));
     bindings.extend(bind_all(keybinds, Highlight, HighlightAction));
+    // These two also mark up a PDF, so there they need no Ctrl or Alt either.
+    for combo in keybinds.get_all(Highlight) {
+        let key = combo.to_gpui_keystroke();
+        bindings.push(KeyBinding::new(&key, HighlightAction, Some("PdfView")));
+    }
+    for combo in keybinds.get_all(Underline) {
+        let key = combo.to_gpui_keystroke();
+        bindings.push(KeyBinding::new(&key, UnderlineAction, Some("PdfView")));
+    }
     bindings.extend(bind_all(keybinds, DeleteTags, DeleteTagsAction));
     bindings.extend(bind_all(keybinds, SendToSpeech, SendToSpeechAction));
     bindings.extend(bind_all(keybinds, SendToSpeechEnd, SendToSpeechEndAction));

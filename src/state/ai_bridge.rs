@@ -275,6 +275,19 @@ impl AppState {
         }
         title
     }
+    /// A scratch tab holding `text`, with `runs` as its formatting when there are any. Returns its
+    /// title and its number of paragraphs.
+    pub(crate) fn ai_new_tab_with(
+        &mut self,
+        text: &str,
+        runs: &[Run],
+    ) -> Result<(String, usize), String> {
+        let title = self.ai_new_scratch_tab();
+        let tab = self.workspace.tabs.last_mut().ok_or("No tab")?;
+        crate::document_ops::buffer_insert_str_with_runs(&mut tab.document, 0, text, runs);
+        tab.document.mark_changed();
+        Ok((title, tab.document.paragraphs().len()))
+    }
     fn ai_refuse_table(tab: &super::Tab, paragraph: usize) -> Result<(), String> {
         let row = tab.document.paragraphs().get(paragraph.wrapping_sub(1));
         match row.is_some_and(|p| p.table.is_some()) {

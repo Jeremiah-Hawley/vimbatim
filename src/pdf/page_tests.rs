@@ -15,7 +15,7 @@ pub(crate) fn pdf(content: &str, resources: &str, objects: &str) -> Vec<u8> {
     .into_bytes()
 }
 
-const FONT: &str = "5 0 obj<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>endobj\n";
+pub(crate) const FONT: &str = "5 0 obj<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>endobj\n";
 const IMAGE: &str = "6 0 obj<</Type/XObject/Subtype/Image/Width 1/Height 1/BitsPerComponent 8\
                      /ColorSpace/DeviceGray/Length 1>>stream\nz\nendstream endobj\n";
 

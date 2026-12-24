@@ -5,6 +5,7 @@ pub mod doc_text;
 pub mod input;
 pub mod markdown;
 pub mod mcp_server;
+pub mod pdf_section;
 pub mod pi;
 pub mod provider;
 pub mod selection;
@@ -68,6 +69,7 @@ pub fn skill_label(name: &str) -> &'static str {
         "translate" => "Translate",
         "cite" => "Cite From Link",
         "underline-card" => "Auto Underline Card",
+        "explain-section" | "cut-section" => "Send Section to AI",
         _ => "this command",
     }
 }
@@ -554,10 +556,21 @@ impl AiStore {
         }
     }
     fn begin(&mut self, typed: &str, raw: bool, force_selection: bool, cx: &mut Context<Self>) {
+        self.begin_as(typed, typed, raw, force_selection, cx)
+    }
+    /// `begin`, with something shorter than the prompt shown in the chat.
+    fn begin_as(
+        &mut self,
+        shown: &str,
+        typed: &str,
+        raw: bool,
+        force_selection: bool,
+        cx: &mut Context<Self>,
+    ) {
         if self.streaming {
             return;
         }
-        self.conversation.push_user(typed);
+        self.conversation.push_user(shown);
         match self.start_turn(typed, raw, force_selection, cx) {
             Ok(()) => {
                 self.streaming = true;

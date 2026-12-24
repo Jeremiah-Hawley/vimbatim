@@ -26,12 +26,14 @@ arboard = "3"
 hayro = "0.10"
 image = { version = "0.25", default-features = false }
 rten = "0.28"
+# Appends highlights, underlines and cut sections to PDFs.
+lopdf = { version = "0.47", default-features = false }
 rten-tensor = "0.28"
 
 [dev-dependencies]
 gpui = { git = "https://github.com/zed-industries/zed", rev = "ced90fc636c4ede05402befc38a63bae7fd741bd", features = ["test-support"] }
 
-# OCR and page rendering are unusably slow unoptimised, also in tests.
+# OCR, page rendering and marking PDFs are unusably slow unoptimised, also in tests.
 [profile.dev.package.rten]
 opt-level = 3
 [profile.dev.package.rten-tensor]
@@ -45,6 +47,12 @@ opt-level = 3
 [profile.dev.package.hayro]
 opt-level = 3
 [profile.dev.package.vello_cpu]
+opt-level = 3
+[profile.dev.package.hayro-syntax]
+opt-level = 3
+[profile.dev.package.lopdf]
+opt-level = 3
+[profile.dev.package.nom]
 opt-level = 3
 
 # macOS bundle. No .icns yet. `resources` must be listed or no Resources dir is created.

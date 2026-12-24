@@ -16293,7 +16293,7 @@ fn closing_a_pdf_returns_to_the_editor() {
 #[test]
 fn insert_from_pdf_is_one_undo() {
     let mut s = make_state("ab", 1, None);
-    s.insert_from_pdf("one\ntwo");
+    s.insert_from_pdf("one\ntwo", &[]);
     assert_eq!(s.workspace.tabs[0].document.content(), "aone\ntwob");
     assert!(s.workspace.tabs[0].pending_reveal_cursor);
     assert_eq!(s.workspace.pending_focus_editor, Some(Pane::Primary));
@@ -16305,7 +16305,7 @@ fn insert_from_pdf_is_one_undo() {
 fn insert_from_pdf_is_refused_in_a_table() {
     let mut s = table_state(4);
     let before = s.workspace.tabs[0].document.content();
-    s.insert_from_pdf("text");
+    s.insert_from_pdf("text", &[]);
     assert_eq!(s.workspace.tabs[0].document.content(), before);
     assert!(!s.ui.notifications.is_empty());
 }
@@ -16315,8 +16315,34 @@ fn insert_from_pdf_condenses_when_set() {
     let mut s = make_state("", 0, None);
     s.preferences.paste_condense = true;
     s.preferences.paste_condense_pilcrow = false;
-    s.insert_from_pdf("one\ntwo");
+    s.insert_from_pdf("one\ntwo", &[]);
     assert_eq!(s.workspace.tabs[0].document.content(), "one two");
+}
+
+#[test]
+fn insert_from_pdf_keeps_marks_as_formatting() {
+    let mut s = make_state("ab", 1, None);
+    s.preferences.paste_condense = true;
+    s.preferences.paste_condense_pilcrow = false;
+    let run = |text: &str, color: &str| Run {
+        text: text.into(),
+        underline: !color.is_empty(),
+        highlight: !color.is_empty(),
+        highlight_color: color.into(),
+        ..Run::default()
+    };
+    s.insert_from_pdf("one\ntwo", &[run("one\n", "green"), run("two", "")]);
+    let doc = &s.workspace.tabs[0].document;
+    assert_eq!(doc.content(), "aone twob");
+    let marked: Vec<_> = doc.paragraphs()[0]
+        .runs
+        .iter()
+        .filter(|r| r.underline && r.highlight_color == "green")
+        .map(|r| r.text.as_str())
+        .collect();
+    assert_eq!(marked, ["one "]);
+    s.undo();
+    assert_eq!(s.workspace.tabs[0].document.content(), "ab");
 }
 
 #[test]

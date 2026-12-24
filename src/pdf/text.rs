@@ -1,6 +1,7 @@
 //! Turns positioned glyphs into lines, and a selection over them into clean text.
 //! Coordinates are PDF points from the page's top-left corner.
 
+use std::ops::Range;
 use std::sync::Arc;
 
 /// One drawn glyph; `text` may hold several chars (ligatures).
@@ -249,9 +250,39 @@ pub fn word_at(line: &Line, col: usize) -> std::ops::Range<usize> {
 
 /// Cleaned text between two positions, in either order: lines joined into paragraphs, words
 /// split at a line end rejoined, ligatures expanded. Pages not read yet are skipped.
+#[cfg(test)]
 pub fn selected_text(pages: &[Option<Arc<PageText>>], a: Pos, b: Pos) -> String {
+    selected_styled(pages, a, b, |_, _| Vec::new()).0
+}
+
+/// The columns of line `line` that lie between `a` and `b` (in order), or `None`.
+pub fn cols_between(
+    page: usize,
+    index: usize,
+    line: &Line,
+    (a, b): (Pos, Pos),
+) -> Option<Range<usize>> {
+    let at = (page, index);
+    if at < (a.page, a.line) || at > (b.page, b.line) {
+        return None;
+    }
+    let end = line.edges.len() - 1;
+    let from = if at == (a.page, a.line) { a.col } else { 0 };
+    let to = if at == (b.page, b.line) { b.col } else { end };
+    Some(from.min(end)..to.min(end))
+}
+
+/// The selection as clean text, and a style number for each of its bytes. `styles` gives a line's
+/// style numbers by column; columns it leaves out are 0.
+pub fn selected_styled(
+    pages: &[Option<Arc<PageText>>],
+    a: Pos,
+    b: Pos,
+    styles: impl Fn(usize, &Line) -> Vec<usize>,
+) -> (String, Vec<usize>) {
     let (a, b) = (a.min(b), a.max(b));
     let mut out = String::new();
+    let mut marked: Vec<usize> = Vec::new();
     let mut prev: Option<(usize, &Line)> = None;
     for (n, page) in pages.iter().enumerate().skip(a.page) {
         if n > b.page {
@@ -260,48 +291,56 @@ pub fn selected_text(pages: &[Option<Arc<PageText>>], a: Pos, b: Pos) -> String 
         let Some(page) = page else { continue };
         let pitch = median_pitch(&page.lines);
         for (i, line) in page.lines.iter().enumerate() {
-            let at = |p: Pos| (n, i).cmp(&(p.page, p.line));
-            if at(a).is_lt() || at(b).is_gt() {
+            let Some(cols) = cols_between(n, i, line, (a, b)) else {
                 continue;
-            }
-            let from = if at(a).is_eq() { a.col } else { 0 };
-            let to = if at(b).is_eq() { b.col } else { usize::MAX };
+            };
             let piece: String = line
                 .text
                 .chars()
-                .skip(from)
-                .take(to.saturating_sub(from))
+                .skip(cols.start)
+                .take(cols.len())
                 .collect();
             if piece.trim().is_empty() {
                 continue;
             }
+            let of_line = styles(n, line);
+            let skipped = piece.chars().take_while(|c| c.is_whitespace()).count();
+            let style = |k: usize| of_line.get(cols.start + skipped + k).copied().unwrap_or(0);
             if let Some((page, last)) = prev {
                 let paragraph = page == n && starts_paragraph(last, line, pitch);
                 join(&mut out, &piece, paragraph);
             }
-            out.push_str(piece.trim());
+            // Joining removed a hyphen, or added a space that belongs to a mark on both sides.
+            let both = marked.last().copied().filter(|m| *m == style(0));
+            let gap = both.filter(|_| out.ends_with(' ')).unwrap_or(0);
+            marked.resize(out.len(), gap);
+            for (k, c) in piece.trim().chars().enumerate() {
+                out.push(c);
+                marked.resize(out.len(), style(k));
+            }
             prev = Some((n, line));
         }
     }
-    expand(&out)
+    let (mut text, mut of_byte) = (String::with_capacity(out.len()), Vec::new());
+    for (i, c) in out.char_indices() {
+        expand(c, &mut text);
+        of_byte.resize(text.len(), marked[i]);
+    }
+    (text, of_byte)
 }
 
-/// Ligatures as plain letters; soft hyphens dropped.
-fn expand(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
-        match c {
-            '\u{ad}' => {}
-            '\u{fb00}' => out.push_str("ff"),
-            '\u{fb01}' => out.push_str("fi"),
-            '\u{fb02}' => out.push_str("fl"),
-            '\u{fb03}' => out.push_str("ffi"),
-            '\u{fb04}' => out.push_str("ffl"),
-            '\u{fb05}' | '\u{fb06}' => out.push_str("st"),
-            c => out.push(c),
-        }
+/// Adds `c`: ligatures as plain letters, soft hyphens dropped.
+fn expand(c: char, out: &mut String) {
+    match c {
+        '\u{ad}' => {}
+        '\u{fb00}' => out.push_str("ff"),
+        '\u{fb01}' => out.push_str("fi"),
+        '\u{fb02}' => out.push_str("fl"),
+        '\u{fb03}' => out.push_str("ffi"),
+        '\u{fb04}' => out.push_str("ffl"),
+        '\u{fb05}' | '\u{fb06}' => out.push_str("st"),
+        c => out.push(c),
     }
-    out
 }
 
 /// Usual distance between a line and the next one down.
@@ -341,10 +380,13 @@ fn join(out: &mut String, piece: &str, paragraph: bool) {
         let before = head.rsplit(word).next().unwrap_or_default();
         let next = piece.split_whitespace().next().unwrap_or_default();
         let after = next.trim_end_matches(word);
+        let mut whole = String::new();
+        let parts = before.chars().chain(after.chars());
+        parts.for_each(|c| expand(c, &mut whole));
         let split_word = !before.is_empty()
             && next.starts_with(char::is_lowercase)
             && !after.contains('-')
-            && crate::spellcheck::is_word(&expand(&format!("{before}{after}")));
+            && crate::spellcheck::is_word(&whole);
         if split_word {
             out.pop();
         }

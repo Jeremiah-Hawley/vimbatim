@@ -25,6 +25,10 @@ Scanned pages are read with OCR on your own computer; nothing is uploaded. OCR m
 
 OCR uses [PaddleOCR](https://github.com/PaddlePaddle/PaddleOCR)'s PP-OCRv5 models (Apache-2.0). Parts of the viewer follow [gpui-pdf](https://crates.io/crates/gpui-pdf) (MIT).
 
+Select text and choose **Highlight** or **Underline** (or use your usual shortcuts) to mark up the PDF. Marks are saved in the PDF itself, so other viewers show them, and they come along as real formatting when you paste or insert the text into your document. Ctrl+Z in the PDF takes the last mark back. Damaged, locked, signed and read-only PDFs can't be marked.
+
+**Mark cut section** bookmarks the selected text. Jump between sections with `[` and `]` or from the Sections list. Right-click a section to copy, rename or remove it, or, with AI on, to have it explained or cut into a card.
+
 ## One Setting to Rule Them All
 Because vimbatim is build from the ground up with debaters needs in mind, all your settings are in one place, no more having your word settings and verbatim settings in different places. All settings and keybinds can be changed from the same place - the settings menu.
 
