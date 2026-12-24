@@ -74,6 +74,7 @@ pub struct MainWindow {
     formatting_ribbon: Entity<FormattingRibbon>,
     text_editor: Entity<TextEditor>,
     text_editor_secondary: Entity<TextEditor>,
+    pdf_view: Entity<crate::pdf::view::PdfView>,
     file_explorer: Entity<FileExplorer>,
     find_bar: Entity<FindBarView>,
     command_palette: Entity<CommandPaletteView>,
@@ -199,6 +200,7 @@ impl MainWindow {
         }
         let timer = cx.new(|cx| Timer::new(state.clone(), cx));
         let (ai_store, ai_sidebar) = crate::ai::install(state.clone(), cx);
+        let pdf_view = cx.new(|cx| crate::pdf::view::PdfView::new(state.clone(), cx));
         cx.observe(&ai_store, |_, _, cx| cx.notify()).detach();
         let file_explorer = cx.new(|cx| FileExplorer::new(state.clone(), timer.clone(), cx));
         let find_bar = cx.new(|cx| FindBarView::new(state.clone(), cx));
@@ -349,6 +351,7 @@ impl MainWindow {
             timer,
             ai_store,
             ai_sidebar,
+            pdf_view,
         }
     }
 
@@ -1653,6 +1656,8 @@ impl Render for MainWindow {
         let timer_panel_showing =
             timer_panel_enabled && self.state.read(cx).sidebar_mode() == SidebarMode::Timer;
         let split_view = self.state.read(cx).workspace().split_view;
+        let pdf_open = !read_mode && self.state.read(cx).workspace().pdf.is_some();
+        let side_pane = split_view || pdf_open;
         let split_ratio = self.state.read(cx).workspace().split_ratio;
         let sidebar_width = self.state.read(cx).sidebar_width();
         let find_bar_visible = self.state.read(cx).ui().find_bar.is_some()
@@ -1856,14 +1861,14 @@ impl Render for MainWindow {
                                     .map(|d| match page_w {
                                         Some(w) => d.flex_none().w(w),
                                         None => d
-                                            .flex_grow(if split_view { split_ratio } else { 1.0 })
+                                            .flex_grow(if side_pane { split_ratio } else { 1.0 })
                                             .flex_basis(px(0.0)),
                                     })
                                     .min_w_0()
                                     .min_h_0()
                                     .child(self.text_editor.clone()),
                             )
-                            .when(split_view || read_mode, |d| {
+                            .when(side_pane || read_mode, |d| {
                                 d.when(!read_mode, |d| {
                                     d.child(
                                     div()
@@ -1893,7 +1898,10 @@ impl Render for MainWindow {
                                         })
                                         .min_w_0()
                                         .min_h_0()
-                                        .child(self.text_editor_secondary.clone()),
+                                        .map(|d| match pdf_open {
+                                            true => d.child(self.pdf_view.clone()),
+                                            false => d.child(self.text_editor_secondary.clone()),
+                                        }),
                                 )
                             })
                             // Drawn over the pages: a border would make one of them narrower.

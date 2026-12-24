@@ -22,6 +22,10 @@ impl DocumentRepository for DocumentStore {
         ),
         AppError,
     > {
+        // `complete_open_file` shows PDFs in their own pane, without this result.
+        if crate::state::is_pdf(path) {
+            return Err(AppError::DocumentParse("a PDF is not a document".into()));
+        }
         if std::fs::metadata(path)
             .map_err(|e| AppError::DocumentParse(e.to_string()))?
             .len()
@@ -110,9 +114,9 @@ impl WorkspaceRepository for WorkspaceFs {
                     });
                 }
             } else if path.is_file()
-                && path
-                    .extension()
-                    .is_some_and(|e| e.eq_ignore_ascii_case("docx"))
+                && path.extension().is_some_and(|e| {
+                    e.eq_ignore_ascii_case("docx") || e.eq_ignore_ascii_case("pdf")
+                })
             {
                 let name = path.file_name().unwrap().to_string_lossy().into_owned();
                 // Omit backup/temp files that Word and LaTeX leave behind,

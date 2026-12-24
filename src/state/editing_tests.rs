@@ -475,6 +475,8 @@ pub(crate) fn make_state(
             split_ratio: 0.5,
             split_dragging: false,
             speech_tab: None,
+            pdf: None,
+            pdf_requests: 0,
         },
         ui: UiState::default(),
         global_vim: GlobalVimState {
@@ -2439,7 +2441,7 @@ fn a_new_document_is_a_complete_package_with_no_dangling_references() {
     let file = std::fs::File::open(&path).unwrap();
     let mut archive = zip::ZipArchive::new(file).unwrap();
     let names: Vec<String> = (0..archive.len())
-        .map(|i| archive.by_index(i).unwrap().name().to_string())
+        .map(|i| archive.by_index(i).unwrap().name().unwrap().to_string())
         .collect();
     for required in [
         "[Content_Types].xml",
@@ -14740,6 +14742,7 @@ fn an_undone_picture_writes_no_media() {
     let z = zip::ZipArchive::new(std::fs::File::open(&path).unwrap()).unwrap();
     assert_eq!(
         z.file_names()
+            .flatten()
             .filter(|n| n.starts_with("word/media/"))
             .count(),
         0
@@ -16210,4 +16213,199 @@ fn vim_put_keeps_the_yanked_lines_list_style() {
         .map(|(_, k)| k.unwrap())
         .collect();
     assert_eq!(kinds, [Arrow, Num, Arrow, Num]);
+}
+
+// ── PDF reader ──────────────────────────────────────────────────────────
+
+fn unreadable() -> Result<(Vec<Paragraph>, DocxOrigin), crate::app::error::AppError> {
+    Err(crate::app::error::AppError::DocumentParse(
+        "not a zip".into(),
+    ))
+}
+
+#[test]
+fn opening_a_pdf_adds_no_tab() {
+    let path = std::path::PathBuf::from("/x/Smith 24.PDF");
+    let mut s = make_state("draft", 0, None);
+    s.complete_open_file(path.clone(), unreadable());
+    assert_eq!(s.workspace.pdf.as_ref(), Some(&path));
+    assert_eq!(s.workspace.tabs.len(), 1);
+    assert_eq!(s.workspace.tabs[0].document.content(), "draft");
+
+    let mut s = make_state("draft", 0, None);
+    let id = s.workspace.tabs[0].id;
+    s.complete_open_file_in_current_tab(path.clone(), Some(id), unreadable());
+    assert_eq!(s.workspace.pdf.as_ref(), Some(&path));
+    assert_eq!(s.workspace.tabs.len(), 1);
+    assert_eq!(s.workspace.tabs[0].id, id);
+    assert!(s.ui.notifications.is_empty());
+}
+
+#[test]
+fn pdf_and_split_replace_each_other() {
+    let mut s = make_state("draft", 0, None);
+    s.open_split();
+    let tabs = s.workspace.tabs.len();
+    s.open_pdf("/x/a.pdf".into());
+    assert!(!s.workspace.split_view);
+    assert_eq!(s.workspace.tabs.len(), tabs);
+    assert_eq!(s.workspace.focused_pane, Pane::Primary);
+    s.open_split();
+    assert!(s.workspace.split_view);
+    assert_eq!(s.workspace.pdf, None);
+}
+
+#[test]
+fn arranging_the_speech_doc_replaces_the_pdf() {
+    let mut s = make_state_with_tabs(2);
+    s.workspace.speech_tab = Some(s.workspace.tabs[1].id);
+    s.open_pdf("/x/a.pdf".into());
+    s.arrange_speech_doc();
+    assert!(s.workspace.split_view);
+    assert_eq!(s.workspace.pdf, None);
+}
+
+#[test]
+fn opening_a_pdf_keeps_the_cursor_in_the_document() {
+    let mut s = make_state("draft", 0, None);
+    s.open_pdf("/x/a.pdf".into());
+    assert_eq!(s.workspace.pending_focus_editor, Some(Pane::Primary));
+}
+
+#[test]
+fn opening_a_pdf_in_the_side_pane_leaves_no_blank_tab() {
+    let mut s = make_state("draft", 0, None);
+    s.open_file_in_side_pane("/x/a.pdf".into());
+    assert!(s.workspace.pdf.is_some());
+    assert!(!s.workspace.split_view);
+    assert_eq!(s.workspace.tabs.len(), 1);
+}
+
+#[test]
+fn closing_a_pdf_returns_to_the_editor() {
+    let mut s = make_state("draft", 0, None);
+    s.open_pdf("/x/a.pdf".into());
+    s.close_pdf();
+    assert_eq!(s.workspace.pdf, None);
+    assert_eq!(s.workspace.pending_focus_editor, Some(Pane::Primary));
+}
+
+#[test]
+fn insert_from_pdf_is_one_undo() {
+    let mut s = make_state("ab", 1, None);
+    s.insert_from_pdf("one\ntwo", &[]);
+    assert_eq!(s.workspace.tabs[0].document.content(), "aone\ntwob");
+    assert!(s.workspace.tabs[0].pending_reveal_cursor);
+    assert_eq!(s.workspace.pending_focus_editor, Some(Pane::Primary));
+    s.undo();
+    assert_eq!(s.workspace.tabs[0].document.content(), "ab");
+}
+
+#[test]
+fn insert_from_pdf_is_refused_in_a_table() {
+    let mut s = table_state(4);
+    let before = s.workspace.tabs[0].document.content();
+    s.insert_from_pdf("text", &[]);
+    assert_eq!(s.workspace.tabs[0].document.content(), before);
+    assert!(!s.ui.notifications.is_empty());
+}
+
+#[test]
+fn insert_from_pdf_condenses_when_set() {
+    let mut s = make_state("", 0, None);
+    s.preferences.paste_condense = true;
+    s.preferences.paste_condense_pilcrow = false;
+    s.insert_from_pdf("one\ntwo", &[]);
+    assert_eq!(s.workspace.tabs[0].document.content(), "one two");
+}
+
+#[test]
+fn insert_from_pdf_keeps_marks_as_formatting() {
+    let mut s = make_state("ab", 1, None);
+    s.preferences.paste_condense = true;
+    s.preferences.paste_condense_pilcrow = false;
+    let run = |text: &str, color: &str| Run {
+        text: text.into(),
+        underline: !color.is_empty(),
+        highlight: !color.is_empty(),
+        highlight_color: color.into(),
+        ..Run::default()
+    };
+    s.insert_from_pdf("one\ntwo", &[run("one\n", "green"), run("two", "")]);
+    let doc = &s.workspace.tabs[0].document;
+    assert_eq!(doc.content(), "aone twob");
+    let marked: Vec<_> = doc.paragraphs()[0]
+        .runs
+        .iter()
+        .filter(|r| r.underline && r.highlight_color == "green")
+        .map(|r| r.text.as_str())
+        .collect();
+    assert_eq!(marked, ["one "]);
+    s.undo();
+    assert_eq!(s.workspace.tabs[0].document.content(), "ab");
+}
+
+#[test]
+fn pdf_keeps_its_extension() {
+    let dir = temp_test_dir("pdf_extension");
+    let sub = dir.join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    let src = dir.join("a.pdf");
+    std::fs::write(&src, b"%PDF").unwrap();
+    let mut s = make_state("", 0, None);
+    s.workspace.working_directory = dir.clone();
+
+    s.duplicate_file(&src).unwrap();
+    assert!(dir.join("a copy.pdf").exists());
+    s.copy_file(src.clone());
+    s.paste_file_into(&sub).unwrap();
+    assert!(sub.join("a.pdf").exists());
+    s.cut_file(dir.join("a copy.pdf"));
+    s.paste_file_into(&sub).unwrap();
+    assert!(sub.join("a copy.pdf").exists());
+    s.rename_path(&src, "b").unwrap();
+    assert!(dir.join("b.pdf").exists());
+    s.rename_path(&dir.join("b.pdf"), "Smith v. Jones.pdf")
+        .unwrap();
+    assert!(dir.join("Smith v. Jones.pdf").exists());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn sidebar_lists_pdfs_but_open_all_and_nav_skip_them() {
+    let dir = temp_test_dir("pdf_sidebar");
+    std::fs::write(dir.join("a.pdf"), b"%PDF").unwrap();
+    std::fs::write(dir.join("b.txt"), b"x").unwrap();
+    std::fs::write(dir.join("c.docx"), b"").unwrap();
+    let mut s = make_state("draft", 0, None);
+    s.workspace.working_directory = dir.clone();
+    s.refresh_file_tree();
+    let names: Vec<&str> = s.workspace.file_tree.iter().map(|n| n.name()).collect();
+    assert_eq!(names, ["a.pdf", "c.docx"]);
+    assert_eq!(
+        crate::outline_cache::flatten_files(&s.workspace.file_tree),
+        [dir.join("c.docx")]
+    );
+    s.open_all_files_in_dir(&dir);
+    assert_eq!(s.workspace.pdf, None);
+    assert_eq!(s.workspace.tabs.last().unwrap().title, "c.docx");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn opening_a_pdf_leaves_read_mode() {
+    let mut s = make_state("draft", 0, None);
+    s.toggle_read_mode();
+    s.open_pdf("/x/a.pdf".into());
+    assert!(!s.ui.read_mode);
+}
+
+#[test]
+fn a_pdf_is_never_read_as_a_document() {
+    use crate::app::repository::DocumentRepository;
+    // The file doesn't exist: a message about anything else means it was looked for.
+    let error = crate::app::store::DocumentStore
+        .load_document(std::path::Path::new("/no/such/file.pdf"))
+        .unwrap_err();
+    assert!(error.to_string().contains("PDF"), "{error}");
 }

@@ -1550,7 +1550,7 @@ fn tables_and_comments_survive_a_file_save() {
     let mut writer = ZipWriter::new(std::fs::File::create(&path).unwrap());
     for i in 0..archive.len() {
         let file = archive.by_index_raw(i).unwrap();
-        if file.name() != "word/document.xml" {
+        if file.name().unwrap() != "word/document.xml" {
             writer.raw_copy_file(file).unwrap();
         }
     }
@@ -3308,6 +3308,7 @@ fn media_names(path: &Path) -> Vec<String> {
     let z = zip::ZipArchive::new(std::fs::File::open(path).unwrap()).unwrap();
     let mut names: Vec<String> = z
         .file_names()
+        .flatten()
         .filter(|n| n.starts_with("word/media/"))
         .map(String::from)
         .collect();
@@ -3360,7 +3361,10 @@ fn inserted_picture_survives_save_and_reopen() {
         Some(&png[..])
     );
     let z = zip::ZipArchive::new(std::fs::File::open(&path).unwrap()).unwrap();
-    assert!(z.file_names().any(|n| n == "word/media/vimbatim1.png"));
+    assert!(z
+        .file_names()
+        .flatten()
+        .any(|n| n == "word/media/vimbatim1.png"));
     let ct = String::from_utf8(zip_entry(&path, "[Content_Types].xml")).unwrap();
     assert!(
         ct.contains("<Default Extension=\"png\" ContentType=\"image/png\"/>"),
@@ -3384,6 +3388,7 @@ fn saving_twice_adds_media_once() {
     let z = zip::ZipArchive::new(std::fs::File::open(&path).unwrap()).unwrap();
     assert_eq!(
         z.file_names()
+            .flatten()
             .filter(|n| n.starts_with("word/media/"))
             .count(),
         1
@@ -3767,7 +3772,7 @@ fn with_the_header_off_nothing_is_added_and_an_existing_header_is_kept() {
     let (paras, origin) = parse_docx(&path).unwrap();
     origin.save(&paras, &path).unwrap();
     let z = zip::ZipArchive::new(std::fs::File::open(&path).unwrap()).unwrap();
-    assert!(!z.file_names().any(|n| n == "word/header1.xml"));
+    assert!(!z.file_names().flatten().any(|n| n == "word/header1.xml"));
     std::fs::remove_file(&path).ok();
 }
 
@@ -3817,6 +3822,7 @@ fn saving_an_existing_file_with_the_header_on_adds_it_once_and_reopens() {
     let z = zip::ZipArchive::new(std::fs::File::open(&out).unwrap()).unwrap();
     assert_eq!(
         z.file_names()
+            .flatten()
             .filter(|n| n.starts_with("word/header"))
             .count(),
         1

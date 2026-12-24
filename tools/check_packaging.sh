@@ -24,6 +24,35 @@ for svg in icons/*.svg; do
     fi
 done
 
+# The OCR models are compiled in.
+for f in det.onnx rec_en.onnx dict_en.txt; do
+    if ! git ls-files --error-unmatch "assets/ocr/$f" >/dev/null 2>&1; then
+        echo "Error: assets/ocr/$f is not tracked by Git."
+        exit 1
+    fi
+done
+
+# Fonts, the dictionary, the OCR models and borrowed code require their licenses to be
+# shipped, in every package.
+for f in assets/*.LICENSE; do
+    if ! git ls-files --error-unmatch "$f" >/dev/null 2>&1; then
+        echo "Error: $f is not tracked by Git."
+        exit 1
+    fi
+done
+if ! grep -Fq 'cp assets/*.LICENSE dist/Vimbatim-Windows/licenses/' "$workflow"; then
+    echo "Error: the Windows zip has no license files."
+    exit 1
+fi
+python3 - <<'PY'
+import tomllib
+from pathlib import Path
+meta = tomllib.loads(Path("Cargo.toml").read_text())["package"]["metadata"]
+assert "assets/*.LICENSE" in meta["bundle"]["resources"], "macOS bundle has no license files"
+sources = [a["source"] for a in meta["generate-rpm"]["assets"]]
+assert "assets/*.LICENSE" in sources, "RPM has no license files"
+PY
+
 # Ensure the binary embeds the assets
 if ! grep -Fq '.with_assets(' src/lib.rs; then
     echo "Error: Application is not built with VimbatimAssets."

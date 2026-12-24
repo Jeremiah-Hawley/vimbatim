@@ -14,16 +14,46 @@ gpui_platform = { git = "https://github.com/zed-industries/zed", rev = "ced90fc6
 regex         = "1"
 jiff          = "0.2"
 quick-xml     = "0.41"
-zip           = "2"
+# Word files only use deflate; the default features add six more formats and encryption.
+zip           = { version = "9.0.5", default-features = false, features = ["deflate"] }
 spellbook = "0.4.2"
 # Reads a font's family name and style from its name table (font import and tests).
 ttf-parser = "0.25"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 arboard = "3"
+# PDF reader: page rendering and text (hayro), and the runtime for the OCR models (rten).
+hayro = "0.10"
+image = { version = "0.25", default-features = false }
+rten = "0.28"
+# Appends highlights, underlines and cut sections to PDFs.
+lopdf = { version = "0.47", default-features = false }
+rten-tensor = "0.28"
 
 [dev-dependencies]
 gpui = { git = "https://github.com/zed-industries/zed", rev = "ced90fc636c4ede05402befc38a63bae7fd741bd", features = ["test-support"] }
+
+# OCR, page rendering and marking PDFs are unusably slow unoptimised, also in tests.
+[profile.dev.package.rten]
+opt-level = 3
+[profile.dev.package.rten-tensor]
+opt-level = 3
+[profile.dev.package.rten-simd]
+opt-level = 3
+[profile.dev.package.rten-vecmath]
+opt-level = 3
+[profile.dev.package.rten-gemm]
+opt-level = 3
+[profile.dev.package.hayro]
+opt-level = 3
+[profile.dev.package.vello_cpu]
+opt-level = 3
+[profile.dev.package.hayro-syntax]
+opt-level = 3
+[profile.dev.package.lopdf]
+opt-level = 3
+[profile.dev.package.nom]
+opt-level = 3
 
 # macOS bundle. No .icns yet. `resources` must be listed or no Resources dir is created.
 # Only default_settings.conf ships: the bundle is read-only, user settings live in ~/.vimbatim.
@@ -31,14 +61,17 @@ gpui = { git = "https://github.com/zed-industries/zed", rev = "ced90fc636c4ede05
 name = "Vimbatim"
 identifier = "com.vimbatim.app"
 short_description = ".docx editor for collegiate policy debate"
-resources = ["default_settings.conf"]
+resources = ["default_settings.conf", "assets/*.LICENSE"]
 
 # Fedora .rpm. default_settings.conf goes beside the binary, where the app looks for it.
 [package.metadata.generate-rpm]
 # Packaging metadata only: no project license has been declared yet.
 license = "Unspecified"
+# RPM forbids the hyphen in "0.1.0-beta.1"; "~" sorts before the final release.
+version = "0.1.0~beta.1"
 summary = ".docx editor for collegiate policy debate"
 assets = [
     { source = "target/release/vimbatim", dest = "/usr/bin/vimbatim", mode = "755" },
     { source = "default_settings.conf", dest = "/usr/bin/default_settings.conf", mode = "644" },
+    { source = "assets/*.LICENSE", dest = "/usr/share/licenses/vimbatim/", mode = "644" },
 ]

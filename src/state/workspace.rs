@@ -105,6 +105,7 @@ impl AppState {
         }
         self.workspace.primary_tab_id = Some(active);
         self.workspace.secondary_tab_id = Some(sp);
+        self.workspace.pdf = None;
         self.workspace.split_view = true;
     }
 
@@ -544,6 +545,7 @@ impl AppState {
             self.focus_pane(Pane::Secondary);
             return;
         }
+        self.workspace.pdf = None;
         let id = self.push_empty_tab();
         self.workspace.secondary_tab_id = Some(id);
         self.workspace.split_view = true;
@@ -559,6 +561,43 @@ impl AppState {
         self.workspace.secondary_tab_id = None;
         self.workspace.focused_pane = Pane::Primary;
         self.workspace.pending_focus_editor = Some(Pane::Primary);
+    }
+
+    /// Shows a PDF in the side pane, in place of the split (whose tab stays open).
+    pub fn open_pdf(&mut self, path: PathBuf) {
+        if self.ui.read_mode {
+            self.toggle_read_mode();
+        }
+        self.close_split();
+        self.workspace.pdf = Some(path);
+        self.workspace.pdf_requests += 1;
+        self.focus_editor();
+    }
+
+    pub fn close_pdf(&mut self) {
+        self.workspace.pdf = None;
+        self.focus_editor();
+    }
+
+    /// Puts text selected in the PDF at the document's cursor. `runs` has its marks, or is empty.
+    pub fn insert_from_pdf(&mut self, text: &str, runs: &[crate::document::Run]) {
+        if runs.is_empty() {
+            self.paste_text(text);
+        } else {
+            let mut runs = runs.to_vec();
+            for run in &mut runs {
+                run.text = self.condensed_for_paste(&run.text);
+            }
+            self.insert_str_with_runs(&self.condensed_for_paste(text), &runs);
+        }
+        if let Some(tab) = self.workspace.tabs.get_mut(self.workspace.active_tab) {
+            tab.pending_reveal_cursor = true;
+        }
+        self.focus_editor();
+    }
+
+    pub fn focus_editor(&mut self) {
+        self.workspace.pending_focus_editor = Some(self.workspace.focused_pane);
     }
 
     pub fn switch_active_pane(&mut self) {
@@ -594,6 +633,11 @@ impl AppState {
         path: PathBuf,
         result: Result<(Vec<Paragraph>, DocxOrigin), crate::app::error::AppError>,
     ) {
+        // Every way of opening a file ends here or in `complete_open_file_in_current_tab`.
+        if is_pdf(&path) {
+            self.open_pdf(path);
+            return;
+        }
         // Only .docx (guarded here since `:e` also reaches this). Unparseable files open detached.
         if !path
             .extension()
@@ -1571,7 +1615,7 @@ impl AppState {
         target_tab_id: Option<TabId>,
         result: Result<(Vec<Paragraph>, DocxOrigin), crate::app::error::AppError>,
     ) {
-        let Some(tab_id) = target_tab_id else {
+        let Some(tab_id) = target_tab_id.filter(|_| !is_pdf(&path)) else {
             self.complete_open_file(path, result);
             return;
         };
@@ -1626,7 +1670,9 @@ impl AppState {
     }
 
     pub fn open_file_in_side_pane(&mut self, path: PathBuf) {
-        self.open_split();
+        if !is_pdf(&path) {
+            self.open_split();
+        }
         self.open_file(path);
     }
 
@@ -1639,7 +1685,7 @@ impl AppState {
             .file_stem()
             .and_then(|s| s.to_str())
             .ok_or(AppError::Workspace("file has no name".into()))?;
-        let dest = unique_path_in(dir, &format!("{stem} copy"), "docx");
+        let dest = unique_path_in(dir, &format!("{stem} copy"), file_extension(path));
         WorkspaceFs.copy_file(path, &dest)?;
         self.refresh_file_tree();
         Ok(())
@@ -1688,7 +1734,7 @@ impl AppState {
             }
             candidate
         } else {
-            unique_path_in(dir, stem, "docx")
+            unique_path_in(dir, stem, file_extension(&src))
         };
         if is_cut {
             self.relocate_path(&src, dest, is_dir)?;
@@ -1714,7 +1760,7 @@ impl AppState {
         Ok(())
     }
 
-    /// Renames in place and re-points open tabs; files keep `.docx`.
+    /// Renames in place and re-points open tabs; files keep `.docx` or `.pdf`.
     pub fn rename_path(&mut self, old: &std::path::Path, new_name: &str) -> Result<(), AppError> {
         let trimmed = new_name.trim();
         if trimmed.is_empty() {
@@ -1737,6 +1783,13 @@ impl AppState {
         let is_dir = old.is_dir();
         let new = if is_dir {
             dir.join(trimmed)
+        } else if is_pdf(old) {
+            let named = dir.join(trimmed);
+            if is_pdf(&named) {
+                named
+            } else {
+                dir.join(format!("{trimmed}.pdf"))
+            }
         } else {
             with_docx_extension(&dir.join(trimmed))
         };
@@ -1815,8 +1868,8 @@ impl AppState {
             .unwrap_or_default()
             .into_iter()
             .filter_map(|n| match n {
-                FileNode::File { path, .. } => Some(path),
-                FileNode::Dir { .. } => None,
+                FileNode::File { path, .. } if !is_pdf(&path) => Some(path),
+                _ => None,
             })
         {
             self.open_file(path);
@@ -1869,6 +1922,14 @@ pub(super) fn tab_from_loaded_docx(
         }
     }
     tab
+}
+
+fn file_extension(path: &std::path::Path) -> &'static str {
+    if is_pdf(path) {
+        "pdf"
+    } else {
+        "docx"
+    }
 }
 
 pub fn unique_path_in(dir: &std::path::Path, stem: &str, ext: &str) -> PathBuf {

@@ -66,7 +66,7 @@ impl DocxOrigin {
         let opts = SimpleFileOptions::default();
         for i in 0..archive.len() {
             let file = archive.by_index_raw(i)?;
-            let name = file.name().to_string();
+            let name = String::from_utf8_lossy(file.name_raw()).into_owned();
             let patch = |xml: &str| match name.as_str() {
                 "[Content_Types].xml" => content_types_with_override(
                     xml,
@@ -295,7 +295,7 @@ fn plan_media_in_zip(raw_zip: &[u8], paragraphs: &[Paragraph]) -> Result<Vec<New
     // ponytail: a package with no document.xml.rels refuses the picture; write a fresh rels part if one turns up
     let rels = read("word/_rels/document.xml.rels").unwrap_or_default();
     let content_types = read("[Content_Types].xml").unwrap_or_default();
-    let names: Vec<String> = archive.file_names().map(String::from).collect();
+    let names: Vec<String> = file_names(&archive);
     plan_media(paragraphs, &rels, &content_types, &names)
 }
 
@@ -370,7 +370,7 @@ fn write_docx(
         .any(|r| r.style == Some(CardStyle::Undertag));
     for i in 0..archive.len() {
         let file = archive.by_index_raw(i)?;
-        let name = file.name().to_string();
+        let name = String::from_utf8_lossy(file.name_raw()).into_owned();
         match name.as_str() {
             "word/document.xml" => {
                 drop(file);
@@ -2756,8 +2756,16 @@ fn plan_header_in_zip(raw_zip: &[u8], preamble: &str, sect_pr: &str) -> Option<H
     };
     let rels = read("word/_rels/document.xml.rels")?;
     let content_types = read("[Content_Types].xml")?;
-    let names: Vec<String> = archive.file_names().map(String::from).collect();
+    let names: Vec<String> = file_names(&archive);
     plan_header(&rels, &content_types, &names, preamble, sect_pr)
+}
+
+/// Decoded leniently: one part with a badly encoded name mustn't block a save.
+fn file_names<R: Read + std::io::Seek>(archive: &ZipArchive<R>) -> Vec<String> {
+    archive
+        .file_names_raw()
+        .map(|n| String::from_utf8_lossy(n).into_owned())
+        .collect()
 }
 
 /// Copies each `.docx` in `dir` into `dir/cleaned/` with styles reset; never writes outside it.

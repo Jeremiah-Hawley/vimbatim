@@ -42,6 +42,11 @@ pub fn misspelled_ranges(text: &str, user_dict: &HashSet<String>) -> Vec<(usize,
         .collect()
 }
 
+/// Whether the bundled dictionary has `word`; false if it failed to load.
+pub fn is_word(word: &str) -> bool {
+    dict().is_some_and(|d| d.check(word))
+}
+
 /// `suggest` is slow: right-click only, never from `render`.
 pub fn suggest(word: &str) -> Vec<String> {
     let Some(dict) = dict() else {

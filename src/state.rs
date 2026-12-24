@@ -739,6 +739,10 @@ pub struct WorkspaceState {
     pub split_dragging: bool,
     /// Explicitly marked speech doc (`speech_tab_id` falls back to a title match).
     pub speech_tab: Option<TabId>,
+    /// The PDF in the side pane. Never a tab: tabs are autosaved and restored as `.docx`.
+    pub pdf: Option<PathBuf>,
+    /// Goes up with every request to open a PDF, so asking for the same one again is noticed.
+    pub pdf_requests: usize,
 }
 
 /// The shared application state, owned as a GPUI Model and read/written by all views.
@@ -1198,6 +1202,11 @@ pub(crate) fn parse_word_list(text: &str) -> Vec<String> {
         .filter(|w| !w.is_empty())
         .map(ToString::to_string)
         .collect()
+}
+
+pub(crate) fn is_pdf(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
 }
 
 pub fn with_docx_extension(path: &Path) -> PathBuf {
