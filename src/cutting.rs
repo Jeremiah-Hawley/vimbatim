@@ -284,7 +284,8 @@ pub fn reference_copy(
             text: format!("<<{cite} FOR REFERENCE>>"),
             bold: true,
             ..Default::default()
-        }],
+        }]
+        .into(),
         heading: 4,
         ..Default::default()
     };
@@ -669,12 +670,12 @@ pub fn split_paragraph_at_offset(p: &mut Vec<Paragraph>, para: usize, offset: us
         }
         acc = end;
     }
-    p[para].runs = first;
+    p[para].runs = first.into();
     p[para].unsupported_xml = None;
     p.insert(
         para + 1,
         Paragraph {
-            runs: second,
+            runs: second.into(),
             heading,
             alignment,
             ..Default::default()
@@ -766,7 +767,7 @@ pub fn extract_undertag(
     (
         at,
         Paragraph {
-            runs,
+            runs: runs.into(),
             ..Default::default()
         },
     )
@@ -781,7 +782,8 @@ mod tests {
             runs: vec![Run {
                 text: text.into(),
                 ..Run::default()
-            }],
+            }]
+            .into(),
             ..Paragraph::default()
         }
     }
@@ -808,7 +810,8 @@ mod tests {
             text: "one two".into(),
             bold: true,
             ..Run::default()
-        }];
+        }]
+        .into();
         let mut p = vec![b];
         assert!(split_paragraph_at_offset(&mut p, 0, 4));
         assert_eq!(p.len(), 2);
@@ -897,7 +900,8 @@ mod tests {
                 text: " more".into(),
                 ..Run::default()
             },
-        ];
+        ]
+        .into();
         let p = vec![hp("T", 4), cite.clone(), para("body"), para("body2")];
         assert_eq!(previous_cite(&p, 3), Some(1));
         assert_eq!(previous_cite(&p, 1), None);
@@ -933,9 +937,9 @@ mod tests {
             ..Run::default()
         };
         let mut wrong = para("");
-        wrong.runs = vec![cite_run("Smith, prof, 2019")]; // whole line wrongly styled
+        wrong.runs = vec![cite_run("Smith, prof, 2019")].into(); // whole line wrongly styled
         let mut url = para("");
-        url.runs = vec![cite_run("https://example.com/a")];
+        url.runs = vec![cite_run("https://example.com/a")].into();
         let mut p = vec![wrong, url.clone()];
         assert!(reformat_cites(&mut p, 2026, 26, 22));
         assert_eq!(p[0].runs[0].text, "Smith");
@@ -953,7 +957,8 @@ mod tests {
                 text: t.into(),
                 style: Some(CardStyle::Cite),
                 ..Run::default()
-            }];
+            }]
+            .into();
             c
         };
         let p = vec![
@@ -999,7 +1004,8 @@ mod tests {
                 text: "cd".into(),
                 ..Run::default()
             },
-        ];
+        ]
+        .into();
         assert!(highlight_underlined(&mut p, 0, 4, "yellow"));
         assert!(p[0].runs[0].highlight && !p[0].runs[1].highlight);
         let mut none = vec![para("plain")];
@@ -1020,7 +1026,8 @@ mod tests {
                 text: "plain".into(),
                 ..Run::default()
             },
-        ];
+        ]
+        .into();
         assert!(lock_highlighting(&mut p, 0, 7));
         assert_eq!(p[0].runs[0].highlight_color, "D9D9D9");
         assert!(!p[0].runs[1].highlight);
@@ -1036,7 +1043,8 @@ mod tests {
             highlight: true,
             highlight_color: "yellow".into(),
             ..Run::default()
-        }];
+        }]
+        .into();
         let out = reference_copy(&[hp("Tag", 4), body], "Smith 19", 6, 22);
         assert_eq!(out[0].runs[0].text, "<<Smith 19 FOR REFERENCE>>");
         assert_eq!(out[0].heading, 4);
@@ -1059,9 +1067,9 @@ mod tests {
     #[test]
     fn smart_shrink_drops_unmarked_paragraphs_to_5pt_and_shrinks_connective_text() {
         let mut a = para("");
-        a.runs = vec![sized("plain only", 22, false)];
+        a.runs = vec![sized("plain only", 22, false)].into();
         let mut b = para("");
-        b.runs = vec![sized("keep", 22, true), sized(" filler", 22, false)];
+        b.runs = vec![sized("keep", 22, true), sized(" filler", 22, false)].into();
         let mut body = vec![a, b];
         assert!(smart_shrink(&mut body, 12));
         assert_eq!(body[0].runs[0].size, 10);
@@ -1072,7 +1080,7 @@ mod tests {
     #[test]
     fn regrow_restores_only_non_underlined_text() {
         let mut a = para("");
-        a.runs = vec![sized("keep", 22, true), sized(" filler", 12, false)];
+        a.runs = vec![sized("keep", 22, true), sized(" filler", 12, false)].into();
         let mut body = vec![a];
         assert!(regrow(&mut body, 22));
         assert_eq!((body[0].runs[0].size, body[0].runs[1].size), (22, 22));
@@ -1081,7 +1089,7 @@ mod tests {
     #[test]
     fn shrink_and_unshrink_all_cover_every_card_and_skip_headings() {
         let mut b1 = para("");
-        b1.runs = vec![sized("x", 22, false)];
+        b1.runs = vec![sized("x", 22, false)].into();
         let mut p = vec![hp("T1", 4), b1.clone(), hp("T2", 4), b1];
         assert!(shrink_all(&mut p, 12));
         assert_eq!((p[1].runs[0].size, p[3].runs[0].size), (12, 12));
@@ -1102,7 +1110,7 @@ mod tests {
             ..sized("b", 12, false)
         };
         let mut b = para("");
-        b.runs = vec![emph, bold];
+        b.runs = vec![emph, bold].into();
         let mut p = vec![hp("T", 4), b];
         shrink_all(&mut p, 12);
         assert_eq!(p[1].runs[0].size, 22);
@@ -1119,7 +1127,8 @@ mod tests {
             underline: true,
             size: 22,
             ..Run::default()
-        }];
+        }]
+        .into();
         let mut p = vec![b];
         assert!(shrink_pilcrows(&mut p, 0, 4));
         let r: Vec<_> = p[0]
@@ -1164,7 +1173,8 @@ mod tests {
             marked("warming", true, false),
             marked(", ", false, false),
             marked("which", true, false),
-        ];
+        ]
+        .into();
         assert!(fix_formatting_gaps(&mut p, 0, 14));
         assert!(p[0].runs.iter().all(|r| r.underline));
     }
@@ -1176,7 +1186,8 @@ mod tests {
             marked("warming", true, false),
             marked(", ", false, false),
             marked("which", false, true),
-        ];
+        ]
+        .into();
         assert!(fix_formatting_gaps(&mut p, 0, 14));
         assert!(
             p[0].runs
@@ -1194,7 +1205,8 @@ mod tests {
             marked("a", true, true),
             marked(" ", false, false),
             marked("b", true, true),
-        ];
+        ]
+        .into();
         assert!(fix_formatting_gaps(&mut e, 0, 3));
         assert!(e[0].runs.iter().all(|r| r.emphasis));
         let mut one = vec![para("")];
@@ -1202,7 +1214,8 @@ mod tests {
             marked("a", true, false),
             marked(", ", false, false),
             marked("b", false, false),
-        ];
+        ]
+        .into();
         assert!(!fix_formatting_gaps(&mut one, 0, 4));
     }
 
@@ -1215,7 +1228,7 @@ mod tests {
             ..Run::default()
         };
         let mut p = vec![para("")];
-        p[0].runs = vec![hl("a", "cyan"), hl(", ", ""), hl("b", "yellow")];
+        p[0].runs = vec![hl("a", "cyan"), hl(", ", ""), hl("b", "yellow")].into();
         assert!(fix_formatting_gaps(&mut p, 0, 4));
         assert!(p[0].runs.iter().all(|r| r.highlight));
         assert_eq!(
@@ -1237,7 +1250,8 @@ mod tests {
                 bold: true,
                 size,
                 ..Run::default()
-            }];
+            }]
+            .into();
             p
         };
         let mut p = vec![bold("Fake tag", 26), bold("bold body", 22), para("plain")];

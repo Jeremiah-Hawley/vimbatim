@@ -1,7 +1,7 @@
 use gpui::prelude::*;
 use gpui::*;
 
-use crate::document_ops::{is_uniformly_active, FormatOp};
+use crate::document_ops::FormatOp;
 use crate::docx_parser::Alignment;
 use crate::theme::{radius, space, Palette, ThemeColorMode, ThemeMode};
 use crate::{
@@ -2145,7 +2145,7 @@ impl Render for FormattingRibbon {
                     },
                     |(a, b)| (a.min(b), a.max(b)),
                 );
-                start < end && is_uniformly_active(tab.document.paragraphs(), start, end, &op)
+                start < end && tab.document.is_uniformly_active(start, end, &op)
             };
             (
                 format_active(FormatOp::Bold(true)),

@@ -2070,8 +2070,8 @@ fn replace_in_paragraph(para: &mut Paragraph, edits: Vec<(usize, usize, String)>
                     text,
                     ..Run::default()
                 };
-                para.runs
-                    .insert((i + usize::from(at_end)).min(para.runs.len()), run);
+                let at = (i + usize::from(at_end)).min(para.runs.len());
+                para.runs.insert(at, run);
             }
         }
     }

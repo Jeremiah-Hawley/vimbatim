@@ -61,7 +61,10 @@ pub fn read_doc(p: &[Paragraph], cite_size: u16) -> Vec<Paragraph> {
             } else {
                 runs
             };
-            Some(Paragraph { runs, ..q.clone() })
+            Some(Paragraph {
+                runs: runs.into(),
+                ..q.clone()
+            })
         })
         .collect()
 }
@@ -162,7 +165,8 @@ pub fn cite_request(card_body: &[Paragraph]) -> Option<Vec<Paragraph>> {
         runs: vec![Run {
             text: "AND".into(),
             ..Run::default()
-        }],
+        }]
+        .into(),
         ..Paragraph::default()
     };
     let mut out: Vec<Paragraph> = cite_at.map(|i| card_body[i].clone()).into_iter().collect();
@@ -216,7 +220,8 @@ mod tests {
             runs: vec![Run {
                 text: text.into(),
                 ..Run::default()
-            }],
+            }]
+            .into(),
             ..Paragraph::default()
         }
     }
@@ -232,7 +237,8 @@ mod tests {
                 text: text.into(),
                 style: Some(style),
                 ..Run::default()
-            }],
+            }]
+            .into(),
             ..Paragraph::default()
         }
     }
@@ -292,7 +298,7 @@ mod tests {
             ..Run::default()
         };
         let mut body = para("");
-        body.runs = vec![hl("a", true), hl("b", false)];
+        body.runs = vec![hl("a", true), hl("b", false)].into();
         let out = read_doc(&[hp("Tag", 4), body, para("only plain")], 26);
         assert_eq!(out.len(), 2); // the plain body paragraph is dropped
         assert_eq!(out[1].runs.len(), 1);
@@ -313,7 +319,8 @@ mod tests {
                 ..Run::default()
             },
             marker("10:05"),
-        ];
+        ]
+        .into();
         let p = vec![
             hp("T1", 4),
             para("x"),
@@ -361,7 +368,8 @@ mod tests {
                 ..Run::default()
             },
             marker("10:05"),
-        ];
+        ]
+        .into();
         let end = 2 + "~ Marked 10:05 ~ ".len();
         assert_eq!(marker_run_range(&[p.clone()], 2), Some((2, end)));
         assert_eq!(marker_run_range(&[p.clone()], end), Some((2, end)));
@@ -371,7 +379,7 @@ mod tests {
     #[test]
     fn remove_markers_leaves_a_run_behind() {
         let mut only = para("");
-        only.runs = vec![marker("10:05")];
+        only.runs = vec![marker("10:05")].into();
         let mut p = vec![only];
         assert_eq!(remove_markers(&mut p, 0, 1), 1);
         assert_eq!(p[0].runs.len(), 1);
@@ -415,7 +423,8 @@ mod tests {
             text: "Smith 19".into(),
             style: Some(CardStyle::Cite),
             ..Run::default()
-        }];
+        }]
+        .into();
         let out = cite_request(&[cite.clone(), para(&words(60))]).unwrap();
         assert_eq!(out[0], cite);
         assert_eq!(out.len(), 4);

@@ -1408,11 +1408,18 @@ impl AppState {
         }
         let mut missing = 0;
         let mut opened: Vec<Option<TabId>> = Vec::new();
-        for p in &paths {
-            match chat(p) {
-                Some(id) => drop(self.open_view(TabKind::Chat(id.into()))),
-                None if p.exists() => self.open_file(p.clone()),
-                None => {
+        // The window waits for these, so read them all at once.
+        let files: Vec<_> = std::thread::scope(|scope| {
+            let read = |p: &PathBuf| p.exists().then(|| DocumentStore.load_document(p));
+            let reading: Vec<_> = paths.iter().map(|p| scope.spawn(move || read(p))).collect();
+            let done = reading.into_iter().map(|file| file.join());
+            done.map(|file| file.ok().flatten()).collect()
+        });
+        for (p, file) in paths.iter().zip(files) {
+            match (chat(p), file) {
+                (Some(id), _) => drop(self.open_view(TabKind::Chat(id.into()))),
+                (None, Some(loaded)) => self.complete_open_file(p.clone(), loaded),
+                (None, None) => {
                     missing += 1;
                     opened.push(None);
                     continue;
@@ -1474,7 +1481,8 @@ impl AppState {
                 runs: vec![crate::document::Run {
                     text: l.clone(),
                     ..Default::default()
-                }],
+                }]
+                .into(),
                 ..Default::default()
             })
             .collect();

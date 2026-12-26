@@ -9,9 +9,8 @@ use crate::case_converter;
 use crate::document::{DocumentBuffer, TabId};
 use crate::document_ops::{
     apply_format_op, apply_formatting, apply_paragraph_alignment, buffer_delete_range,
-    buffer_insert_char, buffer_insert_str, buffer_insert_str_with_runs, is_uniformly_active,
-    map_text_in_range, ranges_matching_format, reset_card_style_in_range, runs_in_range,
-    toggled_off, FormatOp,
+    buffer_insert_char, buffer_insert_str, buffer_insert_str_with_runs, map_text_in_range,
+    ranges_matching_format, reset_card_style_in_range, runs_in_range, toggled_off, FormatOp,
 };
 use crate::docx_parser::{
     parse_docx, Alignment, CardStyle, DocxOrigin, ListItem, ListKind, Paragraph, Run,
@@ -251,7 +250,7 @@ pub struct TabSnapshot {
 pub fn default_paragraphs() -> Vec<Paragraph> {
     vec![Paragraph {
         list: None,
-        runs: vec![Run::default()],
+        runs: vec![Run::default()].into(),
         heading: 0,
         alignment: Alignment::default(),
         ..Default::default()

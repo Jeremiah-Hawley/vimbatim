@@ -488,7 +488,7 @@ mod tests {
             ..Run::default()
         };
         let p = vec![Paragraph {
-            runs: vec![r.clone()],
+            runs: vec![r.clone()].into(),
             ..Paragraph::default()
         }];
         let back = html_to_paragraphs(&paragraphs_to_html(&p), 22);
@@ -508,7 +508,8 @@ mod tests {
                 bold: true,
                 size: 26,
                 ..Run::default()
-            }],
+            }]
+            .into(),
             ..Paragraph::default()
         };
         tag.heading = 4;
@@ -540,7 +541,8 @@ mod tests {
                 text: "2".into(),
                 vert_align: crate::document::VertAlign::Super,
                 ..Run::default()
-            }],
+            }]
+            .into(),
             ..Paragraph::default()
         };
         assert!(paragraphs_to_html(&[p]).contains("vertical-align:super"));

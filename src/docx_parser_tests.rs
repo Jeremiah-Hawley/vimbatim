@@ -253,7 +253,8 @@ fn test_rebuild_emits_center_alignment() {
         runs: vec![Run {
             text: "hi".into(),
             ..Run::default()
-        }],
+        }]
+        .into(),
         heading: 0,
         alignment: Alignment::Center,
         ..Default::default()
@@ -269,7 +270,8 @@ fn test_rebuild_omits_jc_for_left_alignment() {
         runs: vec![Run {
             text: "hi".into(),
             ..Run::default()
-        }],
+        }]
+        .into(),
         heading: 0,
         alignment: Alignment::Left,
         ..Default::default()
@@ -300,7 +302,8 @@ fn test_rebuild_preserves_leading_and_trailing_run_space_even_when_flag_unset() 
                 whitespace_preserve: false,
                 ..Run::default()
             },
-        ],
+        ]
+        .into(),
         heading: 0,
         alignment: Alignment::Left,
         ..Default::default()
@@ -323,7 +326,8 @@ fn test_rebuild_emits_heading_style() {
         runs: vec![Run {
             text: "hi".into(),
             ..Run::default()
-        }],
+        }]
+        .into(),
         heading: 2,
         alignment: Alignment::Left,
         ..Default::default()
@@ -339,7 +343,8 @@ fn test_rebuild_omits_pstyle_for_body_text() {
         runs: vec![Run {
             text: "hi".into(),
             ..Run::default()
-        }],
+        }]
+        .into(),
         heading: 0,
         alignment: Alignment::Left,
         ..Default::default()
@@ -360,7 +365,8 @@ fn test_rebuild_heading_wins_over_list_emits_exactly_one_pstyle() {
         runs: vec![Run {
             text: "hi".into(),
             ..Run::default()
-        }],
+        }]
+        .into(),
         heading: 1,
         alignment: Alignment::Left,
         ..Default::default()
@@ -382,7 +388,8 @@ fn test_rebuild_omits_ppr_entirely_for_plain_paragraph() {
         runs: vec![Run {
             text: "hi".into(),
             ..Run::default()
-        }],
+        }]
+        .into(),
         heading: 0,
         alignment: Alignment::Left,
         ..Default::default()
@@ -398,7 +405,8 @@ fn test_alignment_and_heading_round_trip_through_parse_and_rebuild() {
         runs: vec![Run {
             text: "hi".into(),
             ..Run::default()
-        }],
+        }]
+        .into(),
         heading: 1,
         alignment: Alignment::Center,
         ..Default::default()
@@ -553,7 +561,8 @@ fn test_rebuild_emits_double_underline() {
             text: "hi".into(),
             double_underline: true,
             ..Run::default()
-        }],
+        }]
+        .into(),
         heading: 0,
         alignment: Alignment::default(),
         ..Default::default()
@@ -570,7 +579,8 @@ fn test_double_underline_round_trip_through_parse_and_rebuild() {
             text: "hi".into(),
             double_underline: true,
             ..Run::default()
-        }],
+        }]
+        .into(),
         heading: 0,
         alignment: Alignment::default(),
         ..Default::default()
@@ -591,7 +601,8 @@ fn an_emphasized_run_writes_verbatims_emphasis_style() {
             text: "read this".into(),
             emphasis: true,
             ..Run::default()
-        }],
+        }]
+        .into(),
         heading: 0,
         alignment: Alignment::default(),
         ..Default::default()
@@ -613,7 +624,8 @@ fn a_card_marker_wins_the_single_rstyle_slot_over_emphasis() {
             emphasis: true,
             style: Some(CardStyle::Cite),
             ..Run::default()
-        }],
+        }]
+        .into(),
         heading: 0,
         alignment: Alignment::default(),
         ..Default::default()
@@ -887,7 +899,8 @@ fn attribute_values_with_xml_metacharacters_survive_a_round_trip() {
             font: Some("Ev\"il<&>'s Sans".into()),
             color: Some("aa\"bb".into()),
             ..Run::default()
-        }],
+        }]
+        .into(),
         heading: 0,
         alignment: Alignment::default(),
         ..Default::default()
@@ -916,7 +929,8 @@ fn an_ampersand_in_a_font_name_does_not_grow_on_repeated_saves() {
                 text: "hi".into(),
                 font: Some(font.into()),
                 ..Run::default()
-            }],
+            }]
+            .into(),
             heading: 0,
             alignment: Alignment::default(),
             ..Default::default()
@@ -956,7 +970,8 @@ fn test_rebuild_emits_strikethrough() {
             text: "hi".into(),
             strikethrough: true,
             ..Run::default()
-        }],
+        }]
+        .into(),
         heading: 0,
         alignment: Alignment::default(),
         ..Default::default()
@@ -973,7 +988,8 @@ fn test_strikethrough_round_trip_through_parse_and_rebuild() {
             text: "hi".into(),
             strikethrough: true,
             ..Run::default()
-        }],
+        }]
+        .into(),
         heading: 0,
         alignment: Alignment::default(),
         ..Default::default()
@@ -1024,7 +1040,8 @@ fn test_rebuild_emits_four_sided_pbdr_when_box_format_set() {
             text: "hi".into(),
             box_format: true,
             ..Run::default()
-        }],
+        }]
+        .into(),
         heading: 0,
         alignment: Alignment::default(),
         ..Default::default()
@@ -1053,7 +1070,8 @@ fn test_rebuild_omits_pbdr_when_no_run_has_box_format() {
         runs: vec![Run {
             text: "hi".into(),
             ..Run::default()
-        }],
+        }]
+        .into(),
         heading: 0,
         alignment: Alignment::default(),
         ..Default::default()
@@ -1079,7 +1097,8 @@ fn test_style_marker_round_trips_through_parse_and_rebuild() {
                 text: "marked".into(),
                 style: Some(style),
                 ..Run::default()
-            }],
+            }]
+            .into(),
             heading,
             alignment: Alignment::default(),
             ..Default::default()
@@ -1104,7 +1123,8 @@ fn test_style_marker_round_trips_through_parse_and_rebuild() {
                 text: "marked".into(),
                 style: Some(style),
                 ..Run::default()
-            }],
+            }]
+            .into(),
             heading: 0,
             alignment: Alignment::default(),
             ..Default::default()
@@ -1166,7 +1186,8 @@ fn test_style_marker_is_written_as_an_rstyle_reference() {
             text: "a cite".into(),
             style: Some(CardStyle::Cite),
             ..Run::default()
-        }],
+        }]
+        .into(),
         heading: 0,
         alignment: Alignment::default(),
         ..Default::default()
@@ -1198,7 +1219,8 @@ fn test_emphasis_markers_survive_round_trip() {
                 style: Some(CardStyle::Block),
                 ..Run::default()
             },
-        ],
+        ]
+        .into(),
         heading: 3,
         alignment: Alignment::default(),
         ..Default::default()
@@ -1262,7 +1284,8 @@ fn test_box_format_round_trip_through_parse_and_rebuild() {
                 box_format: true,
                 ..Run::default()
             },
-        ],
+        ]
+        .into(),
         heading: 0,
         alignment: Alignment::default(),
         ..Default::default()
@@ -1286,7 +1309,8 @@ fn test_real_file_round_trip_preserves_all_five_fixed_attributes() {
         runs: vec![Run {
             text: "hello".into(),
             ..Run::default()
-        }],
+        }]
+        .into(),
         heading: 0,
         alignment: Alignment::default(),
         ..Default::default()
@@ -1413,7 +1437,8 @@ fn test_rebuild_emits_capitalized_heading_styleid_matching_words_own_styles_xml(
         runs: vec![Run {
             text: "hi".into(),
             ..Run::default()
-        }],
+        }]
+        .into(),
         heading: 1,
         alignment: Alignment::default(),
         ..Default::default()
@@ -1710,7 +1735,8 @@ fn test_rebuild_reemits_unsupported_xml_verbatim_when_present() {
         runs: vec![Run {
             text: "ignored".into(),
             ..Run::default()
-        }],
+        }]
+        .into(),
         heading: 0,
         alignment: Alignment::default(),
         unsupported_xml: Some(
@@ -1749,7 +1775,8 @@ fn test_rebuild_emits_italic() {
             text: "hi".into(),
             italic: true,
             ..Run::default()
-        }],
+        }]
+        .into(),
         heading: 0,
         alignment: Alignment::default(),
         ..Default::default()
@@ -1766,7 +1793,8 @@ fn test_rebuild_emits_font_ascii() {
             text: "hi".into(),
             font: Some("Georgia".into()),
             ..Run::default()
-        }],
+        }]
+        .into(),
         heading: 0,
         alignment: Alignment::default(),
         ..Default::default()
@@ -1783,7 +1811,8 @@ fn test_rebuild_emits_color() {
             text: "hi".into(),
             color: Some("FF0000".into()),
             ..Run::default()
-        }],
+        }]
+        .into(),
         heading: 0,
         alignment: Alignment::default(),
         ..Default::default()
@@ -1799,7 +1828,8 @@ fn test_rebuild_omits_rpr_entirely_when_no_properties_set() {
         runs: vec![Run {
             text: "hi".into(),
             ..Run::default()
-        }],
+        }]
+        .into(),
         heading: 0,
         alignment: Alignment::default(),
         ..Default::default()
@@ -1818,7 +1848,8 @@ fn test_italic_font_color_round_trip_through_parse_and_rebuild() {
             font: Some("Georgia".into()),
             color: Some("00FF00".into()),
             ..Run::default()
-        }],
+        }]
+        .into(),
         heading: 0,
         alignment: Alignment::default(),
         ..Default::default()
@@ -1988,7 +2019,8 @@ fn test_build_numbering_xml_returns_none_for_no_lists() {
         runs: vec![Run {
             text: "hi".into(),
             ..Run::default()
-        }],
+        }]
+        .into(),
         heading: 0,
         alignment: Alignment::default(),
         list: None,
@@ -2003,7 +2035,8 @@ fn test_build_numbering_xml_emits_all_13_abstract_nums_with_9_levels_each() {
         runs: vec![Run {
             text: "hi".into(),
             ..Run::default()
-        }],
+        }]
+        .into(),
         heading: 0,
         alignment: Alignment::default(),
         list: Some(ListItem {
@@ -2093,7 +2126,8 @@ fn test_build_numbering_xml_emits_one_num_per_contiguous_list_run() {
             runs: vec![Run {
                 text: "a".into(),
                 ..Run::default()
-            }],
+            }]
+            .into(),
             heading: 0,
             alignment: Alignment::default(),
             list: Some(ListItem {
@@ -2107,7 +2141,8 @@ fn test_build_numbering_xml_emits_one_num_per_contiguous_list_run() {
             runs: vec![Run {
                 text: "b".into(),
                 ..Run::default()
-            }],
+            }]
+            .into(),
             heading: 0,
             alignment: Alignment::default(),
             list: Some(ListItem {
@@ -2121,7 +2156,8 @@ fn test_build_numbering_xml_emits_one_num_per_contiguous_list_run() {
             runs: vec![Run {
                 text: "not a list".into(),
                 ..Run::default()
-            }],
+            }]
+            .into(),
             heading: 0,
             alignment: Alignment::default(),
             list: None,
@@ -2131,7 +2167,8 @@ fn test_build_numbering_xml_emits_one_num_per_contiguous_list_run() {
             runs: vec![Run {
                 text: "c".into(),
                 ..Run::default()
-            }],
+            }]
+            .into(),
             heading: 0,
             alignment: Alignment::default(),
             list: Some(ListItem {
@@ -2155,7 +2192,8 @@ fn test_build_numbering_xml_gives_each_list_kind_its_own_num_even_with_no_break_
             runs: vec![Run {
                 text: "a".into(),
                 ..Run::default()
-            }],
+            }]
+            .into(),
             heading: 0,
             alignment: Alignment::default(),
             list: Some(ListItem {
@@ -2169,7 +2207,8 @@ fn test_build_numbering_xml_gives_each_list_kind_its_own_num_even_with_no_break_
             runs: vec![Run {
                 text: "b".into(),
                 ..Run::default()
-            }],
+            }]
+            .into(),
             heading: 0,
             alignment: Alignment::default(),
             list: Some(ListItem {
@@ -2183,7 +2222,8 @@ fn test_build_numbering_xml_gives_each_list_kind_its_own_num_even_with_no_break_
             runs: vec![Run {
                 text: "c".into(),
                 ..Run::default()
-            }],
+            }]
+            .into(),
             heading: 0,
             alignment: Alignment::default(),
             list: Some(ListItem {
@@ -2233,7 +2273,8 @@ fn test_rebuild_emits_pstyle_and_numpr_for_list_paragraphs() {
             runs: vec![Run {
                 text: "one".into(),
                 ..Run::default()
-            }],
+            }]
+            .into(),
             heading: 0,
             alignment: Alignment::default(),
             list: Some(ListItem {
@@ -2247,7 +2288,8 @@ fn test_rebuild_emits_pstyle_and_numpr_for_list_paragraphs() {
             runs: vec![Run {
                 text: "two".into(),
                 ..Run::default()
-            }],
+            }]
+            .into(),
             heading: 0,
             alignment: Alignment::default(),
             list: Some(ListItem {
@@ -2280,7 +2322,8 @@ fn test_rebuild_gives_separate_list_runs_different_numids() {
             runs: vec![Run {
                 text: "a".into(),
                 ..Run::default()
-            }],
+            }]
+            .into(),
             heading: 0,
             alignment: Alignment::default(),
             list: Some(ListItem {
@@ -2294,7 +2337,8 @@ fn test_rebuild_gives_separate_list_runs_different_numids() {
             runs: vec![Run {
                 text: "not a list".into(),
                 ..Run::default()
-            }],
+            }]
+            .into(),
             heading: 0,
             alignment: Alignment::default(),
             list: None,
@@ -2304,7 +2348,8 @@ fn test_rebuild_gives_separate_list_runs_different_numids() {
             runs: vec![Run {
                 text: "b".into(),
                 ..Run::default()
-            }],
+            }]
+            .into(),
             heading: 0,
             alignment: Alignment::default(),
             list: Some(ListItem {
@@ -2326,7 +2371,8 @@ fn test_rebuild_omits_pstyle_numpr_for_non_list_paragraphs() {
         runs: vec![Run {
             text: "hi".into(),
             ..Run::default()
-        }],
+        }]
+        .into(),
         heading: 0,
         alignment: Alignment::default(),
         list: None,
@@ -2349,7 +2395,8 @@ fn test_write_docx_includes_numbering_xml_and_plumbing_when_document_has_a_list(
         runs: vec![Run {
             text: "item".into(),
             ..Run::default()
-        }],
+        }]
+        .into(),
         heading: 0,
         alignment: Alignment::default(),
         list: Some(ListItem {
@@ -2406,7 +2453,8 @@ fn test_write_docx_omits_numbering_xml_when_document_has_no_list() {
         runs: vec![Run {
             text: "plain".into(),
             ..Run::default()
-        }],
+        }]
+        .into(),
         heading: 0,
         alignment: Alignment::default(),
         list: None,
@@ -2434,7 +2482,8 @@ fn test_create_new_docx_includes_styles_xml_with_all_four_card_style_headings() 
         runs: vec![Run {
             text: "plain".into(),
             ..Run::default()
-        }],
+        }]
+        .into(),
         heading: 0,
         alignment: Alignment::default(),
         list: None,
@@ -2503,7 +2552,8 @@ fn test_create_new_docx_pocket_paragraph_round_trips_without_double_applying_sty
             size: 52,
             box_format: true,
             ..Run::default()
-        }],
+        }]
+        .into(),
         heading: 1,
         alignment: Alignment::Center,
         list: None,
@@ -2536,7 +2586,8 @@ fn test_real_file_round_trip_preserves_list_through_save() {
         runs: vec![Run {
             text: "hello".into(),
             ..Run::default()
-        }],
+        }]
+        .into(),
         heading: 0,
         alignment: Alignment::default(),
         list: None,
@@ -2826,7 +2877,8 @@ fn test_multilevel_list_round_trips_through_parse_and_rebuild() {
             runs: vec![Run {
                 text: "top".into(),
                 ..Run::default()
-            }],
+            }]
+            .into(),
             heading: 0,
             alignment: Alignment::default(),
             list: Some(ListItem {
@@ -2840,7 +2892,8 @@ fn test_multilevel_list_round_trips_through_parse_and_rebuild() {
             runs: vec![Run {
                 text: "nested".into(),
                 ..Run::default()
-            }],
+            }]
+            .into(),
             heading: 0,
             alignment: Alignment::default(),
             list: Some(ListItem {
@@ -2966,7 +3019,8 @@ fn test_orphan_object_char_is_not_saved_as_text() {
         runs: vec![Run {
             text: format!("a{OBJECT_CHAR}b"),
             ..Run::default()
-        }],
+        }]
+        .into(),
         ..Paragraph::default()
     }];
     let saved = rebuild_document_xml(&fallback_preamble(), "", &paragraphs);
@@ -3043,7 +3097,8 @@ fn vert_align_round_trips_through_docx() {
                 vert_align: VertAlign::Sub,
                 ..Run::default()
             },
-        ],
+        ]
+        .into(),
         ..Paragraph::default()
     }];
     let xml = rebuild_document_xml("<w:document>", "", &original);
@@ -3083,10 +3138,13 @@ fn vert_align_survives_a_real_file_save_and_reload() {
         ..Paragraph::default()
     };
     create_new_docx(
-        &[para(vec![Run {
-            text: "x2".into(),
-            ..Run::default()
-        }])],
+        &[para(
+            vec![Run {
+                text: "x2".into(),
+                ..Run::default()
+            }]
+            .into(),
+        )],
         &path,
         Default::default(),
     )
@@ -3107,7 +3165,8 @@ fn vert_align_survives_a_real_file_save_and_reload() {
             vert_align: VertAlign::Sub,
             ..Run::default()
         },
-    ];
+    ]
+    .into();
     origin.save(&paragraphs, &path).unwrap();
     let (back, _) = parse_docx(&path).unwrap();
     let got: Vec<_> = back[0]
@@ -3183,7 +3242,7 @@ fn note_numbers_follow_order_of_appearance() {
         ..Run::default()
     };
     let p = vec![Paragraph {
-        runs: vec![r("7"), r("3"), r("7")],
+        runs: vec![r("7"), r("3"), r("7")].into(),
         ..Paragraph::default()
     }];
     assert_eq!(crate::document::note_numbers(&p), ["7", "3"]);
@@ -3292,7 +3351,8 @@ fn picture_para(bytes: Vec<u8>) -> Vec<Paragraph> {
                 new_media: Some(std::sync::Arc::new(NewMedia { bytes, ext: "png" })),
             }),
             ..Run::default()
-        }],
+        }]
+        .into(),
         ..Paragraph::default()
     }]
 }
@@ -3515,7 +3575,8 @@ fn undertag_para(text: &str) -> Paragraph {
             italic: true,
             style: Some(CardStyle::Undertag),
             ..Run::default()
-        }],
+        }]
+        .into(),
         ..Paragraph::default()
     }
 }
@@ -3683,7 +3744,8 @@ fn replacing_styles_keeps_runs_headings_and_cite_markers() {
                 bold: true,
                 style: Some(CardStyle::Tag),
                 ..Run::default()
-            }],
+            }]
+            .into(),
             ..Paragraph::default()
         },
         Paragraph {
@@ -3692,7 +3754,8 @@ fn replacing_styles_keeps_runs_headings_and_cite_markers() {
                 bold: true,
                 style: Some(CardStyle::Cite),
                 ..Run::default()
-            }],
+            }]
+            .into(),
             ..Paragraph::default()
         },
     ];
@@ -3785,7 +3848,8 @@ fn saving_an_existing_file_with_the_header_on_adds_it_once_and_reopens() {
         runs: vec![Run {
             text: "Body".into(),
             ..Run::default()
-        }],
+        }]
+        .into(),
         ..Paragraph::default()
     };
     create_new_docx(&[para], &src, NewDocStyle::default()).unwrap();
@@ -4019,7 +4083,7 @@ fn lists_inside_preserved_xml_keep_their_numbering() {
     };
     let own = Paragraph {
         list: list(ListKind::BulletSolid),
-        runs: vec![Run::default()],
+        runs: vec![Run::default()].into(),
         ..Default::default()
     };
     let plan = plan_numbering(std::slice::from_ref(&own), Some(source));

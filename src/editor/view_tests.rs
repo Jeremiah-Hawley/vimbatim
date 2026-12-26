@@ -16,6 +16,7 @@ use super::{
 use crate::docx_parser::{Alignment, ListItem, ListKind, Paragraph, Run};
 use crate::editor::geometry::{caret_anchor_if_visible, caret_anchored_offset, page_starts};
 use crate::editor::layout::build_visual_rows;
+use crate::editor::layout::para_facts;
 use crate::editor::layout::wrap_line_into_rows;
 use crate::editor::style::effective_char_advance_ratio;
 use crate::state::AppState;
@@ -292,7 +293,8 @@ fn test_column_in_row_follows_a_run_level_font_size() {
             text: "0123456789abcdef".into(),
             size: 32,
             ..Run::default()
-        }],
+        }]
+        .into(),
         ..Paragraph::default()
     };
     let spans = crate::document_ops::paragraph_run_char_spans(&para);
@@ -333,7 +335,8 @@ fn test_x_for_col_in_row_round_trips_with_column_for_x_in_row() {
             text: "0123456789abcdef".into(),
             size: 32,
             ..Run::default()
-        }],
+        }]
+        .into(),
         ..Paragraph::default()
     };
     let spans = crate::document_ops::paragraph_run_char_spans(&para);
@@ -425,7 +428,8 @@ fn test_column_in_row_handles_mixed_sizes_within_one_row() {
                 size: 26,
                 ..Run::default()
             }, // 13pt
-        ],
+        ]
+        .into(),
         ..Paragraph::default()
     };
     let spans = crate::document_ops::paragraph_run_char_spans(&para);
@@ -460,7 +464,8 @@ fn test_effective_char_size_prefers_run_then_heading_then_body() {
         runs: vec![Run {
             text: "ab".into(),
             ..Run::default()
-        }],
+        }]
+        .into(),
         ..Paragraph::default()
     };
     let spans = crate::document_ops::paragraph_run_char_spans(&body);
@@ -473,7 +478,8 @@ fn test_effective_char_size_prefers_run_then_heading_then_body() {
         runs: vec![Run {
             text: "ab".into(),
             ..Run::default()
-        }],
+        }]
+        .into(),
         heading: 1,
         ..Paragraph::default()
     };
@@ -489,7 +495,8 @@ fn test_effective_char_size_prefers_run_then_heading_then_body() {
             text: "ab".into(),
             size: 32,
             ..Run::default()
-        }],
+        }]
+        .into(),
         heading: 1,
         ..Paragraph::default()
     };
@@ -509,7 +516,8 @@ fn test_effective_char_font_follows_run_font_only_when_curated() {
         runs: vec![Run {
             text: "ab".into(),
             ..Run::default()
-        }],
+        }]
+        .into(),
         ..Paragraph::default()
     };
     let none_spans = crate::document_ops::paragraph_run_char_spans(&none);
@@ -523,7 +531,8 @@ fn test_effective_char_font_follows_run_font_only_when_curated() {
             text: "ab".into(),
             font: Some(CURATED_SERIF_FONT.to_string()),
             ..Run::default()
-        }],
+        }]
+        .into(),
         ..Paragraph::default()
     };
     let serif_spans = crate::document_ops::paragraph_run_char_spans(&serif);
@@ -537,7 +546,8 @@ fn test_effective_char_font_follows_run_font_only_when_curated() {
             text: "ab".into(),
             font: Some("Times New Roman".to_string()),
             ..Run::default()
-        }],
+        }]
+        .into(),
         ..Paragraph::default()
     };
     let uncurated_spans = crate::document_ops::paragraph_run_char_spans(&uncurated);
@@ -557,7 +567,8 @@ fn test_effective_char_advance_ratio_matches_effective_char_font() {
             text: "ab".into(),
             font: Some(CURATED_SERIF_FONT.to_string()),
             ..Run::default()
-        }],
+        }]
+        .into(),
         ..Paragraph::default()
     };
     let spans = crate::document_ops::paragraph_run_char_spans(&serif);
@@ -578,7 +589,8 @@ fn test_column_in_row_uses_serif_ratio_for_a_serif_run() {
             text: "0123456789".into(),
             font: Some(CURATED_SERIF_FONT.to_string()),
             ..Run::default()
-        }],
+        }]
+        .into(),
         ..Paragraph::default()
     };
     let spans = crate::document_ops::paragraph_run_char_spans(&para);
@@ -1066,14 +1078,16 @@ fn test_visual_row_step_lands_on_pixel_equivalent_column_across_a_font_size_chan
                 text: "0123456789abcdefghij".into(),
                 size: 32,
                 ..Run::default()
-            }],
+            }]
+            .into(),
             ..Paragraph::default()
         },
         Paragraph {
             runs: vec![Run {
                 text: "0123456789abcdefghij".into(),
                 ..Run::default()
-            }],
+            }]
+            .into(),
             ..Paragraph::default()
         },
     ];
@@ -1322,7 +1336,8 @@ fn bench_diagnostic_large_document_per_keystroke_costs() {
     let _cloned = state.workspace().tabs[0].document.paragraphs().to_vec();
     let clone_elapsed = t1.elapsed();
 
-    let lines = document_lines(&state.workspace().tabs[0].document.content());
+    let content = state.workspace().tabs[0].document.content();
+    let lines = document_lines(&content);
     let mut synthetic_width_of = |_: usize, _: usize, c: char| if c == ' ' { 4.0 } else { 8.4 };
     let t2 = Instant::now();
     let _rows = build_visual_rows(&lines, usable_wrap_width(800.0), &mut synthetic_width_of);
@@ -1373,7 +1388,7 @@ fn bench_diagnostic_row_cache_hit_vs_miss_on_large_heavily_formatted_document() 
         }
         paragraphs.push(Paragraph {
             list: None,
-            runs,
+            runs: runs.into(),
             heading: 0,
             alignment: Alignment::default(),
             ..Default::default()
@@ -1444,9 +1459,10 @@ fn test_row_cache(tab_id: usize, content_version: u64, viewport_width: f32, zoom
         // These helpers predate the setting; 1.0 is the "spacing never
         // touched" case they were all written against.
         line_spacing_bits: 1.0f32.to_bits(),
-        lines: Rc::new(Vec::new()),
-        line_chars: Rc::new(Vec::new()),
-        line_byte_starts: Rc::new(Vec::new()),
+        text: Default::default(),
+        line_starts: vec![0],
+        note_ids: Default::default(),
+        facts: Vec::new(),
         rows: Rc::new(Vec::new()),
         paragraphs: Rc::new(Vec::new()),
         display_to_wrap: Rc::new(Vec::new()),
@@ -1504,7 +1520,7 @@ fn run_plain(text: &str) -> Run {
 fn para_plain(text: &str) -> Paragraph {
     Paragraph {
         list: None,
-        runs: vec![run_plain(text)],
+        runs: vec![run_plain(text)].into(),
         heading: 0,
         alignment: Alignment::default(),
         ..Default::default()
@@ -1532,7 +1548,7 @@ fn all_body_folded(paragraphs: &[Paragraph]) -> Vec<bool> {
 fn card_para(text: &str, heading: u8) -> Paragraph {
     Paragraph {
         list: None,
-        runs: vec![run_plain(text)],
+        runs: vec![run_plain(text)].into(),
         heading,
         alignment: Alignment::default(),
         ..Default::default()
@@ -1571,7 +1587,7 @@ fn test_fold_hides_body_and_keeps_every_heading_level() {
 fn test_fold_hides_body_rows_that_invisibility_would_keep() {
     let paragraphs = vec![Paragraph {
         list: None,
-        runs: vec![hl_run("highlighted body")],
+        runs: vec![hl_run("highlighted body")].into(),
         heading: 0,
         alignment: Alignment::default(),
         ..Default::default()
@@ -1596,7 +1612,7 @@ fn test_hidden_wrap_rows_marks_only_fully_hidden_rows() {
         // 0: body text with a highlight in it — stays.
         Paragraph {
             list: None,
-            runs: vec![run_plain("plain "), hl_run("read this")],
+            runs: vec![run_plain("plain "), hl_run("read this")].into(),
             heading: 0,
             alignment: Alignment::default(),
             ..Default::default()
@@ -1606,7 +1622,7 @@ fn test_hidden_wrap_rows_marks_only_fully_hidden_rows() {
         // 2: a Tag line — stays whole.
         Paragraph {
             list: None,
-            runs: vec![run_plain("a tag")],
+            runs: vec![run_plain("a tag")].into(),
             heading: 4,
             alignment: Alignment::default(),
             ..Default::default()
@@ -1630,7 +1646,7 @@ fn test_hidden_wrap_rows_marks_only_fully_hidden_rows() {
 fn test_hidden_wrap_rows_judges_each_wrapped_row_separately() {
     let paragraphs = vec![Paragraph {
         list: None,
-        runs: vec![run_plain("aaaaa"), hl_run("bbbbb")],
+        runs: vec![run_plain("aaaaa"), hl_run("bbbbb")].into(),
         heading: 0,
         alignment: Alignment::default(),
         ..Default::default()
@@ -1656,6 +1672,7 @@ fn test_hidden_rows_get_no_display_slot() {
         14.0,
         1.0,
         f32::INFINITY,
+        &para_facts(&paragraphs, 1.0, 14.0, 1.0, None),
     );
 
     let n = ROW_SUBDIVISIONS;
@@ -1827,7 +1844,7 @@ fn test_row_cache_is_valid_false_when_zoom_differs() {
 fn plain_paragraph() -> Paragraph {
     Paragraph {
         list: None,
-        runs: vec![Run::default()],
+        runs: vec![Run::default()].into(),
         heading: 0,
         alignment: Alignment::default(),
         ..Default::default()
@@ -1844,7 +1861,8 @@ fn pocket_paragraph() -> Paragraph {
             bold: true,
             box_format: true,
             ..Run::default()
-        }],
+        }]
+        .into(),
         heading: 1,
         alignment: Alignment::default(),
         ..Default::default()
@@ -1908,7 +1926,8 @@ fn test_slot_count_tag_needs_only_one_slot() {
             size: 26,
             bold: true,
             ..Run::default()
-        }],
+        }]
+        .into(),
         heading: 4,
         alignment: Alignment::default(),
         ..Default::default()
@@ -1928,7 +1947,8 @@ fn test_slot_count_tag_needs_only_one_slot_at_the_real_default_normal_size() {
             size: 26,
             bold: true,
             ..Run::default()
-        }],
+        }]
+        .into(),
         heading: 4,
         alignment: Alignment::default(),
         ..Default::default()
@@ -1948,7 +1968,8 @@ fn test_slot_count_cite_needs_only_one_slot_at_the_real_default_normal_size() {
             bold: true,
             style: Some(crate::docx_parser::CardStyle::Cite),
             ..Run::default()
-        }],
+        }]
+        .into(),
         heading: 0,
         alignment: Alignment::default(),
         ..Default::default()
@@ -1963,7 +1984,7 @@ fn test_slot_count_cite_needs_only_one_slot_at_the_real_default_normal_size() {
 fn test_slot_count_heading_without_box_still_oversized() {
     let para = Paragraph {
         list: None,
-        runs: vec![Run::default()],
+        runs: vec![Run::default()].into(),
         heading: 1,
         alignment: Alignment::default(),
         ..Default::default()
@@ -1988,7 +2009,8 @@ fn test_slot_count_emphasis_boxed_alone_does_not_reserve_extra_slots() {
                 ..Run::default()
             },
             Run::default(),
-        ],
+        ]
+        .into(),
         heading: 0,
         alignment: Alignment::default(),
         ..Default::default()
@@ -2017,7 +2039,8 @@ fn test_slot_count_emphasis_size_bump_does_not_inflate_paragraph_slots() {
                 ..Run::default()
             },
             Run::default(),
-        ],
+        ]
+        .into(),
         heading: 0,
         alignment: Alignment::default(),
         ..Default::default()
@@ -2042,6 +2065,7 @@ fn test_expand_rows_for_display_plain_rows_are_untouched() {
         14.0,
         1.0,
         f32::INFINITY,
+        &para_facts(&paragraphs, 1.0, 14.0, 1.0, None),
     );
     // Two ordinary lines, each one line tall — ROW_SUBDIVISIONS slots
     // apiece, content in the last slot of its own group.
@@ -2075,6 +2099,7 @@ fn scroll_extent_reaches_last_display_slot() {
                 14.0,
                 spacing,
                 f32::INFINITY,
+                &para_facts(&paragraphs, zoom, 14.0, spacing, None),
             );
             let slot = row_slot_px(14.0, spacing, zoom);
             let line = line_height_px(14.0, spacing) * zoom;
@@ -2105,6 +2130,7 @@ fn test_expand_rows_for_display_inserts_spacers_before_oversized_row() {
         14.0,
         1.0,
         f32::INFINITY,
+        &para_facts(&paragraphs, 1.0, 14.0, 1.0, None),
     );
 
     let mut expected = std::iter::repeat_n(None, slots - 1).collect::<Vec<_>>();
@@ -2312,7 +2338,8 @@ fn every_paragraph_shape_paints_inside_its_reserved_row() {
                 highlight: true,
                 ..Run::default()
             },
-        ],
+        ]
+        .into(),
         heading: 0,
         alignment: Alignment::default(),
         ..Default::default()
@@ -2335,7 +2362,8 @@ fn every_paragraph_shape_paints_inside_its_reserved_row() {
                         size: 24,
                         ..Run::default()
                     },
-                ],
+                ]
+                .into(),
                 heading: 0,
                 alignment: Alignment::default(),
                 ..Default::default()
@@ -2350,7 +2378,8 @@ fn every_paragraph_shape_paints_inside_its_reserved_row() {
                     size: 26,
                     bold: true,
                     ..Run::default()
-                }],
+                }]
+                .into(),
                 heading: 4,
                 alignment: Alignment::default(),
                 ..Default::default()
@@ -2366,7 +2395,8 @@ fn every_paragraph_shape_paints_inside_its_reserved_row() {
                     highlight: true,
                     style: Some(crate::docx_parser::CardStyle::Cite),
                     ..Run::default()
-                }],
+                }]
+                .into(),
                 heading: 0,
                 alignment: Alignment::default(),
                 ..Default::default()
@@ -2440,7 +2470,8 @@ fn font_sizes_twelve_to_twentytwo_no_longer_all_get_the_same_line_height() {
                 runs: vec![Run {
                     size: pt * 2,
                     ..Run::default()
-                }],
+                }]
+                .into(),
                 heading: 0,
                 alignment: Alignment::default(),
                 ..Default::default()
@@ -2480,7 +2511,8 @@ fn emphasis_box_at_size_twelve_has_clearance_from_the_line_above() {
                 ..Run::default()
             },
             Run::default(),
-        ],
+        ]
+        .into(),
         heading: 0,
         alignment: Alignment::default(),
         ..Default::default()
@@ -2505,7 +2537,8 @@ fn emphasis_run_no_longer_paints_past_the_row_reserved_for_it() {
                 highlight: true,
                 ..Run::default()
             },
-        ],
+        ]
+        .into(),
         heading: 0,
         alignment: Alignment::default(),
         ..Default::default()
@@ -2528,7 +2561,8 @@ fn cite_and_boxed_tag_still_paint_past_their_reservation() {
                 style: Some(crate::docx_parser::CardStyle::Cite),
                 ..Run::default()
             },
-        ],
+        ]
+        .into(),
         heading: 0,
         alignment: Alignment::default(),
         ..Default::default()
@@ -2545,7 +2579,8 @@ fn cite_and_boxed_tag_still_paint_past_their_reservation() {
             bold: true,
             box_format: true,
             ..Run::default()
-        }],
+        }]
+        .into(),
         heading: 4,
         alignment: Alignment::default(),
         ..Default::default()
@@ -2591,7 +2626,8 @@ fn test_list_item_ordinal_counts_within_contiguous_run() {
             runs: vec![Run {
                 text: "a".into(),
                 ..Run::default()
-            }],
+            }]
+            .into(),
             list: Some(ListItem {
                 kind: ListKind::BulletSolid,
                 level: 0,
@@ -2603,7 +2639,8 @@ fn test_list_item_ordinal_counts_within_contiguous_run() {
             runs: vec![Run {
                 text: "b".into(),
                 ..Run::default()
-            }],
+            }]
+            .into(),
             list: Some(ListItem {
                 kind: ListKind::BulletSolid,
                 level: 0,
@@ -2615,14 +2652,16 @@ fn test_list_item_ordinal_counts_within_contiguous_run() {
             runs: vec![Run {
                 text: "not a list".into(),
                 ..Run::default()
-            }],
+            }]
+            .into(),
             ..Paragraph::default()
         },
         Paragraph {
             runs: vec![Run {
                 text: "c".into(),
                 ..Run::default()
-            }],
+            }]
+            .into(),
             list: Some(ListItem {
                 kind: ListKind::BulletSolid,
                 level: 0,
@@ -2643,7 +2682,8 @@ fn test_list_item_ordinal_ignores_nested_levels() {
         runs: vec![Run {
             text: "x".into(),
             ..Run::default()
-        }],
+        }]
+        .into(),
         list: Some(ListItem {
             kind: ListKind::NumberDecimalDot,
             level,
@@ -2664,7 +2704,8 @@ fn test_list_item_ordinal_restarts_on_list_kind_change_with_no_break_between() {
             runs: vec![Run {
                 text: "a".into(),
                 ..Run::default()
-            }],
+            }]
+            .into(),
             list: Some(ListItem {
                 kind: ListKind::NumberDecimalDot,
                 level: 0,
@@ -2676,7 +2717,8 @@ fn test_list_item_ordinal_restarts_on_list_kind_change_with_no_break_between() {
             runs: vec![Run {
                 text: "b".into(),
                 ..Run::default()
-            }],
+            }]
+            .into(),
             list: Some(ListItem {
                 kind: ListKind::NumberDecimalDot,
                 level: 0,
@@ -2690,7 +2732,8 @@ fn test_list_item_ordinal_restarts_on_list_kind_change_with_no_break_between() {
             runs: vec![Run {
                 text: "c".into(),
                 ..Run::default()
-            }],
+            }]
+            .into(),
             list: Some(ListItem {
                 kind: ListKind::NumberUpperRoman,
                 level: 0,
@@ -2772,7 +2815,8 @@ fn test_line_col_from_mouse_position_accounts_for_list_gutter_width() {
         runs: vec![Run {
             text: "hello".into(),
             ..Run::default()
-        }],
+        }]
+        .into(),
         list: Some(ListItem {
             kind: ListKind::BulletSolid,
             level: 0,
@@ -2784,7 +2828,8 @@ fn test_line_col_from_mouse_position_accounts_for_list_gutter_width() {
         runs: vec![Run {
             text: "hello".into(),
             ..Run::default()
-        }],
+        }]
+        .into(),
         ..Paragraph::default()
     };
     let rows = vec![(0usize, 0usize, 5usize)];
@@ -2836,7 +2881,7 @@ fn test_char_style_lookup_is_not_linear_in_run_count() {
         })
         .collect();
     let para = Paragraph {
-        runs,
+        runs: runs.into(),
         ..Paragraph::default()
     };
     let spans = crate::document_ops::paragraph_run_char_spans(&para);
@@ -2864,7 +2909,8 @@ fn rewrap_paras(texts: &[&str]) -> (Vec<String>, Vec<Paragraph>) {
             runs: vec![Run {
                 text: t.to_string(),
                 ..Run::default()
-            }],
+            }]
+            .into(),
             ..Paragraph::default()
         })
         .collect();
@@ -3045,7 +3091,8 @@ fn picture_paragraph(before: &str, after: &str) -> Paragraph {
                 ..Run::default()
             },
             text(after),
-        ],
+        ]
+        .into(),
         ..Paragraph::default()
     }
 }
@@ -3097,16 +3144,32 @@ fn test_picture_row_reserves_slots_for_its_height() {
     let paragraphs = vec![picture_paragraph("a", "b"), plain_paragraph()];
     let rows = vec![(0, 0, 3), (1, 0, 0)];
     let slot = row_slot_px(14.0, 1.0, 1.0);
-    let (display_to_wrap, wrap_to_display) =
-        expand_rows_for_display(&rows, &paragraphs, 1.0, &[false, false], 14.0, 1.0, 600.0);
+    let (display_to_wrap, wrap_to_display) = expand_rows_for_display(
+        &rows,
+        &paragraphs,
+        1.0,
+        &[false, false],
+        14.0,
+        1.0,
+        600.0,
+        &para_facts(&paragraphs, 1.0, 14.0, 1.0, None),
+    );
     let picture_slots = (100.0 / slot).ceil() as usize;
     assert_eq!(wrap_to_display[0], picture_slots - 1, "100px picture row");
     let plain = slot_count_for_paragraph(Some(&plain_paragraph()), 1.0, 14.0, 1.0);
     assert_eq!(display_to_wrap.len(), picture_slots + plain);
     // A wrapped row of the same paragraph without the picture stays normal.
     let rows = vec![(0, 0, 1), (0, 1, 3)];
-    let (_, wrap_to_display) =
-        expand_rows_for_display(&rows, &paragraphs, 1.0, &[false, false], 14.0, 1.0, 600.0);
+    let (_, wrap_to_display) = expand_rows_for_display(
+        &rows,
+        &paragraphs,
+        1.0,
+        &[false, false],
+        14.0,
+        1.0,
+        600.0,
+        &para_facts(&paragraphs, 1.0, 14.0, 1.0, None),
+    );
     let normal = slot_count_for_paragraph(Some(&paragraphs[0]), 1.0, 14.0, 1.0);
     assert_eq!(
         wrap_to_display[0],
@@ -3140,15 +3203,36 @@ fn test_picture_placements_find_each_visible_picture() {
     use crate::editor::layout::picture_placements;
     let paragraphs = vec![plain_paragraph(), picture_paragraph("ab", "")];
     let rows = vec![(0, 0, 0), (1, 0, 3)];
-    let (_, wrap_to_display) =
-        expand_rows_for_display(&rows, &paragraphs, 1.0, &[false, false], 14.0, 1.0, 600.0);
-    let placements = picture_placements(&rows, &paragraphs, &wrap_to_display, &[false, false]);
+    let (_, wrap_to_display) = expand_rows_for_display(
+        &rows,
+        &paragraphs,
+        1.0,
+        &[false, false],
+        14.0,
+        1.0,
+        600.0,
+        &para_facts(&paragraphs, 1.0, 14.0, 1.0, None),
+    );
+    let placements = picture_placements(
+        &rows,
+        &paragraphs,
+        &wrap_to_display,
+        &[false, false],
+        &para_facts(&paragraphs, 1.0, 14.0, 1.0, None),
+    );
     assert_eq!(placements.len(), 1);
     assert_eq!(placements[0].content_slot, wrap_to_display[1]);
     assert_eq!((placements[0].wrap_row, placements[0].col_in_row), (1, 2));
     assert_eq!(placements[0].drawing.embed.as_deref(), Some("rId5"));
 
-    assert!(picture_placements(&rows, &paragraphs, &wrap_to_display, &[false, true]).is_empty());
+    assert!(picture_placements(
+        &rows,
+        &paragraphs,
+        &wrap_to_display,
+        &[false, true],
+        &para_facts(&paragraphs, 1.0, 14.0, 1.0, None)
+    )
+    .is_empty());
 }
 
 /// Click and caret math measure a picture as its own width, not as one

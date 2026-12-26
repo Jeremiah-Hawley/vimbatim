@@ -82,7 +82,8 @@ mod tests {
             runs: vec![crate::document::Run {
                 text: text.into(),
                 ..Default::default()
-            }],
+            }]
+            .into(),
             heading,
             ..Default::default()
         }

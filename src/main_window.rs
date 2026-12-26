@@ -288,7 +288,11 @@ impl MainWindow {
                 tick += 1;
                 if tick.is_multiple_of(5) {
                     let _ = snapshot_state.update(cx, |s, cx| {
-                        for path in s.auto_open_scan() {
+                        let dropped = s.auto_open_scan();
+                        if dropped.is_empty() {
+                            return;
+                        }
+                        for path in dropped {
                             let name = path
                                 .file_name()
                                 .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
