@@ -30,23 +30,23 @@ use crate::keybinds::{
     ExtractCardAction, ExtractUndertagAction, FindAction, FindReplaceAction, HatAction,
     HighlightAcronymAction, HighlightAction, HighlightUnderlinedAction, InsertBlockAction,
     InsertPictureAction, ItalicAction, LockHighlightingAction, ManageQuickCardsAction,
-    MarkSpeechDocAction, MoveSectionToBottomAction, NewFileAction, NewSpeechDocAction,
-    NewTabAction, NextBlockAction, NextHatAction, NextHeadingAction, NextPocketAction,
-    NextTabAction, NextTagAction, NumberTagsAction, OpenFileAction, OpenFolderAction,
-    OpenShareRoomAction, OpenStatsAction, PasteAction, PasteCondenseAction, PasteSmartAction,
-    PasteWithoutFormattingAction, PocketAction, PopOutTimerAction, PrevBlockAction, PrevHatAction,
-    PrevHeadingAction, PrevPocketAction, PrevTabAction, PrevTagAction, ReadModeKey,
-    RecoverPreviousVersionAction, RedoAction, RefreshFileTreeAction, RegrowAction,
-    ReopenClosedTabAction, RepairParagraphIntegrityAction, SaveAction, SaveAsAction,
+    MarkSpeechDocAction, MoveSectionToBottomAction, MoveTabToOtherPaneAction, NewFileAction,
+    NewSpeechDocAction, NewTabAction, NextBlockAction, NextHatAction, NextHeadingAction,
+    NextPocketAction, NextTabAction, NextTagAction, NumberTagsAction, OpenFileAction,
+    OpenFolderAction, OpenShareRoomAction, OpenStatsAction, PasteAction, PasteCondenseAction,
+    PasteSmartAction, PasteWithoutFormattingAction, PocketAction, PopOutTimerAction,
+    PrevBlockAction, PrevHatAction, PrevHeadingAction, PrevPocketAction, PrevTabAction,
+    PrevTagAction, ReadModeKey, RecoverPreviousVersionAction, RedoAction, RefreshFileTreeAction,
+    RegrowAction, ReopenClosedTabAction, RepairParagraphIntegrityAction, SaveAction, SaveAsAction,
     SaveMarkedCardsAction, SaveReadDocAction, SaveSendDocAction, SelectAllAction,
     SelectSimilarFormattingAction, SendToDropzoneAction, SendToSpeechAction, SendToSpeechEndAction,
     ShowRecentMessagesAction, ShrinkAction, ShrinkAllAction, ShrinkPilcrowsAction,
     SmartShrinkAction, StartTimerAction, SubscriptAction, SuperscriptAction,
     SwitchActivePaneAction, TagAction, TogglePaintbrushAction, ToggleReadModeAction,
     ToggleSettingsAction, ToggleShowFormattingAction, ToggleSidebarAction, ToggleSidebarModeAction,
-    ToggleUnderlineModeAction, UnderlineAcronymAction, UnderlineAction, UnderlineKeyAction,
-    UndertagAction, UndoAction, UnshrinkAllAction, WikifiAction, ZoomInAction, ZoomOutAction,
-    ZoomResetAction,
+    ToggleSplitAction, ToggleUnderlineModeAction, UnderlineAcronymAction, UnderlineAction,
+    UnderlineKeyAction, UndertagAction, UndoAction, UnshrinkAllAction, WikifiAction, ZoomInAction,
+    ZoomOutAction, ZoomResetAction,
 };
 use crate::pdf::view::PdfView;
 use crate::recovery_prompt::RecoveryPrompt;
@@ -54,7 +54,7 @@ use crate::settings_modal::SettingsModal;
 use crate::state::{
     clamp_sidebar_width, clamp_split_ratio, AppState, CardStyleKind, Pane, SidebarMode, TabKind,
 };
-use crate::tab_bar::TabBar;
+use crate::tab_bar::{PaneDrag, TabBar, SPLIT_DIVIDER_W};
 use crate::text_editor::TextEditor;
 use crate::timer::Timer;
 use crate::word_count::WordCount;
@@ -810,6 +810,24 @@ impl MainWindow {
         cx.on_action(move |_: &SwitchActivePaneAction, cx| {
             s.update(cx, |st, cx| {
                 st.switch_active_pane();
+                cx.notify();
+            });
+        });
+
+        let s = state.clone();
+        cx.on_action(move |_: &ToggleSplitAction, cx| {
+            s.update(cx, |st, cx| {
+                st.toggle_split();
+                cx.notify();
+            });
+        });
+
+        let s = state.clone();
+        cx.on_action(move |_: &MoveTabToOtherPaneAction, cx| {
+            s.update(cx, |st, cx| {
+                if let Some(id) = st.pane_tab_id(st.workspace().focused_pane) {
+                    st.move_to_other_pane(id);
+                }
                 cx.notify();
             });
         });
@@ -1795,24 +1813,8 @@ impl Render for MainWindow {
             .on_drag_move(move |e: &DragMoveEvent<SplitResizePayload>, _window, cx| {
                 let x = e.event.position.x.as_f32();
                 split_state.update(cx, |s, cx| {
-                    // Measured against the editor area, which starts after the
-                    // sidebar when one is showing.
-                    let left = if s.ui().timer.visible
-                        || (s.preferences().timer_panel_enabled
-                            && s.sidebar_mode() == SidebarMode::Timer)
-                    {
-                        s.sidebar_width().max(280.0)
-                    } else if s.ui().sidebar_visible {
-                        s.sidebar_width()
-                    } else {
-                        0.0
-                    };
-                    let ai = ai_split_store.read(cx);
-                    let right = if ai.is_docked(cx) {
-                        ai.settings.sidebar_width
-                    } else {
-                        0.0
-                    };
+                    let left = s.panes_left();
+                    let right = ai_split_store.read(cx).docked_width(cx);
                     let width = (window_width - left - right).max(1.0);
                     let next = clamp_split_ratio((x - left) / width);
                     // Suspends the editors' full-document re-wrap for the
@@ -1941,12 +1943,24 @@ impl Render for MainWindow {
                                     d.child(
                                     div()
                                         .id("split-divider")
-                                        .w(px(4.0))
+                                        .w(px(SPLIT_DIVIDER_W))
                                         .h_full()
                                         .flex_none()
                                         .bg(rgb(p.border))
+                                        .hover(move |s| s.bg(rgb(p.accent)))
+                                        .on_click(cx.listener(|this, ev: &ClickEvent, _, cx| {
+                                            if ev.click_count() >= 2 {
+                                                this.state.update(cx, |s, cx| {
+                                                    s.even_split();
+                                                    cx.notify();
+                                                });
+                                            }
+                                        }))
                                         .cursor_col_resize()
-                                        .occlude()
+                                        // Not `occlude`: the root has to see the mouse let go.
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation()
+                                        })
                                         .on_drag(
                                             SplitResizePayload,
                                             |payload: &SplitResizePayload, _offset, _window, cx| {
@@ -1968,6 +1982,28 @@ impl Render for MainWindow {
                                         .min_h_0()
                                         .child(second_pane),
                                 )
+                            })
+                            // While a tab or file is dragged: where each pane is, or would be.
+                            .when(cx.has_active_drag() && !read_mode, |d| {
+                                let first = if split_view { split_ratio } else { 0.5 };
+                                let zones =
+                                    [(Pane::Primary, first), (Pane::Secondary, 1.0 - first)];
+                                let zones = zones.map(|(pane, share)| {
+                                    div()
+                                        .id(("pane-drop", pane as usize))
+                                        .h_full()
+                                        .flex_grow(share)
+                                        .flex_basis(px(0.0))
+                                        .drag_over::<PaneDrag>(move |style, _, _, _| {
+                                            style.bg(rgba((p.accent << 8) | 0x33))
+                                        })
+                                        .on_drop(cx.listener(
+                                            move |this, dragged: &PaneDrag, _, cx| {
+                                                dragged.drop_on_pane(pane, &this.state, cx);
+                                            },
+                                        ))
+                                });
+                                d.child(div().absolute().inset_0().flex().children(zones))
                             })
                             // Drawn over the pages: a border would make one of them narrower.
                             .when_some(page_w, |d, w| {

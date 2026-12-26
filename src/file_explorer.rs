@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use crate::state::{
     AppState, FileContextMenu, FileContextMenuTarget, FileNode, NavContextMenuTarget, SidebarMode,
 };
+use crate::tab_bar::{Dragged, PaneDrag};
 use crate::theme::{radius, space, Palette};
 use crate::timer::Timer;
 
@@ -348,6 +349,11 @@ impl FileExplorer {
                     })
                     .hover(move |s| s.bg(rgb(p.chrome_hover)))
                     .active(move |s| s.bg(rgb(p.chrome_active)))
+                    // Onto a pane or the tab bar, to open it there.
+                    .on_drag(
+                        PaneDrag::new(Dragged::File(path.clone()), name.clone()),
+                        PaneDrag::preview,
+                    )
                     // Open on double-click; single click is for selection (future)
                     .on_click(move |ev, _window, cx| {
                         if ev.click_count() >= 2 {

@@ -17,7 +17,7 @@ It also has tabs, a PDF reader with OCR, optional Vim keys, and an optional AI s
 - **Insert Block:** search the files you list in settings by `group/file/block` and drop a block in without opening its file.
 
 ### Files and tabs
-- Documents, PDFs and the AI chat all open in tabs, so there are no more ten Word windows. Right-click a tab and choose **Open in Split Pane** to see two at once.
+- Documents, PDFs and the AI chat all open in tabs, so there are no more ten Word windows. Drag a tab, or a file from the sidebar, to either side of the window to see two at once. Each side keeps its own tabs.
 - A sidebar with your folders and an outline of the current document.
 - Recovery of unsaved work after a crash, and previous versions of each file. Autosave is optional.
 
@@ -76,6 +76,8 @@ These are the defaults; on a Mac, use Cmd for Ctrl. Change any of them in **Sett
 | F7 | Tag | `` ` `` | Send to speech doc |
 | Ctrl+Shift+P | Insert Block | Ctrl+Shift+T | Timer |
 | Ctrl+Shift+R | Read mode | Ctrl+, | Settings |
+| Ctrl+\ | Split or join the panes | Alt+\ | Switch pane |
+| Ctrl+Alt+\ | Move tab to the other pane | | |
 
 ## AI setup (optional)
 

@@ -693,11 +693,7 @@ impl FormattingRibbon {
                         }
                         FormatAction::WindowSplit => {
                             st.update(cx, |state, _cx| {
-                                if state.workspace().split_view {
-                                    state.close_split();
-                                } else {
-                                    state.open_split();
-                                }
+                                state.toggle_split();
                             });
                             cx.notify();
                         }

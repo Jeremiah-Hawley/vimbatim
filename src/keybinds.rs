@@ -340,6 +340,8 @@ pub enum KeybindAction {
     OpenFile,
     OpenFolder,
     SwitchActivePane,
+    ToggleSplit,
+    MoveTabToOtherPane,
     NewFile,
     RefreshFileTree,
     ToggleReadMode,
@@ -458,6 +460,8 @@ impl KeybindAction {
             OpenFile,
             OpenFolder,
             SwitchActivePane,
+            ToggleSplit,
+            MoveTabToOtherPane,
             NewFile,
             RefreshFileTree,
             ToggleReadMode,
@@ -577,6 +581,8 @@ impl KeybindAction {
             OpenFile => "Open File",
             OpenFolder => "Open Folder",
             SwitchActivePane => "Switch Active Pane",
+            ToggleSplit => "Toggle Split View",
+            MoveTabToOtherPane => "Move Tab to Other Pane",
             NewFile => "New File",
             RefreshFileTree => "Refresh File Tree",
             ToggleReadMode => "Toggle Read Mode",
@@ -589,8 +595,10 @@ impl KeybindAction {
         match self {
             ToggleSettings | ToggleSidebar | NewTab | CloseTab | ReopenClosedTab | Save
             | SaveAs | Find | FindReplace | ZoomIn | ZoomOut | ZoomReset | NextTab | PrevTab
-            | CommandPalette | InsertBlock | OpenFile | OpenFolder | SwitchActivePane | NewFile
-            | RefreshFileTree | ToggleReadMode => C::General,
+            | CommandPalette | InsertBlock | OpenFile | OpenFolder | SwitchActivePane
+            | ToggleSplit | MoveTabToOtherPane | NewFile | RefreshFileTree | ToggleReadMode => {
+                C::General
+            }
             Copy
             | Cut
             | Paste
@@ -771,6 +779,8 @@ impl KeybindAction {
             OpenFile => "open_file",
             OpenFolder => "open_folder",
             SwitchActivePane => "switch_active_pane",
+            ToggleSplit => "toggle_split",
+            MoveTabToOtherPane => "move_tab_to_other_pane",
             NewFile => "new_file",
             RefreshFileTree => "refresh_file_tree",
             ToggleReadMode => "toggle_read_mode",
@@ -897,7 +907,10 @@ impl KeybindAction {
             // Ship unbound.
             OpenFile => KeyCombo::new(false, false, false, ""),
             OpenFolder => KeyCombo::new(false, false, false, ""),
-            SwitchActivePane => KeyCombo::new(false, false, false, ""),
+            // Ctrl+\ as in VS Code.
+            ToggleSplit => KeyCombo::new(true, false, false, "\\"),
+            SwitchActivePane => KeyCombo::new(false, false, true, "\\"),
+            MoveTabToOtherPane => KeyCombo::new(true, false, true, "\\"),
             // Ship unbound.
             NewFile => KeyCombo::new(false, false, false, ""),
             RefreshFileTree => KeyCombo::new(false, false, false, ""),
@@ -1241,6 +1254,8 @@ actions!(
         OpenFileAction,
         OpenFolderAction,
         SwitchActivePaneAction,
+        ToggleSplitAction,
+        MoveTabToOtherPaneAction,
         NewFileAction,
         RefreshFileTreeAction,
         ToggleReadModeAction,
@@ -1440,6 +1455,12 @@ pub fn rebuild_keymap(cx: &mut App, keybinds: &Keybinds) {
     bindings.extend(bind_all(keybinds, OpenFile, OpenFileAction));
     bindings.extend(bind_all(keybinds, OpenFolder, OpenFolderAction));
     bindings.extend(bind_all(keybinds, SwitchActivePane, SwitchActivePaneAction));
+    bindings.extend(bind_all(keybinds, ToggleSplit, ToggleSplitAction));
+    bindings.extend(bind_all(
+        keybinds,
+        MoveTabToOtherPane,
+        MoveTabToOtherPaneAction,
+    ));
     bindings.extend(bind_all(keybinds, NewFile, NewFileAction));
     bindings.extend(bind_all(keybinds, RefreshFileTree, RefreshFileTreeAction));
     bindings.extend(bind_all(keybinds, ToggleReadMode, ToggleReadModeAction));
@@ -1562,6 +1583,8 @@ pub fn action_for(action: KeybindAction) -> Box<dyn Action> {
         OpenFile => Box::new(OpenFileAction),
         OpenFolder => Box::new(OpenFolderAction),
         SwitchActivePane => Box::new(SwitchActivePaneAction),
+        ToggleSplit => Box::new(ToggleSplitAction),
+        MoveTabToOtherPane => Box::new(MoveTabToOtherPaneAction),
         NewFile => Box::new(NewFileAction),
         RefreshFileTree => Box::new(RefreshFileTreeAction),
         ToggleReadMode => Box::new(ToggleReadModeAction),

@@ -477,6 +477,7 @@ pub(crate) fn make_state(
             speech_tab: None,
             views: Vec::new(),
             tab_order: Vec::new(),
+            second_tabs: Vec::new(),
             last_document: None,
             pdf_requests: 0,
         },
@@ -1764,27 +1765,20 @@ fn activating_the_secondary_panes_tab_focuses_that_pane() {
     assert_eq!(state.workspace.active_tab, secondary_idx);
 }
 
-/// Clicking a tab shows it in whichever pane is live — this is the only
-/// way to get an existing document into the split.
+/// Each tab belongs to a pane: clicking one shows it there and focuses that pane.
 #[test]
-fn activating_a_tab_opens_it_in_the_focused_pane() {
+fn activating_a_tab_opens_it_in_its_own_pane() {
     let mut state = make_state("tab zero", 0, None);
     state.new_tab(); // idx 1 — the one we'll click; in neither pane
     state.new_tab(); // idx 2 — what the primary pane ends up showing
     state.open_split(); // idx 3 — secondary, and now focused
-    assert_eq!(state.workspace.focused_pane, Pane::Secondary);
-    let primary_before = state.pane_tab_index(Pane::Primary);
+    let secondary_before = state.pane_tab_index(Pane::Secondary);
 
     state.set_active_tab(1);
 
-    assert_eq!(
-        state.workspace.focused_pane,
-        Pane::Secondary,
-        "click yanked focus to the other pane"
-    );
-    assert_eq!(state.pane_tab_index(Pane::Secondary), Some(1));
-    // ...and the primary pane kept whatever it was already showing.
-    assert_eq!(state.pane_tab_index(Pane::Primary), primary_before);
+    assert_eq!(state.workspace.focused_pane, Pane::Primary);
+    assert_eq!(state.pane_tab_index(Pane::Primary), Some(1));
+    assert_eq!(state.pane_tab_index(Pane::Secondary), secondary_before);
 }
 
 /// The other half of decision 1: clicking the tab the *other* pane is
@@ -16334,7 +16328,7 @@ fn commands_act_on_the_document_beside_a_pdf_and_on_none_without_one() {
     let (mut s, id) = docs_and_pdf();
     assert_eq!(s.workspace.active_tab, NO_DOCUMENT);
     s.insert_str("typed");
-    s.open_in_split(id);
+    s.move_to_other_pane(id);
     // The last document used goes beside it.
     assert_eq!(shown(&s), ("A".into(), "a.pdf".into(), Some("A".into())));
     assert_eq!(s.workspace.focused_pane, Pane::Secondary);
@@ -16354,12 +16348,12 @@ fn commands_act_on_the_document_beside_a_pdf_and_on_none_without_one() {
 #[test]
 fn closing_a_tab_beside_another_leaves_the_other_in_place() {
     let (mut s, id) = docs_and_pdf();
-    s.open_in_split(id);
+    s.move_to_other_pane(id);
     s.close_tab(2);
     assert_eq!(shown(&s), ("A".into(), "".into(), Some("A".into())));
 
     let (mut s, id) = docs_and_pdf();
-    s.open_in_split(id);
+    s.move_to_other_pane(id);
     s.close_tab(0);
     assert_eq!(shown(&s), ("B".into(), "a.pdf".into(), Some("B".into())));
     s.close_tab(0);
@@ -16372,7 +16366,7 @@ fn the_only_tab_opens_in_the_split_beside_a_new_document() {
     s.workspace.tabs = vec![Tab::new_empty(TabId(0))];
     s.open_pdf("/x/a.pdf".into());
     let id = s.strip()[0];
-    s.open_in_split(id);
+    s.move_to_other_pane(id);
     assert_eq!(s.workspace.tabs.len(), 1);
     assert_eq!(shown(&s).1, "a.pdf");
     assert_eq!(s.workspace.active_tab, 0);
@@ -16382,7 +16376,7 @@ fn the_only_tab_opens_in_the_split_beside_a_new_document() {
 fn arranging_the_speech_doc_replaces_the_pdf() {
     let (mut s, id) = docs_and_pdf();
     s.workspace.speech_tab = Some(s.workspace.tabs[1].id);
-    s.open_in_split(id);
+    s.move_to_other_pane(id);
     s.arrange_speech_doc();
     assert_eq!(shown(&s), ("A".into(), "B".into(), Some("A".into())));
     assert_eq!(titles(&s).len(), 3);
@@ -16577,4 +16571,170 @@ fn a_pdf_is_never_read_as_a_document() {
         .load_document(std::path::Path::new("/no/such/file.pdf"))
         .unwrap_err();
     assert!(error.to_string().contains("PDF"), "{error}");
+}
+
+/// Documents "A" to "D", with "A" on screen.
+fn four_docs() -> (AppState, Vec<TabId>) {
+    let mut s = make_state_with_tabs(4);
+    for (tab, title) in s.workspace.tabs.iter_mut().zip(["A", "B", "C", "D"]) {
+        tab.title = title.into();
+        let mut paras = default_paragraphs();
+        paras[0].runs[0].text = title.into();
+        tab.document.replace_paragraphs(paras);
+    }
+    s.set_active_tab(0);
+    let ids = s.strip();
+    (s, ids)
+}
+
+/// The titles of each pane's tabs.
+fn sides(s: &AppState) -> [String; 2] {
+    [Pane::Primary, Pane::Secondary].map(|pane| {
+        let tabs = s.strip_tabs().into_iter().filter(|t| t.pane == pane);
+        tabs.map(|t| t.title).collect::<Vec<_>>().join(" ")
+    })
+}
+
+#[test]
+fn a_tab_dropped_on_a_side_splits_to_that_side() {
+    let (mut s, ids) = four_docs();
+    s.move_to_pane(ids[2], Pane::Secondary);
+    assert_eq!(sides(&s), ["A B D", "C"]);
+    assert_eq!(shown(&s), ("A".into(), "C".into(), Some("C".into())));
+
+    let (mut s, ids) = four_docs();
+    s.move_to_pane(ids[2], Pane::Primary);
+    assert_eq!(sides(&s), ["C", "A B D"]);
+    assert_eq!(shown(&s), ("C".into(), "A".into(), Some("C".into())));
+
+    // The tab on screen can't be beside itself.
+    let (mut s, ids) = four_docs();
+    s.move_to_pane(ids[0], Pane::Secondary);
+    assert_eq!(sides(&s), ["B C D", "A"]);
+    assert_eq!(shown(&s).1, "A");
+    assert_ne!(shown(&s).0, "A");
+}
+
+#[test]
+fn a_pane_closes_when_its_last_tab_leaves_or_closes() {
+    let (mut s, ids) = four_docs();
+    s.move_to_pane(ids[2], Pane::Secondary);
+    s.move_to_other_pane(ids[2]);
+    assert!(!s.workspace.split_view);
+    assert_eq!(shown(&s).0, "C");
+
+    s.move_to_pane(ids[1], Pane::Primary);
+    assert_eq!(sides(&s)[0], "B");
+    s.close_tab(0);
+    assert!(!s.workspace.split_view);
+    assert_eq!(s.strip().len(), 3);
+    assert!(s.workspace.second_tabs.is_empty());
+}
+
+#[test]
+fn closing_a_tab_shows_the_next_one_of_the_same_pane() {
+    let (mut s, ids) = four_docs();
+    s.move_to_pane(ids[2], Pane::Secondary);
+    s.move_to_pane(ids[3], Pane::Secondary);
+    assert_eq!(sides(&s), ["A B", "C D"]);
+    s.close_tab(3);
+    assert_eq!(shown(&s), ("A".into(), "C".into(), Some("C".into())));
+    s.close_tab(0);
+    assert_eq!(shown(&s), ("B".into(), "C".into(), Some("C".into())));
+}
+
+#[test]
+fn next_tab_and_close_to_the_right_stay_in_their_pane() {
+    let (mut s, ids) = four_docs();
+    s.move_to_pane(ids[2], Pane::Secondary);
+    s.move_to_pane(ids[3], Pane::Secondary);
+    s.next_tab();
+    assert_eq!(shown(&s), ("A".into(), "C".into(), Some("C".into())));
+    s.prev_tab();
+    assert_eq!(shown(&s).1, "D");
+    s.close_tabs_to_right(0);
+    assert_eq!(sides(&s), ["A", "C D"]);
+    s.close_tabs_to_left(2);
+    assert_eq!(sides(&s), ["A", "D"]);
+}
+
+#[test]
+fn a_tab_can_be_placed_among_the_other_panes_tabs() {
+    let (mut s, ids) = four_docs();
+    s.move_to_pane(ids[2], Pane::Secondary);
+    s.move_to_pane(ids[3], Pane::Secondary);
+    s.place_tab(ids[0], Pane::Secondary, Some(ids[3]));
+    assert_eq!(sides(&s), ["B", "C A D"]);
+    s.place_tab(ids[3], Pane::Primary, Some(ids[1]));
+    assert_eq!(sides(&s), ["D B", "C A"]);
+    s.place_tab(ids[2], Pane::Secondary, None);
+    assert_eq!(sides(&s), ["D B", "A C"]);
+    // Every document kept its own text through the moves.
+    for tab in &s.workspace.tabs {
+        assert_eq!(tab.document.content(), tab.title);
+    }
+}
+
+#[test]
+fn a_blank_half_takes_the_next_tab_opened_and_leaves_nothing_behind() {
+    let (mut s, _) = four_docs();
+    s.toggle_split();
+    assert_eq!(s.strip().len(), 5);
+    s.open_view(TabKind::Pdf("/x/a.pdf".into()));
+    assert_eq!(sides(&s), ["A B C D", "a.pdf"]);
+    s.toggle_split();
+    // Beside a PDF goes the last document, not a blank tab.
+    s.toggle_split();
+    assert_eq!(shown(&s).1, "a.pdf");
+    assert_eq!(shown(&s).0, "A");
+    s.toggle_split();
+    assert_eq!(s.strip().len(), 5);
+
+    let (mut s, _) = four_docs();
+    s.toggle_split();
+    s.toggle_split();
+    assert_eq!(s.strip().len(), 4, "the unused blank tab goes away");
+    assert_eq!(shown(&s).0, "A");
+}
+
+#[test]
+fn session_brings_back_the_split() {
+    let dir = temp_test_dir("session_split");
+    let mut s = make_state("", 0, None);
+    s.settings_path = dir.join("settings.conf");
+    s.workspace.tabs = vec![Tab::new_empty(TabId(0))];
+    for name in ["a", "b", "c", "d"] {
+        let path = dir.join(format!("{name}.docx"));
+        crate::docx_parser::create_new_docx(&default_paragraphs(), &path, Default::default())
+            .unwrap();
+        s.open_file(path);
+    }
+    let ids = s.strip();
+    s.move_to_pane(ids[1], Pane::Secondary);
+    s.move_to_pane(ids[3], Pane::Secondary);
+    s.set_active_tab(0);
+    s.workspace.split_ratio = 0.3;
+    s.persist_session();
+    let restored = || {
+        let mut again = make_state("", 0, None);
+        again.settings_path = dir.join("settings.conf");
+        again.workspace.tabs = vec![Tab::new_empty(TabId(0))];
+        again.restore_session();
+        again
+    };
+    let again = restored();
+    assert_eq!(sides(&again), sides(&s));
+    assert_eq!(shown(&again), shown(&s));
+    assert_eq!(again.workspace.split_ratio, 0.3);
+    assert_eq!(again.workspace.focused_pane, Pane::Primary);
+
+    // With one side's files gone there is nothing to split.
+    s.persist_session();
+    for name in ["b", "d"] {
+        std::fs::remove_file(dir.join(format!("{name}.docx"))).unwrap();
+    }
+    let again = restored();
+    assert!(!again.workspace.split_view);
+    assert_eq!(again.strip().len(), 2);
+    std::fs::remove_dir_all(dir).unwrap();
 }

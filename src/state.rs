@@ -747,6 +747,10 @@ pub struct StripTab {
     pub modified: bool,
     /// `None` for a document.
     pub kind: Option<TabKind>,
+    /// The pane whose tabs it is among.
+    pub pane: Pane,
+    /// On top in that pane.
+    pub shown: bool,
 }
 
 /// Tab, pane, and filesystem-navigation state.
@@ -760,6 +764,9 @@ pub struct WorkspaceState {
     pub views: Vec<ViewTab>,
     /// Order of the tab bar. May miss new tabs or name closed ones: read it through `strip`.
     pub tab_order: Vec<TabId>,
+    /// The second pane's tabs; all others are the first pane's. Only `set_panes` and the functions
+    /// that split change it.
+    pub second_tabs: Vec<TabId>,
     /// The document last shown, for commands that need one while none is on screen.
     pub last_document: Option<TabId>,
     pub pending_focus_editor: Option<Pane>,

@@ -967,6 +967,7 @@ impl AppState {
                 active_tab: 0,
                 views: Vec::new(),
                 tab_order: Vec::new(),
+                second_tabs: Vec::new(),
                 last_document: None,
                 pending_focus_editor: None,
                 next_tab_id: 1,

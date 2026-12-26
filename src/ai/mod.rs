@@ -461,7 +461,13 @@ impl AiStore {
         let app = self.app.read(cx);
         app.chat_tab().is_some_and(|(id, _)| app.is_on_screen(id))
     }
-    /// Drawn at the side of the window, and so taking up width there.
+    /// How much of the window's right side the sidebar takes up.
+    pub fn docked_width(&self, cx: &App) -> f32 {
+        match self.is_docked(cx) {
+            true => self.settings.sidebar_width,
+            false => 0.0,
+        }
+    }
     pub fn is_docked(&self, cx: &App) -> bool {
         self.settings.enabled && self.visible && !self.is_in_tab(cx)
     }
