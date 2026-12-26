@@ -977,7 +977,7 @@ impl OpenTable {
                 runs.push(Run::default());
             }
             paragraphs.push(Paragraph {
-                runs,
+                runs: runs.into(),
                 table: Some(TableRow {
                     table: shell.clone(),
                     xml: xml[range].into(),
@@ -1156,7 +1156,7 @@ fn parse_document_xml(
                     b"w:p" => {
                         current_para = Some(Paragraph {
                             list: None,
-                            runs: Vec::new(),
+                            runs: Vec::new().into(),
                             heading: 0,
                             alignment: Alignment::default(),
                             ..Default::default()
@@ -1263,7 +1263,7 @@ fn parse_document_xml(
                     b"w:p" => {
                         paragraphs.push(Paragraph {
                             list: None,
-                            runs: vec![Run::default()],
+                            runs: vec![Run::default()].into(),
                             heading: 0,
                             alignment: Alignment::default(),
                             ..Default::default()
@@ -1436,7 +1436,7 @@ fn parse_document_xml(
     if paragraphs.is_empty() {
         paragraphs.push(Paragraph {
             list: None,
-            runs: vec![Run::default()],
+            runs: vec![Run::default()].into(),
             heading: 0,
             alignment: Alignment::default(),
             ..Default::default()

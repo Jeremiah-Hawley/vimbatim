@@ -812,17 +812,14 @@ impl AppState {
         let Some(tab) = self.workspace.tabs.get(self.workspace.active_tab) else {
             return (0, 0);
         };
-        let start = line_start(&tab.document.content(), tab.cursor);
-        let col = tab.document.content()[start..tab.cursor].chars().count();
-        let line_idx = tab.document.content()[..start].matches('\n').count();
-        (line_idx, col)
+        tab.document.line_col(tab.cursor)
     }
 
     /// The other pane's tab, so not via the `active_*` helpers.
-    pub fn pane_content(&self, pane: Pane) -> String {
+    pub fn pane_content(&self, pane: Pane) -> crate::document::Text {
         self.pane_tab_index(pane)
             .and_then(|i| self.workspace.tabs.get(i))
-            .map(|t| t.document.content().to_owned())
+            .map(|t| t.document.content())
             .unwrap_or_default()
     }
 
@@ -834,17 +831,14 @@ impl AppState {
         else {
             return (0, 0);
         };
-        let start = line_start(&tab.document.content(), tab.cursor);
-        let col = tab.document.content()[start..tab.cursor].chars().count();
-        let line_idx = tab.document.content()[..start].matches('\n').count();
-        (line_idx, col)
+        tab.document.line_col(tab.cursor)
     }
 
-    pub fn active_content(&self) -> String {
+    pub fn active_content(&self) -> crate::document::Text {
         self.workspace
             .tabs
             .get(self.workspace.active_tab)
-            .map(|t| t.document.content().to_owned())
+            .map(|t| t.document.content())
             .unwrap_or_default()
     }
 

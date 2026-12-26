@@ -46,15 +46,31 @@ fn change_end(old: &str, new: &str) -> Option<usize> {
     if old == new {
         return None;
     }
+    // Whole blocks first: comparing slices is many times faster than comparing bytes one by one.
+    const BLOCK: usize = 4096;
     let (a, b) = (old.as_bytes(), new.as_bytes());
-    let start = a.iter().zip(b).take_while(|(x, y)| x == y).count();
+    let blocks = a.chunks_exact(BLOCK).zip(b.chunks_exact(BLOCK));
+    let start = BLOCK * blocks.take_while(|(x, y)| x == y).count();
+    let bytes = a[start..].iter().zip(&b[start..]);
+    let start = start + bytes.take_while(|(x, y)| x == y).count();
     let (a, b) = (&a[start..], &b[start..]);
-    let same_tail = a
-        .iter()
-        .rev()
-        .zip(b.iter().rev())
-        .take_while(|(x, y)| x == y);
-    Some(new.len() - same_tail.count())
+    let blocks = a.rchunks_exact(BLOCK).zip(b.rchunks_exact(BLOCK));
+    let tail = BLOCK * blocks.take_while(|(x, y)| x == y).count();
+    let (a, b) = (&a[..a.len() - tail], &b[..b.len() - tail]);
+    let bytes = a.iter().rev().zip(b.iter().rev());
+    Some(new.len() - tail - bytes.take_while(|(x, y)| x == y).count())
+}
+
+#[cfg(test)]
+#[test]
+fn change_end_finds_the_same_place_as_comparing_every_byte() {
+    let text = "abcdefghij".repeat(1500);
+    for at in [0, 1, 4095, 4096, 4097, 9000, text.len() - 1, text.len()] {
+        let inserted = format!("{}XYZ{}", &text[..at], &text[at..]);
+        assert_eq!(change_end(&text, &inserted), Some(at + 3), "{at}");
+        assert_eq!(change_end(&inserted, &text), Some(at), "{at}");
+    }
+    assert_eq!(change_end(&text, &text), None);
 }
 
 impl AppState {
@@ -629,10 +645,10 @@ impl AppState {
 
     /// Runs `f` on a copy of the active tab's paragraphs; one undo step when it returns true.
     fn edit_paragraphs(&mut self, f: impl FnOnce(&mut [Paragraph]) -> bool) {
-        let mut paras = self.workspace.tabs[self.workspace.active_tab]
-            .document
-            .paragraphs()
-            .to_vec();
+        let Some(tab) = self.workspace.tabs.get(self.workspace.active_tab) else {
+            return;
+        };
+        let mut paras = tab.document.paragraphs().to_vec();
         if !f(&mut paras) {
             return self.info("Nothing to change");
         }
@@ -965,6 +981,10 @@ impl AppState {
             workspace: WorkspaceState {
                 tabs: vec![Tab::new_empty(TabId(0))],
                 active_tab: 0,
+                views: Vec::new(),
+                tab_order: Vec::new(),
+                second_tabs: Vec::new(),
+                last_document: None,
                 pending_focus_editor: None,
                 next_tab_id: 1,
                 closed_tabs: Vec::new(),
@@ -977,7 +997,6 @@ impl AppState {
                 split_ratio: 0.5,
                 split_dragging: false,
                 speech_tab: None,
-                pdf: None,
                 pdf_requests: 0,
             },
             ui,
@@ -1920,12 +1939,11 @@ impl AppState {
         let Some(tab) = self.workspace.tabs.get_mut(self.workspace.active_tab) else {
             return;
         };
-        let effective_op =
-            if is_uniformly_active(tab.document.paragraphs(), line_start, line_end, &op) {
-                toggled_off(&op)
-            } else {
-                op.clone()
-            };
+        let effective_op = if tab.document.is_uniformly_active(line_start, line_end, &op) {
+            toggled_off(&op)
+        } else {
+            op.clone()
+        };
         apply_formatting(
             tab.document.paragraphs_mut_slice(),
             line_start,
@@ -1971,7 +1989,7 @@ impl AppState {
                     // Toggle off only if every range already has it.
                     let effective_op = if ranges
                         .iter()
-                        .all(|&(s, e)| is_uniformly_active(tab.document.paragraphs(), s, e, &op))
+                        .all(|&(s, e)| tab.document.is_uniformly_active(s, e, &op))
                     {
                         toggled_off(&op)
                     } else {
@@ -1983,7 +2001,7 @@ impl AppState {
                     );
                     for &(start, end) in &ranges {
                         apply_formatting(
-                            tab.document.paragraphs_mut_slice(),
+                            tab.document.paragraphs_mut_same_text(),
                             start,
                             end,
                             effective_op.clone(),
@@ -1991,7 +2009,7 @@ impl AppState {
                         // Underlining a shrunk run restores body size.
                         if matches!(effective_op, FormatOp::Underline(true)) {
                             Self::unshrink_range(
-                                tab.document.paragraphs_mut_slice(),
+                                tab.document.paragraphs_mut_same_text(),
                                 start,
                                 end,
                                 small,
@@ -2454,9 +2472,9 @@ impl AppState {
             _ => (0, 1),
         };
 
-        let mut cumulative = 0usize;
+        let (paragraphs, mut cumulative) = tab.document.paragraphs_in(start, end);
         let mut uniform: Option<T> = None;
-        for para in tab.document.paragraphs() {
+        for para in paragraphs {
             for run in &para.runs {
                 let run_start = cumulative;
                 let run_end = cumulative + run.text.len();
@@ -3214,12 +3232,16 @@ impl AppState {
             return Some((text.to_string(), runs, attrs));
         }
         let mut p = [Paragraph {
-            runs,
+            runs: runs.into(),
             ..Paragraph::default()
         }];
         crate::document_ops::strip_note_refs(&mut p);
         let [Paragraph { runs, .. }] = p;
-        Some((runs.iter().map(|r| r.text.as_str()).collect(), runs, attrs))
+        Some((
+            runs.iter().map(|r| r.text.as_str()).collect(),
+            runs.to_vec(),
+            attrs,
+        ))
     }
 
     pub fn copy_selection_runs(&self) -> Option<Vec<Run>> {
@@ -3465,9 +3487,7 @@ impl AppState {
                 vec![]
             }
             AppCommand::SwitchTab(id) => {
-                if let Some(idx) = self.tab_index(id) {
-                    self.set_active_tab(idx);
-                }
+                self.switch_to(id);
                 vec![]
             }
             AppCommand::Undo => {

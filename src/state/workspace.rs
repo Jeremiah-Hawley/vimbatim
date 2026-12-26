@@ -51,6 +51,20 @@ pub(super) fn restore_expanded_dirs(tree: &mut [FileNode], dirs: &[PathBuf]) {
     }
 }
 
+/// Starts a chat's line in the session file; the others are paths.
+const CHAT_ENTRY: &str = "chat:";
+/// Starts the session file's last line when the window was split: how many of the tabs are the first
+/// pane's, which one is on top in each pane, and the first pane's share of the width.
+const SPLIT_ENTRY: &str = "split:";
+
+fn read_split(entry: &str) -> Option<(usize, usize, usize, f32)> {
+    let mut parts = entry.strip_prefix(SPLIT_ENTRY)?.split(':');
+    let mut number = || parts.next()?.parse().ok();
+    let (second, left, right) = (number()?, number()?, number()?);
+    let ratio: f32 = parts.next()?.parse().ok()?;
+    ratio.is_finite().then_some((second, left, right, ratio))
+}
+
 impl AppState {
     pub(crate) fn set_recovery_entries(&mut self, entries: Vec<RecoveryEntry>) {
         self.recovery.pending_entries = entries;
@@ -61,15 +75,403 @@ impl AppState {
         self.show_in_focused_pane(self.workspace.tabs.len() - 1);
     }
 
-    /// Panes track tabs by id, so opening must update the focused pane, not just `active_tab`.
-    pub(super) fn show_in_focused_pane(&mut self, idx: usize) {
-        self.workspace.active_tab = idx;
-        let id = self.workspace.tabs.get(idx).map(|t| t.id);
-        match self.workspace.focused_pane {
-            Pane::Primary => self.workspace.primary_tab_id = id,
-            Pane::Secondary => self.workspace.secondary_tab_id = id,
+    // ── Tabs and panes: a tab is a document in `tabs` or anything else in `views` ──
+
+    /// Every tab, in the order shown. Positions in it are what the tab bar's functions take.
+    pub fn strip(&self) -> Vec<TabId> {
+        let docs = self.workspace.tabs.iter().map(|t| t.id);
+        let open: Vec<TabId> = docs
+            .chain(self.workspace.views.iter().map(|v| v.id))
+            .collect();
+        let mut strip = self.workspace.tab_order.clone();
+        strip.retain(|id| open.contains(id));
+        for id in open {
+            if !strip.contains(&id) {
+                strip.push(id);
+            }
         }
-        self.workspace.pending_focus_editor = Some(self.workspace.focused_pane);
+        // The first pane's tabs, then the second's.
+        strip.sort_by_key(|&id| self.pane_of(id) == Pane::Secondary);
+        strip
+    }
+
+    /// The pane whose tabs this one is among.
+    pub fn pane_of(&self, id: TabId) -> Pane {
+        match self.workspace.split_view && self.workspace.second_tabs.contains(&id) {
+            true => Pane::Secondary,
+            false => Pane::Primary,
+        }
+    }
+
+    pub fn pane_tabs(&self, pane: Pane) -> Vec<TabId> {
+        let mut tabs = self.strip();
+        tabs.retain(|&id| self.pane_of(id) == pane);
+        tabs
+    }
+
+    pub fn strip_tabs(&self) -> Vec<StripTab> {
+        let tab = |id| match self.view_kind(id) {
+            Some(kind) => StripTab {
+                id,
+                title: match kind {
+                    TabKind::Pdf(path) => {
+                        let name = path.file_name().unwrap_or_default();
+                        name.to_string_lossy().into_owned()
+                    }
+                    TabKind::Chat(_) => "AI chat".into(),
+                },
+                modified: false,
+                kind: Some(kind.clone()),
+                pane: self.pane_of(id),
+                shown: self.is_on_screen(id),
+            },
+            None => {
+                let doc = self.workspace.tabs.iter().find(|t| t.id == id);
+                StripTab {
+                    id,
+                    title: doc.map(|t| t.title.clone()).unwrap_or_default(),
+                    modified: doc.is_some_and(|t| t.document.is_modified),
+                    kind: None,
+                    pane: self.pane_of(id),
+                    shown: self.is_on_screen(id),
+                }
+            }
+        };
+        self.strip().into_iter().map(tab).collect()
+    }
+
+    /// `None` for a document.
+    pub fn view_kind(&self, id: TabId) -> Option<&TabKind> {
+        let view = self.workspace.views.iter().find(|v| v.id == id);
+        view.map(|v| &v.kind)
+    }
+
+    /// The tab a pane shows, of any kind.
+    pub fn pane_tab_id(&self, pane: Pane) -> Option<TabId> {
+        let w = &self.workspace;
+        match pane {
+            Pane::Primary => match w.primary_tab_id {
+                Some(id) if self.view_kind(id).is_some() => Some(id),
+                Some(id) if w.focused_pane == Pane::Secondary => {
+                    self.tab_index(id).is_some().then_some(id)
+                }
+                _ => w.tabs.get(w.active_tab).map(|t| t.id),
+            },
+            Pane::Secondary => w.secondary_tab_id.filter(|&id| {
+                w.split_view && (self.view_kind(id).is_some() || self.tab_index(id).is_some())
+            }),
+        }
+    }
+
+    pub fn is_on_screen(&self, id: TabId) -> bool {
+        [Pane::Primary, Pane::Secondary]
+            .iter()
+            .any(|&p| self.pane_tab_id(p) == Some(id))
+    }
+
+    fn panes(&self) -> (Option<TabId>, Option<TabId>) {
+        (
+            self.pane_tab_id(Pane::Primary),
+            self.pane_tab_id(Pane::Secondary),
+        )
+    }
+
+    /// Position in the strip of the focused pane's tab.
+    pub fn focused_position(&self) -> usize {
+        let id = self.pane_tab_id(self.workspace.focused_pane);
+        let strip = self.strip();
+        strip.iter().position(|&t| Some(t) == id).unwrap_or(0)
+    }
+
+    /// The one place that decides what is on screen, and with it which document commands act on.
+    fn set_panes(&mut self, primary: Option<TabId>, secondary: Option<TabId>, focus: Pane) {
+        let focus = match secondary {
+            Some(_) => focus,
+            None => Pane::Primary,
+        };
+        let (first, second) = match focus {
+            Pane::Primary => (primary, secondary),
+            Pane::Secondary => (secondary, primary),
+        };
+        let doc = |id: Option<TabId>| id.and_then(|id| self.tab_index(id));
+        let active = doc(first).or(doc(second));
+        self.workspace.active_tab = active.unwrap_or(NO_DOCUMENT);
+        if let Some(i) = active {
+            self.workspace.last_document = Some(self.workspace.tabs[i].id);
+        }
+        // A tab shown in a pane is one of its tabs.
+        let second = &mut self.workspace.second_tabs;
+        match secondary {
+            Some(id) if !second.contains(&id) => second.push(id),
+            Some(_) => {}
+            None => second.clear(),
+        }
+        second.retain(|&id| Some(id) != primary);
+        self.workspace.primary_tab_id = primary;
+        self.workspace.secondary_tab_id = secondary;
+        self.workspace.split_view = secondary.is_some();
+        self.workspace.focused_pane = focus;
+    }
+
+    /// Shows a tab in the focused pane, given what the panes showed.
+    fn show_over(&mut self, panes: (Option<TabId>, Option<TabId>), id: TabId) {
+        // Reading mode only shows documents.
+        if self.ui.read_mode && self.view_kind(id).is_some() {
+            self.ui.read_mode = false;
+            self.ui.sidebar_visible = self.ui.sidebar_before_read_mode;
+        }
+        match self.workspace.focused_pane {
+            Pane::Primary => self.set_panes(Some(id), panes.1, Pane::Primary),
+            Pane::Secondary => self.set_panes(panes.0, Some(id), Pane::Secondary),
+        }
+        self.focus_editor();
+    }
+
+    /// Shows a document, by index in `tabs`, in the focused pane.
+    pub(super) fn show_in_focused_pane(&mut self, idx: usize) {
+        if let Some(id) = self.workspace.tabs.get(idx).map(|t| t.id) {
+            self.show_over(self.panes(), id);
+        }
+    }
+
+    /// Shows a tab in the pane it belongs to, and focuses that pane.
+    pub fn switch_to(&mut self, id: TabId) {
+        if !self.strip().contains(&id) {
+            return;
+        }
+        let panes = self.panes();
+        self.workspace.focused_pane = self.pane_of(id);
+        self.show_over(panes, id);
+        self.persist_session();
+    }
+
+    /// For a tab that is already open but was asked for again. In a pane showing an untouched blank
+    /// tab, as after a split, it was wanted there.
+    fn bring(&mut self, id: TabId) {
+        let pane = self.workspace.focused_pane;
+        let blank = self.pane_tab_id(pane).filter(|&b| self.is_blank(b));
+        match blank.is_some() && self.workspace.split_view {
+            true => self.move_to_pane(id, pane),
+            false => self.switch_to(id),
+        }
+    }
+
+    fn is_blank(&self, id: TabId) -> bool {
+        self.tab_index(id)
+            .is_some_and(|i| self.workspace.tabs[i].is_blank_new_tab())
+    }
+
+    /// Swaps a document for another in the same place.
+    fn replace_tab(&mut self, idx: usize, tab: Tab) {
+        let old = self.workspace.tabs[idx].id;
+        let mut order = self.strip();
+        for id in order.iter_mut().filter(|id| **id == old) {
+            *id = tab.id;
+        }
+        self.workspace.tab_order = order;
+        self.workspace.tabs[idx] = tab;
+    }
+
+    /// Opens a tab that isn't a document, or switches to it if it is open already.
+    pub fn open_view(&mut self, kind: TabKind) -> TabId {
+        if let Some(id) = self
+            .workspace
+            .views
+            .iter()
+            .find(|v| v.kind == kind)
+            .map(|v| v.id)
+        {
+            self.bring(id);
+            return id;
+        }
+        let id = TabId(self.workspace.next_tab_id);
+        self.workspace.next_tab_id += 1;
+        let panes = self.panes();
+        let mut order = self.strip();
+        // Like a document, it takes the place of an untouched blank tab.
+        let blank = self
+            .pane_tab_index(self.workspace.focused_pane)
+            .filter(|&i| self.workspace.tabs[i].is_blank_new_tab());
+        match blank {
+            Some(i) => {
+                let old = self.workspace.tabs.remove(i).id;
+                for slot in order.iter_mut().filter(|slot| **slot == old) {
+                    *slot = id;
+                }
+            }
+            None => order.push(id),
+        }
+        self.workspace.tab_order = order;
+        self.workspace.views.push(ViewTab { id, kind });
+        self.show_over(panes, id);
+        self.persist_session();
+        id
+    }
+
+    /// Splits, with a tab on one side and the others on the other side.
+    fn split_with(&mut self, id: TabId, side: Pane) {
+        let shown = self.pane_tab_id(Pane::Primary);
+        // It can't be beside itself: then the last document, else any other tab, else a new one.
+        let beside = shown.filter(|&t| t != id).or_else(|| {
+            let last = self.workspace.last_document;
+            last.filter(|&d| d != id && self.tab_index(d).is_some())
+                .or(self.strip().into_iter().find(|&t| t != id))
+        });
+        let beside = beside.unwrap_or_else(|| self.push_empty_tab());
+        match side {
+            Pane::Secondary => self.set_panes(Some(beside), Some(id), side),
+            Pane::Primary => {
+                self.workspace.second_tabs = self.strip();
+                self.set_panes(Some(id), Some(beside), side);
+            }
+        }
+        self.focus_editor();
+        self.persist_session();
+    }
+
+    /// Moves a tab to a pane and shows it there, splitting if need be. A pane left without tabs
+    /// closes.
+    pub fn move_to_pane(&mut self, id: TabId, pane: Pane) {
+        let from = self.pane_of(id);
+        if !self.strip().contains(&id) {
+            return;
+        }
+        if !self.workspace.split_view {
+            return self.split_with(id, pane);
+        }
+        if from == pane {
+            return self.switch_to(id);
+        }
+        // An untouched blank tab only held the place.
+        let blank = self.pane_tab_id(pane).filter(|&b| self.is_blank(b));
+        let stays = self.after_leaving(id);
+        if let Some(i) = blank.and_then(|b| self.tab_index(b)) {
+            self.workspace.tabs.remove(i);
+        }
+        match (stays, pane) {
+            (None, _) => self.set_panes(Some(id), None, Pane::Primary),
+            (stays, Pane::Primary) => self.set_panes(Some(id), stays, pane),
+            (stays, Pane::Secondary) => self.set_panes(stays, Some(id), pane),
+        }
+        self.focus_editor();
+        self.persist_session();
+    }
+
+    /// What its pane shows once this tab is gone: the same as now, or the next tab if this one is on
+    /// top. `None` if it is the pane's only tab.
+    fn after_leaving(&self, id: TabId) -> Option<TabId> {
+        let pane = self.pane_of(id);
+        let mut tabs = self.pane_tabs(pane);
+        let at = tabs.iter().position(|&t| t == id)?;
+        tabs.remove(at);
+        let shown = self.pane_tab_id(pane).filter(|&t| t != id);
+        shown.or(tabs.get(at).or(tabs.last()).copied())
+    }
+
+    pub fn move_to_other_pane(&mut self, id: TabId) {
+        let other = match (self.workspace.split_view, self.pane_of(id)) {
+            (true, Pane::Secondary) => Pane::Primary,
+            _ => Pane::Secondary,
+        };
+        self.move_to_pane(id, other);
+    }
+
+    /// Focuses a pane so that the next file opened goes there, splitting if need be.
+    pub fn make_room(&mut self, pane: Pane) {
+        if self.workspace.split_view {
+            self.focus_pane(pane);
+        } else {
+            let blank = self.push_empty_tab();
+            self.split_with(blank, pane);
+        }
+    }
+
+    /// Drops a dragged tab among a pane's tabs: before another one, or at the end.
+    pub fn place_tab(&mut self, id: TabId, pane: Pane, before: Option<TabId>) {
+        if before == Some(id) || !self.strip().contains(&id) {
+            return;
+        }
+        if self.pane_of(id) != pane {
+            self.move_to_pane(id, pane);
+        }
+        let strip = self.strip();
+        let position = |id: TabId| strip.iter().position(|&t| t == id);
+        let end = position(*self.pane_tabs(self.pane_of(id)).last().unwrap_or(&id));
+        let to = before.and_then(position).or(end.map(|i| i + 1));
+        if let (Some(from), Some(to)) = (position(id), to) {
+            self.move_tab(from, to);
+        }
+        self.persist_session();
+    }
+
+    /// With no document on screen, puts the last one beside the focused tab.
+    fn show_a_document(&mut self) {
+        if self.workspace.tabs.get(self.workspace.active_tab).is_some() {
+            return;
+        }
+        let focus = self.workspace.focused_pane;
+        let Some(view) = self.pane_tab_id(focus) else {
+            return;
+        };
+        if !self.workspace.split_view {
+            return self.split_with(view, Pane::Secondary);
+        }
+        let last = self.workspace.last_document;
+        let last = last.filter(|&d| self.tab_index(d).is_some());
+        let doc = last.or(self.workspace.tabs.last().map(|t| t.id));
+        let doc = Some(doc.unwrap_or_else(|| self.push_empty_tab()));
+        match focus {
+            Pane::Primary => self.set_panes(Some(view), doc, focus),
+            Pane::Secondary => self.set_panes(doc, Some(view), focus),
+        }
+    }
+
+    /// Focuses the document on screen, if there is one.
+    pub fn focus_document(&mut self) {
+        let shown = [self.workspace.focused_pane, Pane::Primary, Pane::Secondary];
+        if let Some(pane) = shown
+            .into_iter()
+            .find(|&p| self.pane_tab_index(p).is_some())
+        {
+            self.focus_pane(pane);
+        }
+    }
+
+    /// The open chat's conversation changed.
+    /// ponytail: one chat, so one chat tab; give this the old id once there can be several.
+    pub fn set_chat_id(&mut self, new: &str) -> bool {
+        let chats = self
+            .workspace
+            .views
+            .iter_mut()
+            .filter_map(|v| match &mut v.kind {
+                TabKind::Chat(id) if id != new => Some(id),
+                _ => None,
+            });
+        let changed = chats.map(|id| *id = new.to_string()).count() > 0;
+        if changed {
+            self.persist_session();
+        }
+        changed
+    }
+
+    /// Takes the chat out of its tab, for the sidebar to show. `false` if it wasn't in one.
+    pub fn close_chat_tab(&mut self) -> bool {
+        let Some((id, _)) = self.chat_tab() else {
+            return false;
+        };
+        if self.strip().len() == 1 {
+            self.push_empty_tab();
+        }
+        self.close_tab_id(id);
+        true
+    }
+
+    pub fn chat_tab(&self) -> Option<(TabId, &str)> {
+        self.workspace.views.iter().find_map(|v| match &v.kind {
+            TabKind::Chat(id) => Some((v.id, id.as_str())),
+            _ => None,
+        })
     }
 
     /// The speech doc: the marked tab if open, else the newest tab titled "speech".
@@ -103,10 +505,7 @@ impl AppState {
         if sp == active {
             return self.info("The speech doc is already the active tab");
         }
-        self.workspace.primary_tab_id = Some(active);
-        self.workspace.secondary_tab_id = Some(sp);
-        self.workspace.pdf = None;
-        self.workspace.split_view = true;
+        self.set_panes(Some(active), Some(sp), Pane::Primary);
     }
 
     /// Toggles the active tab as the marked speech doc.
@@ -421,10 +820,15 @@ impl AppState {
 
     /// Enters or leaves reading mode, resetting transient editor UI on entry.
     pub fn toggle_read_mode(&mut self) {
+        let active = self.workspace.tabs.get(self.workspace.active_tab);
+        let active = active.map(|t| t.id);
+        if active.is_none() && !self.ui.read_mode {
+            return self.info("Reading mode needs a document");
+        }
         self.ui.read_mode = !self.ui.read_mode;
         if self.ui.read_mode {
             self.ui.sidebar_before_read_mode = self.ui.sidebar_visible;
-            self.close_split();
+            self.set_panes(active, None, Pane::Primary);
             self.ui.sidebar_visible = false;
             self.ui.read_page = None;
             self.ui.find_bar = None;
@@ -468,7 +872,28 @@ impl AppState {
     }
 
     pub fn end_split_drag(&mut self) -> bool {
-        std::mem::take(&mut self.workspace.split_dragging)
+        let dragged = std::mem::take(&mut self.workspace.split_dragging);
+        if dragged {
+            self.persist_session();
+        }
+        dragged
+    }
+
+    pub fn even_split(&mut self) {
+        self.workspace.split_ratio = 0.5;
+        self.persist_session();
+    }
+
+    /// Where the panes start in the window: after the sidebar, when one is showing.
+    pub fn panes_left(&self) -> f32 {
+        let timer = self.preferences.timer_panel_enabled && self.sidebar_mode == SidebarMode::Timer;
+        if self.ui.timer.visible || (timer && self.ui.sidebar_visible) {
+            self.sidebar_width.max(280.0)
+        } else if self.ui.sidebar_visible {
+            self.sidebar_width
+        } else {
+            0.0
+        }
     }
 
     pub fn update_split_drag(&mut self, ratio: f32) -> bool {
@@ -480,107 +905,73 @@ impl AppState {
         true
     }
 
+    /// The document a pane shows, as an index in `tabs`; `None` when it shows something else.
     pub fn pane_tab_index(&self, pane: Pane) -> Option<usize> {
-        match pane {
-            // With the secondary focused, `active_tab` is its document, so the primary uses its
-            // stored id.
-            Pane::Primary => {
-                if self.workspace.focused_pane == Pane::Primary
-                    || self.workspace.primary_tab_id.is_none()
-                {
-                    (self.workspace.active_tab < self.workspace.tabs.len())
-                        .then_some(self.workspace.active_tab)
-                } else {
-                    let id = self.workspace.primary_tab_id?;
-                    self.workspace.tabs.iter().position(|t| t.id == id)
-                }
-            }
-            Pane::Secondary => {
-                if self.ui.read_mode {
-                    return self.pane_tab_index(Pane::Primary);
-                }
-                if !self.workspace.split_view {
-                    return None;
-                }
-                let id = self.workspace.secondary_tab_id?;
-                self.workspace.tabs.iter().position(|t| t.id == id)
-            }
-        }
+        // Reading mode shows the first pane's document as two pages.
+        let pane = match self.ui.read_mode {
+            true => Pane::Primary,
+            false => pane,
+        };
+        self.pane_tab_id(pane).and_then(|id| self.tab_index(id))
     }
 
-    /// Keeps `active_tab` = focused pane's tab, so other code needn't know about panes.
     pub fn focus_pane(&mut self, pane: Pane) {
-        if self.ui.read_mode && pane == Pane::Secondary {
+        let (primary, secondary) = self.panes();
+        if pane == Pane::Secondary && (self.ui.read_mode || secondary.is_none()) {
             return;
         }
-        match pane {
-            Pane::Secondary => {
-                let Some(idx) = self.pane_tab_index(Pane::Secondary) else {
-                    return;
-                };
-                // Remember what the primary pane was on before `active_tab`
-                // moves off it, so focusing back lands on the same document.
-                if self.workspace.focused_pane == Pane::Primary {
-                    self.workspace.primary_tab_id = self
-                        .workspace
-                        .tabs
-                        .get(self.workspace.active_tab)
-                        .map(|t| t.id);
-                }
-                self.workspace.active_tab = idx;
-            }
-            Pane::Primary => {
-                if let Some(idx) = self.pane_tab_index(Pane::Primary) {
-                    self.workspace.active_tab = idx;
-                }
-            }
-        }
-        self.workspace.focused_pane = pane;
-        self.workspace.pending_focus_editor = Some(pane);
+        self.set_panes(primary, secondary, pane);
+        self.focus_editor();
     }
 
-    /// Idempotent.
+    /// Splits with a new blank tab. Already split, it only focuses the second pane.
     pub fn open_split(&mut self) {
-        if self.workspace.split_view {
-            self.focus_pane(Pane::Secondary);
-            return;
-        }
-        self.workspace.pdf = None;
-        let id = self.push_empty_tab();
-        self.workspace.secondary_tab_id = Some(id);
-        self.workspace.split_view = true;
-        self.focus_pane(Pane::Secondary);
+        self.make_room(Pane::Secondary);
     }
 
-    /// The secondary's tab stays open.
+    /// The Split button. A PDF or a chat goes beside the last document; beside a document goes a
+    /// blank tab.
+    pub fn toggle_split(&mut self) {
+        let shown = self.pane_tab_id(Pane::Primary);
+        match shown.filter(|&id| self.view_kind(id).is_some()) {
+            _ if self.workspace.split_view => self.close_split(),
+            Some(view) => self.split_with(view, Pane::Secondary),
+            None => self.open_split(),
+        }
+    }
+
+    /// Puts all tabs back in one pane. The focused tab stays on screen, unless it is an untouched
+    /// blank one: those go away.
     pub fn close_split(&mut self) {
-        if !self.workspace.split_view {
+        let (Some(primary), Some(secondary)) = self.panes() else {
             return;
+        };
+        let (keep, other) = match self.workspace.focused_pane {
+            Pane::Primary => (primary, secondary),
+            Pane::Secondary => (secondary, primary),
+        };
+        let (keep, other) = match self.is_blank(keep) {
+            true => (other, keep),
+            false => (keep, other),
+        };
+        let blank = self.tab_index(other).filter(|_| self.is_blank(other));
+        if let Some(i) = blank {
+            self.workspace.tabs.remove(i);
         }
-        self.workspace.split_view = false;
-        self.workspace.secondary_tab_id = None;
-        self.workspace.focused_pane = Pane::Primary;
-        self.workspace.pending_focus_editor = Some(Pane::Primary);
+        self.set_panes(Some(keep), None, Pane::Primary);
+        self.focus_editor();
+        self.persist_session();
     }
 
-    /// Shows a PDF in the side pane, in place of the split (whose tab stays open).
+    /// Opens a PDF in a tab of its own.
     pub fn open_pdf(&mut self, path: PathBuf) {
-        if self.ui.read_mode {
-            self.toggle_read_mode();
-        }
-        self.close_split();
-        self.workspace.pdf = Some(path);
         self.workspace.pdf_requests += 1;
-        self.focus_editor();
-    }
-
-    pub fn close_pdf(&mut self) {
-        self.workspace.pdf = None;
-        self.focus_editor();
+        self.open_view(TabKind::Pdf(path));
     }
 
     /// Puts text selected in the PDF at the document's cursor. `runs` has its marks, or is empty.
     pub fn insert_from_pdf(&mut self, text: &str, runs: &[crate::document::Run]) {
+        self.show_a_document();
         if runs.is_empty() {
             self.paste_text(text);
         } else {
@@ -593,9 +984,10 @@ impl AppState {
         if let Some(tab) = self.workspace.tabs.get_mut(self.workspace.active_tab) {
             tab.pending_reveal_cursor = true;
         }
-        self.focus_editor();
+        self.focus_document();
     }
 
+    /// Gives the keyboard to the focused pane.
     pub fn focus_editor(&mut self) {
         self.workspace.pending_focus_editor = Some(self.workspace.focused_pane);
     }
@@ -616,14 +1008,10 @@ impl AppState {
 
     /// Opens `path` without leaving the tab the user is working in.
     pub fn open_file_in_background(&mut self, path: PathBuf) {
-        let prev = self
-            .workspace
-            .tabs
-            .get(self.workspace.active_tab)
-            .map(|t| t.id);
+        let prev = self.pane_tab_id(self.workspace.focused_pane);
         self.open_file(path);
-        if let Some(i) = prev.and_then(|id| self.tab_index(id)) {
-            self.show_in_focused_pane(i);
+        if let Some(id) = prev {
+            self.switch_to(id);
         }
     }
 
@@ -648,21 +1036,10 @@ impl AppState {
             self.apply_effect(crate::app::command::AppEffect::ShowError(message));
             return;
         }
-        if let Some(idx) = self
-            .workspace
-            .tabs
-            .iter()
-            .position(|t| t.file_path.as_deref() == Some(&path))
-        {
-            // Already open in the *other* pane: focus that pane rather than
-            // pulling the same document into this one (split-view decision 1).
-            if self.workspace.split_view && self.pane_tab_index(Pane::Secondary) == Some(idx) {
-                self.focus_pane(Pane::Secondary);
-            } else if self.workspace.split_view && self.pane_tab_index(Pane::Primary) == Some(idx) {
-                self.focus_pane(Pane::Primary);
-            } else {
-                self.show_in_focused_pane(idx);
-            }
+        let open = self.workspace.tabs.iter();
+        let mut open = open.filter(|t| t.file_path.as_deref() == Some(&path));
+        if let Some(id) = open.next().map(|t| t.id) {
+            self.bring(id);
             return;
         }
         let load_error = result.as_ref().err().cloned();
@@ -689,7 +1066,7 @@ impl AppState {
             });
         match reuse {
             Some(idx) => {
-                self.workspace.tabs[idx] = tab;
+                self.replace_tab(idx, tab);
                 self.show_in_focused_pane(idx);
             }
             None => {
@@ -977,27 +1354,38 @@ impl AppState {
         self.settings_path.with_file_name("session.txt")
     }
 
-    /// Records the open tabs that have a file, and which one is active.
+    /// Records the open tabs that can be opened again, and which one is active.
     pub fn persist_session(&self) {
-        let active_id = self
-            .workspace
-            .tabs
-            .get(self.workspace.active_tab)
-            .map(|t| t.id);
-        let with_path: Vec<_> = self
-            .workspace
-            .tabs
-            .iter()
-            .filter(|t| t.file_path.is_some())
-            .collect();
-        let active = with_path
-            .iter()
-            .position(|t| Some(t.id) == active_id)
-            .unwrap_or(0);
-        let paths: Vec<PathBuf> = with_path
-            .iter()
-            .filter_map(|t| t.file_path.clone())
-            .collect();
+        let entry = |id: &TabId| {
+            let entry = match self.view_kind(*id) {
+                Some(TabKind::Pdf(path)) => path.clone(),
+                Some(TabKind::Chat(chat)) => PathBuf::from(format!("{CHAT_ENTRY}{chat}")),
+                None => {
+                    let tab = &self.workspace.tabs[self.tab_index(*id)?];
+                    tab.file_path.clone()?
+                }
+            };
+            Some((*id, entry))
+        };
+        let entries: Vec<_> = self.strip().iter().filter_map(entry).collect();
+        let focused = self.pane_tab_id(self.workspace.focused_pane);
+        let active = entries.iter().position(|(id, _)| Some(*id) == focused);
+        let active = active.unwrap_or(0);
+        // A tab on top that has no file is skipped: then the pane's first one stands in.
+        let second = entries.iter().map(|(id, _)| self.pane_of(*id));
+        let second = second.take_while(|&p| p == Pane::Primary).count();
+        let split = (0 < second && second < entries.len()).then(|| {
+            let at = |pane, first| {
+                let shown = self.pane_tab_id(pane);
+                let at = entries.iter().position(|(id, _)| Some(*id) == shown);
+                at.unwrap_or(first)
+            };
+            let (left, right) = (at(Pane::Primary, 0), at(Pane::Secondary, second));
+            let ratio = self.workspace.split_ratio;
+            PathBuf::from(format!("{SPLIT_ENTRY}{second}:{left}:{right}:{ratio}"))
+        });
+        let paths = entries.into_iter().map(|(_, path)| path);
+        let paths: Vec<PathBuf> = paths.chain(split).collect();
         // ponytail: best-effort; a failed write just means no session next launch.
         let _ = std::fs::write(
             self.session_path(),
@@ -1010,18 +1398,62 @@ impl AppState {
         let Ok(text) = std::fs::read_to_string(self.session_path()) else {
             return;
         };
-        let (paths, active) = crate::file_safety::read_session(&text);
-        let (existing, missing): (Vec<_>, Vec<_>) = paths.iter().partition(|p| p.exists());
-        for p in &existing {
-            self.open_file((*p).clone());
+        let (mut paths, active) = crate::file_safety::read_session(&text);
+        let split = paths.last().and_then(|p| read_split(p.to_str()?));
+        if split.is_some() {
+            paths.pop();
         }
-        if let Some(p) = paths.get(active).filter(|p| p.exists()) {
-            self.open_file(p.clone()); // already open: just switches to it
+        fn chat(p: &Path) -> Option<&str> {
+            p.to_str()?.strip_prefix(CHAT_ENTRY)
         }
-        if !missing.is_empty() {
+        let mut missing = 0;
+        let mut opened: Vec<Option<TabId>> = Vec::new();
+        // The window waits for these, so read them all at once.
+        let files: Vec<_> = std::thread::scope(|scope| {
+            let read = |p: &PathBuf| p.exists().then(|| DocumentStore.load_document(p));
+            let reading: Vec<_> = paths.iter().map(|p| scope.spawn(move || read(p))).collect();
+            let done = reading.into_iter().map(|file| file.join());
+            done.map(|file| file.ok().flatten()).collect()
+        });
+        for (p, file) in paths.iter().zip(files) {
+            match (chat(p), file) {
+                (Some(id), _) => drop(self.open_view(TabKind::Chat(id.into()))),
+                (None, Some(loaded)) => self.complete_open_file(p.clone(), loaded),
+                (None, None) => {
+                    missing += 1;
+                    opened.push(None);
+                    continue;
+                }
+            }
+            opened.push(self.pane_tab_id(Pane::Primary));
+        }
+        if let Some(id) = opened.get(active).copied().flatten() {
+            self.switch_to(id);
+        }
+        if let Some((second, left, right, ratio)) = split.filter(|s| s.0 < opened.len()) {
+            let top = |at: usize, all: &[Option<TabId>]| {
+                let top = opened.get(at).copied().flatten();
+                top.or(all.iter().copied().flatten().next())
+            };
+            let (first, rest) = opened.split_at(second);
+            let tops = top(left, first).zip(top(right, rest));
+            // The same tab twice means a file that didn't open.
+            if let Some((left, right)) = tops.filter(|(left, right)| left != right) {
+                self.workspace.second_tabs = rest.iter().copied().flatten().collect();
+                let focus = match active < second {
+                    true => Pane::Primary,
+                    false => Pane::Secondary,
+                };
+                self.set_panes(Some(left), Some(right), focus);
+                self.workspace.split_ratio = clamp_split_ratio(ratio);
+            }
+        }
+        if !paths.is_empty() {
+            self.persist_session();
+        }
+        if missing > 0 {
             self.info(format!(
-                "{} file(s) from your last session no longer exist",
-                missing.len()
+                "{missing} file(s) from your last session no longer exist"
             ));
         }
     }
@@ -1049,7 +1481,8 @@ impl AppState {
                 runs: vec![crate::document::Run {
                     text: l.clone(),
                     ..Default::default()
-                }],
+                }]
+                .into(),
                 ..Default::default()
             })
             .collect();
@@ -1062,13 +1495,47 @@ impl AppState {
         self.show_in_focused_pane(idx);
     }
 
-    pub fn close_tab(&mut self, idx: usize) {
-        if self.workspace.tabs.len() <= 1 {
-            return; // always keep at least one tab
-        }
-        if idx >= self.workspace.tabs.len() {
+    /// By position in the strip. The last tab stays open.
+    pub fn close_tab(&mut self, position: usize) {
+        let strip = self.strip();
+        if strip.len() <= 1 || position >= strip.len() {
             return;
         }
+        let id = strip[position];
+        let pane = self.pane_of(id);
+        let stays = self.after_leaving(id);
+        let (primary, secondary) = self.panes();
+        match self.tab_index(id) {
+            Some(idx) => self.drop_document(idx),
+            None => {
+                self.workspace.views.retain(|v| {
+                    if let (true, TabKind::Pdf(path)) = (v.id == id, &v.kind) {
+                        self.workspace.closed_tabs.push(path.clone());
+                    }
+                    v.id != id
+                });
+            }
+        }
+        let focus = self.workspace.focused_pane;
+        match (stays, pane) {
+            (Some(_), Pane::Primary) => self.set_panes(stays, secondary, focus),
+            (Some(_), Pane::Secondary) => self.set_panes(primary, stays, focus),
+            // That was the pane's last tab, so the pane closes.
+            (None, Pane::Primary) => self.set_panes(secondary, None, focus),
+            (None, Pane::Secondary) => self.set_panes(primary, None, focus),
+        }
+        self.focus_editor();
+        self.persist_session();
+    }
+
+    fn close_tab_id(&mut self, id: TabId) {
+        if let Some(position) = self.strip().iter().position(|&t| t == id) {
+            self.close_tab(position);
+        }
+    }
+
+    /// Takes a closed document off the list. `close_tab` sorts out the panes.
+    fn drop_document(&mut self, idx: usize) {
         // A deliberately closed tab has no unsaved work worth recovering.
         let closed_id = self.workspace.tabs.get(idx).map(|t| t.id);
         if let Some(id) = closed_id {
@@ -1100,24 +1567,6 @@ impl AppState {
             }
         }
         self.workspace.tabs.remove(idx);
-
-        // Collapse the split if its tab closed or only one tab remains.
-        if self.workspace.split_view
-            && (closed_id == self.workspace.secondary_tab_id || self.workspace.tabs.len() < 2)
-        {
-            self.close_split();
-        }
-        // If a tab to the left of the active one was removed, shift active_tab left.
-        if idx < self.workspace.active_tab {
-            self.workspace.active_tab -= 1;
-        }
-        // clamp active tab to valid range
-        if self.workspace.active_tab >= self.workspace.tabs.len() {
-            self.workspace.active_tab = self.workspace.tabs.len() - 1;
-        }
-        // Reclaim editor focus.
-        self.workspace.pending_focus_editor = Some(self.workspace.focused_pane);
-        self.persist_session();
     }
 
     /// Reopens the most recently closed file.
@@ -1127,40 +1576,32 @@ impl AppState {
         }
     }
 
-    /// Asks first if dirty.
-    pub fn request_close_tab(&mut self, idx: usize) {
-        if self
-            .workspace
-            .tabs
-            .get(idx)
-            .map(|t| t.document.is_modified)
-            .unwrap_or(false)
-        {
-            self.ui.pending_close = self
-                .workspace
-                .tabs
-                .get(idx)
-                .map(|tab| PendingClose::Tab(tab.id));
-        } else {
-            self.close_tab(idx);
+    fn is_dirty(&self, id: TabId) -> bool {
+        self.tab_index(id)
+            .is_some_and(|i| self.workspace.tabs[i].document.is_modified)
+    }
+
+    /// By position in the strip. Asks first if dirty.
+    pub fn request_close_tab(&mut self, position: usize) {
+        match self.strip().get(position) {
+            Some(&id) if self.is_dirty(id) => {
+                self.ui.pending_close = Some(PendingClose::Tab(id));
+            }
+            _ => self.close_tab(position),
         }
     }
 
     /// Closes the clean tabs right away, then asks about each unsaved one in turn.
     fn close_tab_range(&mut self, range: std::ops::Range<usize>) {
-        let Some(tabs) = self.workspace.tabs.get(range) else {
+        let strip = self.strip();
+        let Some(ids) = strip.get(range) else {
             return;
         };
-        let ids: Vec<TabId> = tabs.iter().map(|t| t.id).collect();
         self.ui.close_queue.clear();
-        for id in ids {
-            let Some(idx) = self.workspace.tabs.iter().position(|t| t.id == id) else {
-                continue;
-            };
-            if self.workspace.tabs[idx].document.is_modified {
-                self.ui.close_queue.push(id);
-            } else {
-                self.close_tab(idx);
+        for &id in ids {
+            match self.is_dirty(id) {
+                true => self.ui.close_queue.push(id),
+                false => self.close_tab_id(id),
             }
         }
         self.ask_next_close();
@@ -1176,12 +1617,27 @@ impl AppState {
         }
     }
 
+    /// Of the same pane.
     pub fn close_tabs_to_right(&mut self, idx: usize) {
-        self.close_tab_range(idx + 1..self.workspace.tabs.len());
+        let first = self.pane_range(idx);
+        self.close_tab_range(idx + 1..first.end.max(idx + 1));
     }
 
+    /// Of the same pane.
     pub fn close_tabs_to_left(&mut self, idx: usize) {
-        self.close_tab_range(0..idx.min(self.workspace.tabs.len()));
+        let first = self.pane_range(idx);
+        self.close_tab_range(first.start.min(idx)..idx);
+    }
+
+    /// The positions of the tabs in the same pane as the one at `position`.
+    fn pane_range(&self, position: usize) -> std::ops::Range<usize> {
+        let strip = self.strip();
+        let first = self.pane_tabs(Pane::Primary).len();
+        match strip.get(position).map(|&id| self.pane_of(id)) {
+            Some(Pane::Primary) => 0..first,
+            Some(Pane::Secondary) => first..strip.len(),
+            None => position..position,
+        }
     }
 
     /// Clean: `pending_close` returns to `None` and the caller quits.
@@ -1208,7 +1664,7 @@ impl AppState {
                     .map(|t| !t.document.is_modified)
                     .unwrap_or(true);
                 if persisted {
-                    self.close_tab(idx);
+                    self.close_tab_id(id);
                     self.ask_next_close();
                 } else {
                     // This tab needs attention before any more questions.
@@ -1229,9 +1685,7 @@ impl AppState {
     pub fn confirm_close_discard(&mut self) {
         match self.ui.pending_close.take() {
             Some(PendingClose::Tab(id)) => {
-                if let Some(idx) = self.workspace.tabs.iter().position(|tab| tab.id == id) {
-                    self.close_tab(idx);
-                }
+                self.close_tab_id(id);
                 self.ask_next_close();
             }
             Some(PendingClose::App) => {
@@ -1384,68 +1838,58 @@ impl AppState {
                 self.workspace.tabs.len() - 1
             }
         };
-        self.show_in_focused_pane(idx);
+        match existing {
+            Some(_) => self.switch_to(self.workspace.tabs[idx].id),
+            None => self.show_in_focused_pane(idx),
+        }
 
         crate::recovery::delete_entry(&entry);
     }
 
+    /// By positions in the strip. `to` is insert-before, so the length means the end.
     pub fn move_tab(&mut self, from: usize, to: usize) {
-        // `to` is insert-before, so `len()` means the end.
-        if from == to || from >= self.workspace.tabs.len() || to > self.workspace.tabs.len() {
+        let mut strip = self.strip();
+        if from == to || from >= strip.len() || to > strip.len() {
             return;
         }
-        let tab = self.workspace.tabs.remove(from);
-        // When dragging right (from < to), remove() shifts the drop target left by one,
-        // so insert at to-1 to land before the visual indicator.
-        let insert_at = if from < to { to - 1 } else { to };
-        self.workspace.tabs.insert(insert_at, tab);
-        // Keep active_tab pointing at the same logical tab after the move.
-        self.workspace.active_tab = if self.workspace.active_tab == from {
-            insert_at
-        } else if from < self.workspace.active_tab && insert_at >= self.workspace.active_tab {
-            self.workspace.active_tab - 1
-        } else if from > self.workspace.active_tab && insert_at <= self.workspace.active_tab {
-            self.workspace.active_tab + 1
-        } else {
-            self.workspace.active_tab
-        };
+        let id = strip.remove(from);
+        // Taking it out moved everything after it left by one.
+        strip.insert(if from < to { to - 1 } else { to }, id);
+        let active = self.workspace.tabs.get(self.workspace.active_tab);
+        let active = active.map(|t| t.id);
+        // Documents stay in the same order in both lists.
+        let place = |t: &Tab| strip.iter().position(|&id| id == t.id);
+        self.workspace.tabs.sort_by_key(place);
+        if let Some(i) = active.and_then(|id| self.tab_index(id)) {
+            self.workspace.active_tab = i;
+        }
+        self.workspace.tab_order = strip;
     }
 
-    pub fn set_active_tab(&mut self, idx: usize) {
-        // A document never shows in both panes: asking for the secondary's tab focuses that pane.
-        if idx >= self.workspace.tabs.len() {
-            return;
+    /// By position in the strip.
+    pub fn set_active_tab(&mut self, position: usize) {
+        if let Some(&id) = self.strip().get(position) {
+            self.switch_to(id);
         }
-        if self.workspace.split_view {
-            let other = match self.workspace.focused_pane {
-                Pane::Primary => Pane::Secondary,
-                Pane::Secondary => Pane::Primary,
-            };
-            // Already showing in the other pane: focus it rather than
-            // duplicating the document (split-view decision 1).
-            if self.pane_tab_index(other) == Some(idx) {
-                self.focus_pane(other);
-                return;
-            }
+    }
+
+    /// Among the focused pane's tabs, wrapping around.
+    fn step_tab(&mut self, by: isize) {
+        let pane = self.workspace.focused_pane;
+        let tabs = self.pane_tabs(pane);
+        let at = tabs.iter().position(|&t| Some(t) == self.pane_tab_id(pane));
+        let to = at.unwrap_or(0).checked_add_signed(tabs.len() as isize + by);
+        if let Some(&id) = to.and_then(|to| tabs.get(to % tabs.len().max(1))) {
+            self.switch_to(id);
         }
-        // Opens in whichever pane is focused.
-        self.show_in_focused_pane(idx);
     }
 
     pub fn next_tab(&mut self) {
-        if self.workspace.tabs.is_empty() {
-            return;
-        }
-        self.set_active_tab((self.workspace.active_tab + 1) % self.workspace.tabs.len());
+        self.step_tab(1);
     }
 
     pub fn prev_tab(&mut self) {
-        if self.workspace.tabs.is_empty() {
-            return;
-        }
-        self.set_active_tab(
-            (self.workspace.active_tab + self.workspace.tabs.len() - 1) % self.workspace.tabs.len(),
-        );
+        self.step_tab(-1);
     }
 
     pub fn rename_tab(&mut self, id: TabId, new_title: String) {
@@ -1665,14 +2109,12 @@ impl AppState {
                 self.workspace.closed_tabs.push(old_path);
             }
         }
-        self.workspace.tabs[idx] = tab;
+        self.replace_tab(idx, tab);
         self.show_in_focused_pane(idx);
     }
 
     pub fn open_file_in_side_pane(&mut self, path: PathBuf) {
-        if !is_pdf(&path) {
-            self.open_split();
-        }
+        self.open_split();
         self.open_file(path);
     }
 
@@ -1818,6 +2260,15 @@ impl AppState {
         for path in self.workspace.closed_tabs.iter_mut() {
             if let Ok(rest) = path.strip_prefix(old) {
                 *path = new.join(rest);
+            }
+        }
+        for view in self.workspace.views.iter_mut() {
+            if let TabKind::Pdf(path) = &mut view.kind {
+                if path == old {
+                    *path = new.clone();
+                } else if let Ok(rest) = path.strip_prefix(old) {
+                    *path = new.join(rest);
+                }
             }
         }
         if is_dir {

@@ -42,7 +42,8 @@ mod tests {
             runs: vec![Run {
                 text: text.to_string(),
                 ..Default::default()
-            }],
+            }]
+            .into(),
             heading,
             alignment: Alignment::default(),
             ..Default::default()

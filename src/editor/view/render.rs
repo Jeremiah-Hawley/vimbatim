@@ -75,7 +75,6 @@ impl Render for TextEditor {
         );
         let viewport_width = text_area.size.width.as_f32();
         let reduce_motion = state.preferences().reduce_motion;
-        let dragging = state.workspace().split_dragging;
         // Tolerance so sub-pixel jitter doesn't keep the scrollbar visible.
         let scroll_y_now = self.scroll_handle.offset().y.as_f32();
         if self
@@ -86,49 +85,9 @@ impl Render for TextEditor {
             self.scrollbar_activity = self.scrollbar_activity.wrapping_add(1);
         }
         let scrollbar_activity = self.scrollbar_activity;
-        let invisibility = state.ui().invisibility_mode;
-        let cite_size = state.preferences().cite_size_half_points;
-        let fold_version = idx
-            .and_then(|i| state.workspace().tabs.get(i))
-            .map(|t| t.fold_version)
-            .unwrap_or(0);
-        let folds = idx
-            .and_then(|i| state.workspace().tabs.get(i))
-            .map(|t| t.folded_headings.clone())
-            .unwrap_or_default();
         let tab_id = idx
             .and_then(|i| state.workspace().tabs.get(i))
-            .map(|t| t.id.0)
-            .unwrap_or(usize::MAX);
-        let content_version = idx
-            .and_then(|i| state.workspace().tabs.get(i))
-            .map(|t| t.document.content_version)
-            .unwrap_or(0);
-        let cache_valid = self.row_cache.as_ref().is_some_and(|c| {
-            row_cache_is_valid_for(
-                c,
-                tab_id,
-                content_version,
-                viewport_width,
-                zoom,
-                line_spacing,
-                dragging,
-                invisibility,
-                fold_version,
-            )
-        });
-        // Clone only on a cache miss; wrapping happens after the `state` borrow ends.
-        let fresh_content_and_paragraphs = (!cache_valid).then(|| {
-            (
-                state.pane_content(self.pane).to_string(),
-                state
-                    .workspace()
-                    .tabs
-                    .get(idx.unwrap_or(usize::MAX))
-                    .map(|t| t.document.paragraphs().to_vec())
-                    .unwrap_or_default(),
-            )
-        });
+            .map_or(usize::MAX, |t| t.id.0);
         let is_new_tab = state
             .workspace()
             .tabs
@@ -221,63 +180,8 @@ impl Render for TextEditor {
 
         let is_focused = self.focus_handle.is_focused(window);
 
-        let rows_rebuilt = fresh_content_and_paragraphs.is_some();
-        if let Some((content, paragraphs)) = fresh_content_and_paragraphs {
-            let lines = document_lines(&content);
-            let line_chars: Vec<Vec<char>> = lines.iter().map(|l| l.chars().collect()).collect();
-
-            // Byte offset of each logical line.
-            let mut line_byte_starts: Vec<usize> = Vec::with_capacity(lines.len());
-            let mut byte_offset = 0;
-            for l in &lines {
-                line_byte_starts.push(byte_offset);
-                byte_offset += l.len() + 1; // +1 for the '\n' the split() consumed
-            }
-
-            // Hit-testing and scrolling use this same row table.
-            let (rows, wrap_key) = visual_rows_for_viewport(
-                cx,
-                &lines,
-                viewport_width,
-                zoom,
-                &paragraphs,
-                normal_size_px,
-                self.row_cache.as_ref(),
-                &body_font,
-            );
-            let folded_paras = AppState::folded_paragraphs(&paragraphs, &folds);
-            let hidden =
-                hidden_wrap_rows(&rows, &paragraphs, invisibility, cite_size, &folded_paras);
-            let (display_to_wrap, wrap_to_display) = expand_rows_for_display(
-                &rows,
-                &paragraphs,
-                zoom,
-                &hidden,
-                normal_size_px,
-                line_spacing,
-                wrap_key.wrap_width_px,
-            );
-            let pictures = picture_placements(&rows, &paragraphs, &wrap_to_display, &hidden);
-
-            self.row_cache = Some(RowCache {
-                tab_id,
-                content_version,
-                invisibility,
-                fold_version,
-                viewport_width_bits: viewport_width.to_bits(),
-                zoom_bits: zoom.to_bits(),
-                line_spacing_bits: line_spacing.to_bits(),
-                lines: Rc::new(lines),
-                line_chars: Rc::new(line_chars),
-                line_byte_starts: Rc::new(line_byte_starts),
-                rows: Rc::new(rows),
-                paragraphs: Rc::new(paragraphs.to_vec()),
-                display_to_wrap: Rc::new(display_to_wrap),
-                wrap_to_display: Rc::new(wrap_to_display),
-                wrap_key,
-                pictures: Rc::new(pictures),
-            });
-        }
+        let cache = self.row_tables(cx, viewport_width);
+        let rows_rebuilt = self.rows_rebuilt.replace(false);
         // Keep the caret in place when the text above it changes height (not in read mode).
         if let Some((cursor_top, viewport_h, max_y, offset_x, ..)) = self.cursor_scroll_geometry(cx)
         {
@@ -294,21 +198,14 @@ impl Render for TextEditor {
                 caret_anchor_if_visible(tab_id, line, col, cursor_top, offset_y, viewport_h);
         }
 
-        let cache = self.row_cache.as_ref().expect(
-            "populated just above on a miss; cache_valid guarantees it already existed on a hit",
-        );
-        let lines = cache.lines.clone();
-        let line_chars = cache.line_chars.clone();
-        let line_byte_starts = cache.line_byte_starts.clone();
         let rows = cache.rows.clone();
         let paragraphs = cache.paragraphs.clone();
         let display_to_wrap = cache.display_to_wrap.clone();
         let wrap_to_display = cache.wrap_to_display.clone();
         let picture_placements = cache.pictures.clone();
         let max_picture_width_px = cache.wrap_key.wrap_width_px;
-        // Footnote ids in order of appearance (a note's number is its index
-        // + 1), and the file's note text for the hover.
-        let note_ids = Rc::new(crate::document::note_numbers(&paragraphs));
+        // The file's note text is for the hover.
+        let note_ids = cache.note_ids.clone();
         let note_origin = idx
             .and_then(|i| self.state.read(cx).workspace().tabs.get(i))
             .and_then(|t| t.docx_origin.clone());
@@ -769,10 +666,8 @@ impl Render for TextEditor {
                     })
                     .child(
                         uniform_list("text-editor-rows", list_rows.len(), {
-                            let lines = lines.clone();
+                            let cache = cache.clone();
                             let selections = selections.clone();
-                            let line_chars = line_chars.clone();
-                            let line_byte_starts = line_byte_starts.clone();
                             let rows = rows.clone();
                             let paragraphs = paragraphs.clone();
                             let display_to_wrap = list_rows.clone();
@@ -844,9 +739,12 @@ impl Render for TextEditor {
                                                 .into_any_element();
                                         };
                                         let (li, row_start, row_end) = rows[visual_idx];
-                                        let chars = &line_chars[li];
-                                        let row_text: String =
-                                            chars[row_start..row_end].iter().collect();
+                                        let line = cache.line(li);
+                                        let row_text: String = line
+                                            .chars()
+                                            .skip(row_start)
+                                            .take(row_end - row_start)
+                                            .collect();
 
                                         // `then`, not `then_some`: eager evaluation underflows.
                                         let row_cursor_col = (cursor_visual_row
@@ -858,8 +756,8 @@ impl Render for TextEditor {
                                             .iter()
                                             .filter_map(|&(s, e)| {
                                                 selection_span_for_line(
-                                                    &lines[li],
-                                                    line_byte_starts[li],
+                                                    line,
+                                                    cache.line_starts[li],
                                                     s,
                                                     e,
                                                 )
@@ -902,7 +800,7 @@ impl Render for TextEditor {
                                             if spellcheck_enabled {
                                                 spell_ranges_cached(
                                                     &spell_cache,
-                                                    &lines[li],
+                                                    line,
                                                     &user_dictionary,
                                                 )
                                                 .iter()
@@ -1079,7 +977,8 @@ impl Render for TextEditor {
                                             .group(FOLD_ROW_GROUP)
                                             // Card drag: the drop line under the hovered line.
                                             .when(
-                                                drop_after == Some(li) && row_end == chars.len(),
+                                                drop_after == Some(li)
+                                                    && row_end == line.chars().count(),
                                                 |d| d.border_b_2().border_color(rgb(p.accent)),
                                             )
                                             .child(content_el)

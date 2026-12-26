@@ -6,7 +6,7 @@ use crate::{
         session::ChatItem,
         AiStore,
     },
-    keybinds::{CopyAction, PasteAction},
+    keybinds::{CopyAction, PasteAction, ToggleAiSidebarAction},
     theme::{radius, space, Palette},
 };
 use gpui::prelude::*;
@@ -57,6 +57,9 @@ impl AiSidebar {
             selection: TextSelection::default(),
             blocks: Vec::new(),
         }
+    }
+    pub fn focus_handle(&self) -> &FocusHandle {
+        &self.focus
     }
     fn submit(&mut self, cx: &mut Context<Self>) {
         let text = self.input.take();
@@ -273,6 +276,7 @@ impl Render for AiSidebar {
         let store = self.store.read(cx);
         let items = store.conversation.items.clone();
         let width = store.settings.sidebar_width;
+        let in_tab = store.is_in_tab(cx);
         let streaming = store.streaming;
         let history = store.history.clone();
         let models = store.models();
@@ -453,10 +457,13 @@ impl Render for AiSidebar {
             .id("ai-sidebar")
             .flex()
             .flex_col()
-            .flex_none()
             .h_full()
-            .w(px(width))
+            .map(|d| match in_tab {
+                true => d.w_full(),
+                false => d.flex_none().w(px(width)),
+            })
             .bg(rgb(palette.sidebar))
+            .text_color(rgb(palette.text))
             .border_l_1()
             .border_t_1()
             .border_color(rgb(palette.border))
@@ -474,6 +481,16 @@ impl Render for AiSidebar {
                             .flex()
                             .gap(px(space::XS))
                             .child(model_picker)
+                            .child(match in_tab {
+                                true => Self::button("ai-to-sidebar", "Move to Sidebar", palette)
+                                    .on_click(|_, window, cx| {
+                                        window.dispatch_action(Box::new(ToggleAiSidebarAction), cx)
+                                    }),
+                                false => Self::button("ai-to-tab", "Open in Tab", palette)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.store.update(cx, |s, cx| s.open_in_tab(cx))
+                                    })),
+                            })
                             .child(Self::button("ai-history", "History", palette).on_click(
                                 cx.listener(|this, _, _, cx| {
                                     this.store.update(cx, |s, cx| s.toggle_history(cx))

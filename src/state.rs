@@ -9,9 +9,8 @@ use crate::case_converter;
 use crate::document::{DocumentBuffer, TabId};
 use crate::document_ops::{
     apply_format_op, apply_formatting, apply_paragraph_alignment, buffer_delete_range,
-    buffer_insert_char, buffer_insert_str, buffer_insert_str_with_runs, is_uniformly_active,
-    map_text_in_range, ranges_matching_format, reset_card_style_in_range, runs_in_range,
-    toggled_off, FormatOp,
+    buffer_insert_char, buffer_insert_str, buffer_insert_str_with_runs, map_text_in_range,
+    ranges_matching_format, reset_card_style_in_range, runs_in_range, toggled_off, FormatOp,
 };
 use crate::docx_parser::{
     parse_docx, Alignment, CardStyle, DocxOrigin, ListItem, ListKind, Paragraph, Run,
@@ -251,7 +250,7 @@ pub struct TabSnapshot {
 pub fn default_paragraphs() -> Vec<Paragraph> {
     vec![Paragraph {
         list: None,
-        runs: vec![Run::default()],
+        runs: vec![Run::default()].into(),
         heading: 0,
         alignment: Alignment::default(),
         ..Default::default()
@@ -722,10 +721,53 @@ impl Default for GlobalVimState {
     }
 }
 
+/// `active_tab` when neither pane shows a document. Past the end of any list, so `tabs.get` is `None`.
+pub const NO_DOCUMENT: usize = usize::MAX;
+
+/// What a tab that isn't a Word document shows. A new kind goes here and in
+/// `MainWindow::pane_view`; documents are `Tab`s, which are autosaved and restored as `.docx`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum TabKind {
+    Pdf(PathBuf),
+    /// An AI chat, by its conversation's id.
+    Chat(String),
+}
+
+pub struct ViewTab {
+    pub id: TabId,
+    pub kind: TabKind,
+}
+
+/// One tab as the tab bar draws it.
+#[derive(Clone)]
+pub struct StripTab {
+    pub id: TabId,
+    pub title: String,
+    pub modified: bool,
+    /// `None` for a document.
+    pub kind: Option<TabKind>,
+    /// The pane whose tabs it is among.
+    pub pane: Pane,
+    /// On top in that pane.
+    pub shown: bool,
+}
+
 /// Tab, pane, and filesystem-navigation state.
 pub struct WorkspaceState {
+    /// The open Word documents. `AppState::strip` has every tab, in the order shown.
     pub tabs: Vec<Tab>,
+    /// Index in `tabs` of the document that commands act on: the focused pane's, else the other
+    /// pane's, else `NO_DOCUMENT`. Only `set_panes` moves it.
     pub active_tab: usize,
+    /// Tabs that aren't documents.
+    pub views: Vec<ViewTab>,
+    /// Order of the tab bar. May miss new tabs or name closed ones: read it through `strip`.
+    pub tab_order: Vec<TabId>,
+    /// The second pane's tabs; all others are the first pane's. Only `set_panes` and the functions
+    /// that split change it.
+    pub second_tabs: Vec<TabId>,
+    /// The document last shown, for commands that need one while none is on screen.
+    pub last_document: Option<TabId>,
     pub pending_focus_editor: Option<Pane>,
     pub next_tab_id: usize,
     pub closed_tabs: Vec<PathBuf>,
@@ -739,8 +781,6 @@ pub struct WorkspaceState {
     pub split_dragging: bool,
     /// Explicitly marked speech doc (`speech_tab_id` falls back to a title match).
     pub speech_tab: Option<TabId>,
-    /// The PDF in the side pane. Never a tab: tabs are autosaved and restored as `.docx`.
-    pub pdf: Option<PathBuf>,
     /// Goes up with every request to open a PDF, so asking for the same one again is noticed.
     pub pdf_requests: usize,
 }

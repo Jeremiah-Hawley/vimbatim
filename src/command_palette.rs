@@ -217,13 +217,6 @@ pub fn registry(timer_panel_enabled: bool) -> Vec<PaletteCommand> {
         ("Switch to Nav", |s: &mut AppState| {
             s.switch_sidebar_mode(SidebarMode::Nav)
         }),
-        ("Toggle Split View", |s| {
-            if s.workspace().split_view {
-                s.close_split();
-            } else {
-                s.open_split();
-            }
-        }),
         ("Search From List", AppState::open_search_from_list),
         (
             "Add this file to block group",

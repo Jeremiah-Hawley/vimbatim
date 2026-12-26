@@ -68,8 +68,8 @@ pub(crate) fn wrap_line_into_rows(
     rows
 }
 
-pub(crate) fn build_visual_rows(
-    lines: &[String],
+pub(crate) fn build_visual_rows<L: AsRef<str>>(
+    lines: &[L],
     wrap_width_px: f32,
     width_at: &mut impl FnMut(usize, usize, char) -> f32,
 ) -> Vec<(usize, usize, usize)> {
@@ -82,14 +82,14 @@ pub(crate) fn build_visual_rows(
 }
 
 /// Wraps logical line `li` and appends its rows to `rows`.
-fn wrap_line_rows(
-    lines: &[String],
+fn wrap_line_rows<L: AsRef<str>>(
+    lines: &[L],
     li: usize,
     wrap_width_px: f32,
     width_at: &mut impl FnMut(usize, usize, char) -> f32,
     rows: &mut Vec<(usize, usize, usize)>,
 ) {
-    let chars: Vec<char> = lines[li].chars().collect();
+    let chars: Vec<char> = lines[li].as_ref().chars().collect();
     let mut width_of = |idx: usize, ch: char| width_at(li, idx, ch);
     for (start, end) in wrap_line_into_rows(&chars, wrap_width_px, &mut width_of) {
         rows.push((li, start, end));
@@ -106,31 +106,58 @@ pub(crate) struct WrapKey {
     pub(crate) body_font: String,
 }
 
+/// How many paragraphs at the start, and then at the end, are the same as before.
+fn unchanged_ends(new: &[Paragraph], old: &[Paragraph]) -> (usize, usize) {
+    let head = new.iter().zip(old).take_while(|(n, o)| n == o).count();
+    // The tail must not overlap the head.
+    let tail = new[head..].iter().rev().zip(old[head..].iter().rev());
+    (head, tail.take_while(|(n, o)| n == o).count())
+}
+
+/// What laying out a paragraph's rows needs to know about its runs.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ParaFacts {
+    /// Slots each of its rows takes, pictures aside.
+    slots: usize,
+    picture: bool,
+    pub(crate) note: bool,
+}
+
+/// `prev`: the paragraphs and facts as they were, if worked out at the same sizes.
+pub(crate) fn para_facts(
+    paragraphs: &[Paragraph],
+    zoom: f32,
+    normal_size_px: f32,
+    line_spacing: f32,
+    prev: Option<(&[Paragraph], &[ParaFacts])>,
+) -> Vec<ParaFacts> {
+    let fresh = |para: &Paragraph| ParaFacts {
+        slots: slot_count_for_paragraph(Some(para), zoom, normal_size_px, line_spacing),
+        picture: para.runs.iter().any(|r| r.drawing.is_some()),
+        note: para.runs.iter().any(|r| r.footnote.is_some()),
+    };
+    let (old, old_facts) = prev.unwrap_or_default();
+    let (head, tail) = unchanged_ends(paragraphs, old);
+    let mut facts = old_facts[..head].to_vec();
+    facts.extend(paragraphs[head..paragraphs.len() - tail].iter().map(fresh));
+    facts.extend_from_slice(&old_facts[old.len() - tail..]);
+    facts
+}
+
 /// `build_visual_rows`, re-wrapping only paragraphs changed since `prev`.
-pub(crate) fn build_visual_rows_reusing(
-    lines: &[String],
+pub(crate) fn build_visual_rows_reusing<L: AsRef<str>>(
+    lines: &[L],
     paragraphs: &[Paragraph],
     prev: Option<(&[Paragraph], &[(usize, usize, usize)])>,
     wrap_width_px: f32,
     width_at: &mut impl FnMut(usize, usize, char) -> f32,
 ) -> Vec<(usize, usize, usize)> {
-    // Keep rows of the unchanged head and tail paragraphs; the tail match must not overlap the
-    // head.
+    // Keep rows of the unchanged head and tail paragraphs.
     let Some((old_paras, old_rows)) = prev.filter(|_| lines.len() == paragraphs.len()) else {
         return build_visual_rows(lines, wrap_width_px, width_at);
     };
     let (new_len, old_len) = (paragraphs.len(), old_paras.len());
-    let head = paragraphs
-        .iter()
-        .zip(old_paras)
-        .take_while(|(new, old)| new == old)
-        .count();
-    let tail = paragraphs[head..]
-        .iter()
-        .rev()
-        .zip(old_paras[head..].iter().rev())
-        .take_while(|(new, old)| new == old)
-        .count();
+    let (head, tail) = unchanged_ends(paragraphs, old_paras);
     let old_tail_start = old_len - tail;
     let new_tail_start = new_len - tail;
 
@@ -156,10 +183,12 @@ pub(crate) fn visual_row_for_line_col(
 ) -> usize {
     // Row holding the cursor. At a hard break, the row-end column belongs to the next row; at a
     // soft break (consumed space) it stays on this one.
+    // Rows are in line order.
     let mut last_row_of_line = 0;
-    for (idx, &(li, start, end)) in rows.iter().enumerate() {
+    let first = rows.partition_point(|row| row.0 < logical_line);
+    for (idx, &(li, start, end)) in rows.iter().enumerate().skip(first) {
         if li != logical_line {
-            continue;
+            break;
         }
         last_row_of_line = idx;
         if char_col >= start && char_col < end {
@@ -206,9 +235,9 @@ pub(crate) struct RowCache {
     /// Both drop rows from `display_to_wrap`.
     pub(crate) invisibility: bool,
     pub(crate) fold_version: u64,
-    pub(crate) lines: Rc<Vec<String>>,
-    pub(crate) line_chars: Rc<Vec<Vec<char>>>,
-    pub(crate) line_byte_starts: Rc<Vec<usize>>,
+    pub(crate) text: crate::document::Text,
+    /// Where each logical line starts in `text`.
+    pub(crate) line_starts: Vec<usize>,
     pub(crate) rows: Rc<Vec<(usize, usize, usize)>>,
     pub(crate) paragraphs: Rc<Vec<Paragraph>>,
     pub(crate) display_to_wrap: Rc<Vec<Option<usize>>>,
@@ -219,6 +248,17 @@ pub(crate) struct RowCache {
     /// Every visible picture's position (`picture_placements`), for the
     /// picture layer to draw.
     pub(crate) pictures: Rc<Vec<PicturePlacement>>,
+    pub(crate) facts: Vec<ParaFacts>,
+    /// Footnote ids in order of appearance: a note's number is its index + 1.
+    pub(crate) note_ids: Rc<Vec<String>>,
+}
+
+impl RowCache {
+    /// One logical line's text, without its newline.
+    pub(crate) fn line(&self, li: usize) -> &str {
+        let end = self.line_starts.get(li + 1).map(|next| next - 1);
+        &self.text[self.line_starts[li]..end.unwrap_or(self.text.len())]
+    }
 }
 
 /// `ignore_width` is set only while dragging the split divider: rewrapping every mouse move locks
@@ -336,13 +376,9 @@ pub(crate) fn list_item_ordinal(paragraphs: &[Paragraph], index: usize) -> u32 {
     ordinal
 }
 
-pub(crate) fn document_lines(content: &str) -> Vec<String> {
-    // An empty document is one empty line.
-    if content.is_empty() {
-        vec![String::new()]
-    } else {
-        content.split('\n').map(|l| l.to_string()).collect()
-    }
+/// An empty document is one empty line.
+pub(crate) fn document_lines(content: &str) -> Vec<&str> {
+    content.split('\n').collect()
 }
 
 pub(crate) fn line_for_y(y: f32, line_height: f32, num_rows: usize) -> usize {
@@ -483,7 +519,7 @@ fn row_picture_height_px(
     zoom: f32,
     max_width_px: f32,
 ) -> Option<f32> {
-    let para = para.filter(|p| p.runs.iter().any(|r| r.drawing.is_some()))?;
+    let para = para?;
     let mut char_idx = 0;
     let mut tallest: Option<f32> = None;
     for run in &para.runs {
@@ -516,16 +552,17 @@ pub(crate) fn picture_placements(
     paragraphs: &[Paragraph],
     wrap_to_display: &[usize],
     hidden: &[bool],
+    facts: &[ParaFacts],
 ) -> Vec<PicturePlacement> {
+    if !facts.iter().any(|f| f.picture) {
+        return Vec::new();
+    }
     let mut out = Vec::new();
     for (wrap_row, &(li, row_start, row_end)) in rows.iter().enumerate() {
         if hidden.get(wrap_row).copied().unwrap_or(false) {
             continue;
         }
-        let Some(para) = paragraphs
-            .get(li)
-            .filter(|p| p.runs.iter().any(|r| r.drawing.is_some()))
-        else {
+        let Some(para) = paragraphs.get(li).filter(|_| facts[li].picture) else {
             continue;
         };
         let mut char_idx = 0;
@@ -590,28 +627,24 @@ pub(crate) fn expand_rows_for_display(
     // Pictures wider than this are shown scaled down to it
     // (`drawing_size_px`), so their reserved height shrinks with them.
     max_image_width_px: f32,
+    facts: &[ParaFacts],
 ) -> (Vec<Option<usize>>, Vec<usize>) {
     let mut display_to_wrap = Vec::with_capacity(rows.len());
     let mut wrap_to_display = Vec::with_capacity(rows.len());
     let slot_px = row_slot_px(normal_size_px, line_spacing, zoom);
     for (wrap_idx, &(li, row_start, row_end)) in rows.iter().enumerate() {
-        let li = &li;
         // Hidden rows get no slot but still map to the next visible one, for cursor scrolling.
         if hidden.get(wrap_idx).copied().unwrap_or(false) {
             wrap_to_display.push(display_to_wrap.len());
             continue;
         }
-        let picture_slots = row_picture_height_px(
-            paragraphs.get(*li),
-            row_start,
-            row_end,
-            zoom,
-            max_image_width_px,
-        )
-        .map_or(0, |h| (h / slot_px).ceil() as usize);
-        let slots =
-            slot_count_for_paragraph(paragraphs.get(*li), zoom, normal_size_px, line_spacing)
-                .max(picture_slots);
+        let fact = facts.get(li);
+        let mut slots = fact.map_or(ROW_SUBDIVISIONS, |f| f.slots);
+        if fact.is_some_and(|f| f.picture) {
+            let para = paragraphs.get(li);
+            let height = row_picture_height_px(para, row_start, row_end, zoom, max_image_width_px);
+            slots = slots.max(height.map_or(0, |h| (h / slot_px).ceil() as usize));
+        }
         for _ in 1..slots {
             display_to_wrap.push(None);
         }

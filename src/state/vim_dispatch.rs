@@ -131,16 +131,9 @@ impl AppState {
                 // 1-based index
                 let target_index = c.saturating_sub(1);
                 // Leave alone if out of bounds, matching native vim
-                if target_index < self.workspace.tabs.len() {
-                    self.set_active_tab(target_index);
-                }
+                self.set_active_tab(target_index);
             } else {
-                // Next tab, wrapping around
-                let len = self.workspace.tabs.len();
-                if len > 0 {
-                    let next_index = (self.workspace.active_tab + 1) % len;
-                    self.set_active_tab(next_index);
-                }
+                self.next_tab();
             }
             return true;
         }
@@ -1765,17 +1758,17 @@ impl AppState {
                 if modified {
                     set_error(self, "E37: No write since last change".to_string());
                 } else {
-                    self.close_tab(self.workspace.active_tab);
+                    self.close_tab(self.focused_position());
                 }
             }
-            "q!" => self.close_tab(self.workspace.active_tab),
+            "q!" => self.close_tab(self.focused_position()),
             "wq" | "x" => {
                 if let Some(tab) = self.workspace.tabs.get(self.workspace.active_tab) {
                     self.global_vim
                         .pending_effects
                         .push(crate::app::command::AppEffect::PerformSave(tab.id));
                 }
-                self.close_tab(self.workspace.active_tab);
+                self.close_tab(self.focused_position());
             }
             "set vim" => self.global_vim.vim_enabled = true,
             "set novim" => self.global_vim.vim_enabled = false,
@@ -2077,8 +2070,8 @@ fn replace_in_paragraph(para: &mut Paragraph, edits: Vec<(usize, usize, String)>
                     text,
                     ..Run::default()
                 };
-                para.runs
-                    .insert((i + usize::from(at_end)).min(para.runs.len()), run);
+                let at = (i + usize::from(at_end)).min(para.runs.len());
+                para.runs.insert(at, run);
             }
         }
     }

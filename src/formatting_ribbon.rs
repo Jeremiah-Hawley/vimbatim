@@ -1,7 +1,7 @@
 use gpui::prelude::*;
 use gpui::*;
 
-use crate::document_ops::{is_uniformly_active, FormatOp};
+use crate::document_ops::FormatOp;
 use crate::docx_parser::Alignment;
 use crate::theme::{radius, space, Palette, ThemeColorMode, ThemeMode};
 use crate::{
@@ -693,11 +693,7 @@ impl FormattingRibbon {
                         }
                         FormatAction::WindowSplit => {
                             st.update(cx, |state, _cx| {
-                                if state.workspace().split_view {
-                                    state.close_split();
-                                } else {
-                                    state.open_split();
-                                }
+                                state.toggle_split();
                             });
                             cx.notify();
                         }
@@ -1374,14 +1370,13 @@ impl FormattingRibbon {
         let (tabs, active_tab) = {
             let state = self.state.read(cx);
             let tabs: Vec<(usize, TabId, String)> = state
-                .workspace()
-                .tabs
-                .iter()
+                .strip_tabs()
+                .into_iter()
                 .enumerate()
-                .map(|(idx, t)| (idx, t.id, t.title.clone()))
+                .map(|(idx, t)| (idx, t.id, t.title))
                 .filter(|(_, _, title)| query.is_empty() || title.to_lowercase().contains(&query))
                 .collect();
-            (tabs, state.workspace().active_tab)
+            (tabs, state.focused_position())
         };
 
         let typed = self.tab_search_buffer.clone();
@@ -1504,9 +1499,8 @@ impl FormattingRibbon {
                 let hit = {
                     let state = self.state.read(cx);
                     state
-                        .workspace()
-                        .tabs
-                        .iter()
+                        .strip_tabs()
+                        .into_iter()
                         .find(|t| query.is_empty() || t.title.to_lowercase().contains(&query))
                         .map(|t| t.id)
                 };
@@ -2151,7 +2145,7 @@ impl Render for FormattingRibbon {
                     },
                     |(a, b)| (a.min(b), a.max(b)),
                 );
-                start < end && is_uniformly_active(tab.document.paragraphs(), start, end, &op)
+                start < end && tab.document.is_uniformly_active(start, end, &op)
             };
             (
                 format_active(FormatOp::Bold(true)),

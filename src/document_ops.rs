@@ -70,13 +70,15 @@ pub fn resolve_position(paragraphs: &[Paragraph], byte_offset: usize) -> (usize,
 }
 
 pub fn buffer_insert_char(buffer: &mut DocumentBuffer, byte_offset: usize, ch: char) -> bool {
-    let mut inserted = false;
-    buffer.edit_structure(|paragraphs| inserted = sync_insert_char(paragraphs, byte_offset, ch));
-    inserted
+    buffer.edit_range(byte_offset, byte_offset, |paragraphs, at, _| {
+        sync_insert_char(paragraphs, at, ch)
+    })
 }
 
 pub fn buffer_insert_str(buffer: &mut DocumentBuffer, byte_offset: usize, text: &str) {
-    buffer.edit_structure(|paragraphs| sync_insert_str(paragraphs, byte_offset, text));
+    buffer.edit_range(byte_offset, byte_offset, |paragraphs, at, _| {
+        sync_insert_str(paragraphs, at, text)
+    });
 }
 
 pub fn buffer_insert_str_with_runs(
@@ -85,13 +87,13 @@ pub fn buffer_insert_str_with_runs(
     text: &str,
     runs: &[Run],
 ) {
-    buffer.edit_structure(|paragraphs| {
-        sync_insert_str_with_runs(paragraphs, byte_offset, text, runs)
+    buffer.edit_range(byte_offset, byte_offset, |paragraphs, at, _| {
+        sync_insert_str_with_runs(paragraphs, at, text, runs)
     });
 }
 
 pub fn buffer_delete_range(buffer: &mut DocumentBuffer, start: usize, end: usize) {
-    buffer.edit_structure(|paragraphs| sync_delete_range(paragraphs, start, end));
+    buffer.edit_range(start, end, sync_delete_range);
 }
 
 /// One past `heading`'s section (up to the next equal-or-higher heading); `None` if not a heading.
@@ -372,14 +374,14 @@ fn split_paragraph_at(
         [
             Paragraph {
                 list,
-                runs: para_a_runs,
+                runs: para_a_runs.into(),
                 heading,
                 alignment,
                 ..Default::default()
             },
             Paragraph {
                 list: new_line_list,
-                runs: para_b_runs,
+                runs: para_b_runs.into(),
                 heading: if reset_tail { 0 } else { heading },
                 alignment: new_alignment,
                 ..Default::default()
@@ -452,7 +454,7 @@ pub fn sync_delete_range(paragraphs: &mut Vec<Paragraph>, start: usize, end: usi
     paragraphs.splice(
         start_para..=end_para,
         [Paragraph {
-            runs: merged_runs,
+            runs: merged_runs.into(),
             heading,
             alignment,
             list,
@@ -535,6 +537,10 @@ pub enum FormatOp {
     },
 }
 
+fn text_len(para: &Paragraph) -> usize {
+    para.runs.iter().map(|r| r.text.len()).sum()
+}
+
 pub fn apply_formatting(paragraphs: &mut [Paragraph], start: usize, end: usize, op: FormatOp) {
     if start >= end {
         return;
@@ -546,8 +552,8 @@ pub fn apply_formatting(paragraphs: &mut [Paragraph], start: usize, end: usize, 
     split_run_at_position(paragraphs, end_para, end_run, end_char);
     split_run_at_position(paragraphs, start_para, start_run, start_char);
 
-    let mut cumulative = 0usize;
-    for para in paragraphs.iter_mut() {
+    let mut cumulative = paragraphs[..start_para].iter().map(text_len).sum::<usize>() + start_para;
+    for para in &mut paragraphs[start_para..=end_para] {
         let mut touched = false;
         for run in para.runs.iter_mut() {
             let run_start = cumulative;
@@ -702,7 +708,7 @@ pub fn paragraphs_in_range(paragraphs: &[Paragraph], start: usize, end: usize) -
                 false => attrs.get(i).copied().unwrap_or_default(),
             };
             Paragraph {
-                runs,
+                runs: runs.into(),
                 heading: attrs.heading,
                 alignment: attrs.alignment,
                 list: attrs.list.flatten(),
@@ -907,6 +913,14 @@ pub fn is_uniformly_active(
     touched_any
 }
 
+impl crate::document::DocumentBuffer {
+    /// `is_uniformly_active`, looking only at the paragraphs in the range.
+    pub fn is_uniformly_active(&self, start: usize, end: usize, op: &FormatOp) -> bool {
+        let (paragraphs, from) = self.paragraphs_in(start, end);
+        start >= from && is_uniformly_active(paragraphs, start - from, end.max(from) - from, op)
+    }
+}
+
 /// Inverse of a togglable op.
 pub fn toggled_off(op: &FormatOp) -> FormatOp {
     match op {
@@ -970,7 +984,7 @@ pub fn is_structural(p: &Paragraph) -> bool {
 /// A blank body paragraph: heading 0, default alignment, no list, one empty run.
 pub fn plain_blank_paragraph() -> Paragraph {
     Paragraph {
-        runs: vec![Run::default()],
+        runs: vec![Run::default()].into(),
         ..Default::default()
     }
 }
@@ -1320,7 +1334,8 @@ mod tests {
             runs: vec![Run {
                 text: t.into(),
                 ..Run::default()
-            }],
+            }]
+            .into(),
             ..Paragraph::default()
         };
         assert!(!has_any_text(&[p(""), p("")]));
@@ -1398,7 +1413,7 @@ mod tests {
     fn para(runs: Vec<Run>) -> Paragraph {
         Paragraph {
             list: None,
-            runs,
+            runs: runs.into(),
             heading: 0,
             alignment: Alignment::default(),
             ..Default::default()
@@ -1642,7 +1657,8 @@ mod tests {
                 size: 52,
                 box_format: true,
                 ..Run::default()
-            }],
+            }]
+            .into(),
             heading: 1,
             alignment: Alignment::Center,
             ..Default::default()
@@ -1674,7 +1690,8 @@ mod tests {
                 size: 44,
                 double_underline: true,
                 ..Run::default()
-            }],
+            }]
+            .into(),
             heading: 2,
             alignment: Alignment::Center,
             ..Default::default()
@@ -2437,7 +2454,8 @@ mod tests {
                 runs: vec![Run {
                     text: text.to_string(),
                     ..Run::default()
-                }],
+                }]
+                .into(),
                 ..Paragraph::default()
             })
             .collect()

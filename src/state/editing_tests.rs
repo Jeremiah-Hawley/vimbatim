@@ -406,7 +406,8 @@ fn plain_paragraphs(content: &str) -> Vec<Paragraph> {
             runs: vec![Run {
                 text: text.into(),
                 ..Run::default()
-            }],
+            }]
+            .into(),
             ..Paragraph::default()
         })
         .collect()
@@ -475,7 +476,10 @@ pub(crate) fn make_state(
             split_ratio: 0.5,
             split_dragging: false,
             speech_tab: None,
-            pdf: None,
+            views: Vec::new(),
+            tab_order: Vec::new(),
+            second_tabs: Vec::new(),
+            last_document: None,
             pdf_requests: 0,
         },
         ui: UiState::default(),
@@ -635,7 +639,8 @@ fn outline() -> Vec<Paragraph> {
         runs: vec![Run {
             text: text.into(),
             ..Run::default()
-        }],
+        }]
+        .into(),
         heading,
         alignment: Alignment::default(),
         ..Default::default()
@@ -771,7 +776,8 @@ fn analytic_para(text: &str, size: u16, color: &str) -> Paragraph {
             size,
             color: Some(color.into()),
             ..Run::default()
-        }],
+        }]
+        .into(),
         heading: 0,
         alignment: Alignment::default(),
         ..Default::default()
@@ -890,7 +896,8 @@ fn a_marked_analytic_is_recognised_regardless_of_its_formatting() {
             color: Some("00ff00".into()),
             style: Some(CardStyle::Analytic),
             ..Run::default()
-        }],
+        }]
+        .into(),
         heading: 0,
         alignment: Alignment::default(),
         ..Default::default()
@@ -914,7 +921,8 @@ fn a_marked_cite_is_not_mistaken_for_an_analytic() {
             color: Some("0000ff".into()),
             style: Some(CardStyle::Cite),
             ..Run::default()
-        }],
+        }]
+        .into(),
         heading: 0,
         alignment: Alignment::default(),
         ..Default::default()
@@ -1122,7 +1130,7 @@ fn setting_the_highlight_color_is_what_later_operations_read() {
 fn standardize_follows_the_most_recently_picked_color() {
     let paragraphs = vec![Paragraph {
         list: None,
-        runs: vec![hl("marked", "green")],
+        runs: vec![hl("marked", "green")].into(),
         heading: 0,
         alignment: Alignment::default(),
         ..Default::default()
@@ -1156,14 +1164,15 @@ fn standardize_repaints_every_highlight_to_the_current_color() {
                 hl("green bit", "green"),
                 run_plain(" plain "),
                 hl("cyan bit", "cyan"),
-            ],
+            ]
+            .into(),
             heading: 0,
             alignment: Alignment::default(),
             ..Default::default()
         },
         Paragraph {
             list: None,
-            runs: vec![hl("magenta bit", "magenta")],
+            runs: vec![hl("magenta bit", "magenta")].into(),
             heading: 0,
             alignment: Alignment::default(),
             ..Default::default()
@@ -1193,7 +1202,8 @@ fn standardize_leaves_unhighlighted_text_alone() {
             run_plain("before "),
             hl("marked", "green"),
             run_plain(" after"),
-        ],
+        ]
+        .into(),
         heading: 0,
         alignment: Alignment::default(),
         ..Default::default()
@@ -1218,7 +1228,7 @@ fn standardize_leaves_unhighlighted_text_alone() {
 fn standardize_merges_runs_that_now_match() {
     let paragraphs = vec![Paragraph {
         list: None,
-        runs: vec![hl("one ", "green"), hl("two", "cyan")],
+        runs: vec![hl("one ", "green"), hl("two", "cyan")].into(),
         heading: 0,
         alignment: Alignment::default(),
         ..Default::default()
@@ -1248,7 +1258,8 @@ fn standardize_with_exception_spares_the_chosen_color() {
             hl("meaningful", "cyan"),
             run_plain(" "),
             hl("also ordinary", "magenta"),
-        ],
+        ]
+        .into(),
         heading: 0,
         alignment: Alignment::default(),
         ..Default::default()
@@ -1273,7 +1284,7 @@ fn standardize_with_exception_spares_the_chosen_color() {
 fn standardize_with_no_exception_repaints_everything() {
     let paragraphs = vec![Paragraph {
         list: None,
-        runs: vec![hl("a", "green"), hl("b", "cyan")],
+        runs: vec![hl("a", "green"), hl("b", "cyan")].into(),
         heading: 0,
         alignment: Alignment::default(),
         ..Default::default()
@@ -1301,7 +1312,7 @@ fn standardize_with_no_exception_repaints_everything() {
 fn standardize_with_exception_is_a_no_op_when_only_the_exception_differs() {
     let paragraphs = vec![Paragraph {
         list: None,
-        runs: vec![hl("kept", "cyan"), hl(" done", "yellow")],
+        runs: vec![hl("kept", "cyan"), hl(" done", "yellow")].into(),
         heading: 0,
         alignment: Alignment::default(),
         ..Default::default()
@@ -1324,7 +1335,7 @@ fn standardize_with_exception_is_a_no_op_when_only_the_exception_differs() {
 fn standardize_is_undoable() {
     let paragraphs = vec![Paragraph {
         list: None,
-        runs: vec![hl("marked", "green")],
+        runs: vec![hl("marked", "green")].into(),
         heading: 0,
         alignment: Alignment::default(),
         ..Default::default()
@@ -1348,7 +1359,7 @@ fn standardize_is_undoable() {
 fn standardize_is_a_no_op_when_already_uniform() {
     let paragraphs = vec![Paragraph {
         list: None,
-        runs: vec![hl("marked", "yellow")],
+        runs: vec![hl("marked", "yellow")].into(),
         heading: 0,
         alignment: Alignment::default(),
         ..Default::default()
@@ -1416,7 +1427,8 @@ fn shrink_uses_the_configured_size() {
             text: "shrink me".into(),
             size: 44,
             ..Run::default()
-        }],
+        }]
+        .into(),
         heading: 0,
         alignment: Alignment::default(),
         ..Default::default()
@@ -1615,7 +1627,8 @@ fn apply_emphasis_style_does_not_toggle_off_already_bold_text() {
                 text: "hello".into(),
                 bold: true,
                 ..Run::default()
-            }],
+            }]
+            .into(),
             heading: 0,
             alignment: Alignment::default(),
             ..Default::default()
@@ -1644,7 +1657,8 @@ fn apply_emphasis_style_preserves_an_existing_card_style_marker() {
                 bold: true,
                 style: Some(CardStyle::Block),
                 ..Run::default()
-            }],
+            }]
+            .into(),
             heading: 0,
             alignment: Alignment::default(),
             ..Default::default()
@@ -1762,27 +1776,20 @@ fn activating_the_secondary_panes_tab_focuses_that_pane() {
     assert_eq!(state.workspace.active_tab, secondary_idx);
 }
 
-/// Clicking a tab shows it in whichever pane is live — this is the only
-/// way to get an existing document into the split.
+/// Each tab belongs to a pane: clicking one shows it there and focuses that pane.
 #[test]
-fn activating_a_tab_opens_it_in_the_focused_pane() {
+fn activating_a_tab_opens_it_in_its_own_pane() {
     let mut state = make_state("tab zero", 0, None);
     state.new_tab(); // idx 1 — the one we'll click; in neither pane
     state.new_tab(); // idx 2 — what the primary pane ends up showing
     state.open_split(); // idx 3 — secondary, and now focused
-    assert_eq!(state.workspace.focused_pane, Pane::Secondary);
-    let primary_before = state.pane_tab_index(Pane::Primary);
+    let secondary_before = state.pane_tab_index(Pane::Secondary);
 
     state.set_active_tab(1);
 
-    assert_eq!(
-        state.workspace.focused_pane,
-        Pane::Secondary,
-        "click yanked focus to the other pane"
-    );
-    assert_eq!(state.pane_tab_index(Pane::Secondary), Some(1));
-    // ...and the primary pane kept whatever it was already showing.
-    assert_eq!(state.pane_tab_index(Pane::Primary), primary_before);
+    assert_eq!(state.workspace.focused_pane, Pane::Primary);
+    assert_eq!(state.pane_tab_index(Pane::Primary), Some(1));
+    assert_eq!(state.pane_tab_index(Pane::Secondary), secondary_before);
 }
 
 /// The other half of decision 1: clicking the tab the *other* pane is
@@ -2537,7 +2544,8 @@ fn menu_fixture() -> Vec<Paragraph> {
             size,
             style,
             ..Run::default()
-        }],
+        }]
+        .into(),
         heading,
         alignment: Alignment::default(),
         ..Default::default()
@@ -2562,7 +2570,8 @@ fn menu_fixture() -> Vec<Paragraph> {
                     text: " body text".into(),
                     ..Run::default()
                 },
-            ],
+            ]
+            .into(),
             heading: 0,
             alignment: Alignment::default(),
             ..Default::default()
@@ -2574,7 +2583,8 @@ fn menu_fixture() -> Vec<Paragraph> {
                 emphasis: true,
                 emphasis_boxed: true,
                 ..Run::default()
-            }],
+            }]
+            .into(),
             heading: 0,
             alignment: Alignment::default(),
             ..Default::default()
@@ -2679,7 +2689,7 @@ fn doc_menu_select_similar_formatting_spans_a_whitespace_run_in_a_card_line() {
     let mut state = through_a_real_docx(
         vec![Paragraph {
             list: None,
-            runs: vec![run("Poc"), run(" "), run("ket")],
+            runs: vec![run("Poc"), run(" "), run("ket")].into(),
             heading: 1,
             alignment: Alignment::Center,
             ..Default::default()
@@ -2783,7 +2793,8 @@ fn card_menu_standardize_highlighting_works_after_a_round_trip() {
                     highlight_color: "cyan".into(),
                     ..Run::default()
                 },
-            ],
+            ]
+            .into(),
             heading: 0,
             alignment: Alignment::default(),
             ..Default::default()
@@ -3161,21 +3172,24 @@ fn test_apply_list_style_sets_list_on_every_touched_paragraph() {
                 runs: vec![Run {
                     text: "one".into(),
                     ..Run::default()
-                }],
+                }]
+                .into(),
                 ..Paragraph::default()
             },
             Paragraph {
                 runs: vec![Run {
                     text: "two".into(),
                     ..Run::default()
-                }],
+                }]
+                .into(),
                 ..Paragraph::default()
             },
             Paragraph {
                 runs: vec![Run {
                     text: "three".into(),
                     ..Run::default()
-                }],
+                }]
+                .into(),
                 ..Paragraph::default()
             },
         ],
@@ -3202,7 +3216,8 @@ fn test_apply_list_style_toggles_off_when_already_that_exact_style() {
             runs: vec![Run {
                 text: "one".into(),
                 ..Run::default()
-            }],
+            }]
+            .into(),
             list: Some(ListItem {
                 kind: ListKind::BulletSolid,
                 level: 0,
@@ -3224,7 +3239,8 @@ fn test_apply_list_style_switches_style_without_toggling_off() {
             runs: vec![Run {
                 text: "one".into(),
                 ..Run::default()
-            }],
+            }]
+            .into(),
             list: Some(ListItem {
                 kind: ListKind::BulletSolid,
                 level: 0,
@@ -3254,14 +3270,16 @@ fn test_apply_list_style_with_no_selection_applies_to_cursors_own_paragraph_only
                 runs: vec![Run {
                     text: "one".into(),
                     ..Run::default()
-                }],
+                }]
+                .into(),
                 ..Paragraph::default()
             },
             Paragraph {
                 runs: vec![Run {
                     text: "two".into(),
                     ..Run::default()
-                }],
+                }]
+                .into(),
                 ..Paragraph::default()
             },
         ],
@@ -3287,7 +3305,8 @@ fn test_remove_list_formatting_clears_list_on_touched_paragraphs() {
             runs: vec![Run {
                 text: "one".into(),
                 ..Run::default()
-            }],
+            }]
+            .into(),
             list: Some(ListItem {
                 kind: ListKind::NumberUpperRoman,
                 level: 0,
@@ -3310,14 +3329,16 @@ fn test_backspace_at_start_of_list_item_removes_list_formatting_not_text() {
                 runs: vec![Run {
                     text: "before".into(),
                     ..Run::default()
-                }],
+                }]
+                .into(),
                 ..Paragraph::default()
             },
             Paragraph {
                 runs: vec![Run {
                     text: "item".into(),
                     ..Run::default()
-                }],
+                }]
+                .into(),
                 list: Some(ListItem {
                     kind: ListKind::BulletSolid,
                     level: 0,
@@ -3355,7 +3376,8 @@ fn test_backspace_mid_list_item_deletes_text_normally() {
             runs: vec![Run {
                 text: "item".into(),
                 ..Run::default()
-            }],
+            }]
+            .into(),
             list: Some(ListItem {
                 kind: ListKind::BulletSolid,
                 level: 0,
@@ -3389,7 +3411,8 @@ fn test_indent_list_item_increments_level() {
             runs: vec![Run {
                 text: "one".into(),
                 ..Run::default()
-            }],
+            }]
+            .into(),
             list: Some(ListItem {
                 kind: ListKind::BulletSolid,
                 level: 0,
@@ -3417,7 +3440,8 @@ fn test_indent_list_item_caps_at_level_8() {
             runs: vec![Run {
                 text: "one".into(),
                 ..Run::default()
-            }],
+            }]
+            .into(),
             list: Some(ListItem {
                 kind: ListKind::BulletSolid,
                 level: 8,
@@ -3445,7 +3469,8 @@ fn test_outdent_list_item_decrements_level() {
             runs: vec![Run {
                 text: "one".into(),
                 ..Run::default()
-            }],
+            }]
+            .into(),
             list: Some(ListItem {
                 kind: ListKind::BulletSolid,
                 level: 1,
@@ -3473,7 +3498,8 @@ fn test_outdent_list_item_at_level_0_removes_list() {
             runs: vec![Run {
                 text: "one".into(),
                 ..Run::default()
-            }],
+            }]
+            .into(),
             list: Some(ListItem {
                 kind: ListKind::BulletSolid,
                 level: 0,
@@ -3494,7 +3520,8 @@ fn test_indent_list_item_on_non_list_paragraph_is_a_noop() {
             runs: vec![Run {
                 text: "one".into(),
                 ..Run::default()
-            }],
+            }]
+            .into(),
             ..Paragraph::default()
         }],
         1,
@@ -3516,7 +3543,7 @@ fn sized_run(text: &str, size: u16) -> Run {
 
 fn sized_para(runs: Vec<Run>) -> Paragraph {
     Paragraph {
-        runs,
+        runs: runs.into(),
         ..Paragraph::default()
     }
 }
@@ -3664,7 +3691,8 @@ fn test_insert_char_choke_point_keeps_paragraphs_synced() {
             text: "abc".into(),
             bold: true,
             ..Run::default()
-        }],
+        }]
+        .into(),
         heading: 0,
         alignment: Alignment::default(),
         ..Default::default()
@@ -3686,7 +3714,8 @@ fn test_backspace_choke_point_keeps_paragraphs_synced() {
         runs: vec![Run {
             text: "abc".into(),
             ..Run::default()
-        }],
+        }]
+        .into(),
         heading: 0,
         alignment: Alignment::default(),
         ..Default::default()
@@ -3714,7 +3743,8 @@ fn test_delete_selection_choke_point_keeps_paragraphs_synced() {
                 text: " plain".into(),
                 ..Run::default()
             },
-        ],
+        ]
+        .into(),
         heading: 0,
         alignment: Alignment::default(),
         ..Default::default()
@@ -3740,14 +3770,15 @@ fn test_vim_dd_choke_point_keeps_paragraphs_synced() {
                 text: "one".into(),
                 bold: true,
                 ..Run::default()
-            }],
+            }]
+            .into(),
             heading: 0,
             alignment: Alignment::default(),
             ..Default::default()
         },
         Paragraph {
             list: None,
-            runs: vec![run_plain("two")],
+            runs: vec![run_plain("two")].into(),
             heading: 0,
             alignment: Alignment::default(),
             ..Default::default()
@@ -3768,7 +3799,7 @@ fn test_vim_dd_choke_point_keeps_paragraphs_synced() {
 fn test_vim_paste_choke_point_keeps_paragraphs_synced() {
     let paragraphs = vec![Paragraph {
         list: None,
-        runs: vec![run_plain("abc")],
+        runs: vec![run_plain("abc")].into(),
         heading: 0,
         alignment: Alignment::default(),
         ..Default::default()
@@ -3792,14 +3823,15 @@ fn test_dispatch_vim_substitute_only_touches_changed_paragraphs() {
                 text: "foo bar".into(),
                 bold: true,
                 ..Run::default()
-            }],
+            }]
+            .into(),
             heading: 0,
             alignment: Alignment::default(),
             ..Default::default()
         },
         Paragraph {
             list: None,
-            runs: vec![run_plain("untouched")],
+            runs: vec![run_plain("untouched")].into(),
             heading: 0,
             alignment: Alignment::default(),
             ..Default::default()
@@ -3828,7 +3860,7 @@ fn test_dispatch_vim_substitute_only_touches_changed_paragraphs() {
 fn test_insert_newline_via_enter_splits_paragraph_in_sync() {
     let paragraphs = vec![Paragraph {
         list: None,
-        runs: vec![run_plain("hello")],
+        runs: vec![run_plain("hello")].into(),
         heading: 0,
         alignment: Alignment::default(),
         ..Default::default()
@@ -3907,7 +3939,8 @@ fn copy_paste_card_styles_survives_a_docx_save_and_reload() {
             bold: true,
             size,
             ..Run::default()
-        }],
+        }]
+        .into(),
         heading,
         alignment: Alignment::Center,
         ..Default::default()
@@ -3981,7 +4014,8 @@ fn copy_paste_preserves_card_style_heading_and_alignment() {
             bold: true,
             size,
             ..Run::default()
-        }],
+        }]
+        .into(),
         heading,
         alignment: Alignment::Center,
         ..Default::default()
@@ -4050,7 +4084,8 @@ fn copy_paste_keeps_paragraph_attrs_when_the_selection_swallows_the_newline() {
             double_underline: du,
             box_format: boxed,
             ..Run::default()
-        }],
+        }]
+        .into(),
         heading,
         alignment: Alignment::Center,
         ..Default::default()
@@ -4122,7 +4157,8 @@ fn pasting_above_a_card_line_leaves_that_cards_paragraph_attrs_intact() {
             size: 52,
             box_format: true,
             ..Run::default()
-        }],
+        }]
+        .into(),
         heading: 1,
         alignment: Alignment::Center,
         ..Default::default()
@@ -4155,7 +4191,8 @@ fn vim_yank_and_put_preserves_run_and_paragraph_formatting() {
             size: 44,
             double_underline: true,
             ..Run::default()
-        }],
+        }]
+        .into(),
         heading: 2,
         alignment: Alignment::Center,
         ..Default::default()
@@ -4211,7 +4248,8 @@ fn test_multi_paragraph_copy_paste_round_trip_preserves_per_line_formatting() {
                 text: "bold line".into(),
                 bold: true,
                 ..Run::default()
-            }],
+            }]
+            .into(),
             heading: 0,
             alignment: Alignment::default(),
             ..Default::default()
@@ -4224,7 +4262,8 @@ fn test_multi_paragraph_copy_paste_round_trip_preserves_per_line_formatting() {
                 highlight: true,
                 highlight_color: "yellow".into(),
                 ..Run::default()
-            }],
+            }]
+            .into(),
             heading: 0,
             alignment: Alignment::default(),
             ..Default::default()
@@ -5097,7 +5136,8 @@ fn test_undo_restores_paragraphs_not_just_content() {
             text: "bold".into(),
             bold: true,
             ..Run::default()
-        }],
+        }]
+        .into(),
         heading: 0,
         alignment: Alignment::default(),
         ..Default::default()
@@ -5125,7 +5165,8 @@ fn test_redo_restores_paragraphs_not_just_content() {
             text: "bold".into(),
             bold: true,
             ..Run::default()
-        }],
+        }]
+        .into(),
         heading: 0,
         alignment: Alignment::default(),
         ..Default::default()
@@ -5352,7 +5393,8 @@ fn para_plain(text: &str) -> Paragraph {
         runs: vec![Run {
             text: text.to_string(),
             ..Run::default()
-        }],
+        }]
+        .into(),
         heading: 0,
         alignment: Alignment::default(),
         ..Default::default()
@@ -5496,7 +5538,8 @@ fn test_snapshot_byte_estimate_sums_content_and_run_strings() {
             font: Some("Arial".into()), // 5 bytes
             color: Some("FF0000".into()), // 6 bytes
             ..Run::default()
-        }],
+        }]
+        .into(),
         heading: 0,
         alignment: Alignment::default(),
         ..Default::default()
@@ -6408,7 +6451,8 @@ fn substitute_keeps_formatting_and_heading() {
                 underline: true,
                 ..Run::default()
             },
-        ];
+        ]
+        .into();
     });
     s.dispatch_vim_command("%s/foo (bar)/$1 bazz/");
     let p = &s.workspace.tabs[0].document.paragraphs()[0];
@@ -6440,7 +6484,7 @@ fn substitute_does_not_duplicate_a_note_reference() {
     let mut s = make_state("x", 0, None);
     s.workspace.tabs[0]
         .document
-        .edit_structure(|p| p[0].runs = vec![plain("a"), note(), plain("b")]);
+        .edit_structure(|p| p[0].runs = vec![plain("a"), note(), plain("b")].into());
 
     // Inserting around the note leaves exactly one reference, holding only its object char.
     s.dispatch_vim_command("%s/z*/-/g");
@@ -8387,8 +8431,8 @@ fn mixed_format_state() -> AppState {
     };
     make_state_with_paragraphs(
         vec![
-            line(vec![styled("ab", false, false), styled("cd", true, false)]),
-            line(vec![styled("ef", false, true)]),
+            line(vec![styled("ab", false, false), styled("cd", true, false)].into()),
+            line(vec![styled("ef", false, true)].into()),
         ],
         0,
     )
@@ -8879,7 +8923,8 @@ fn test_apply_case_to_selection_mid_run() {
         runs: vec![Run {
             text: "one two three".to_string(),
             ..Run::default()
-        }],
+        }]
+        .into(),
         heading: 0,
         alignment: Alignment::default(),
         ..Default::default()
@@ -8991,14 +9036,14 @@ fn test_apply_line_alignment_only_affects_current_line_not_whole_document() {
     let paragraphs = vec![
         Paragraph {
             list: None,
-            runs: vec![run_plain("first line")],
+            runs: vec![run_plain("first line")].into(),
             heading: 0,
             alignment: Alignment::default(),
             ..Default::default()
         },
         Paragraph {
             list: None,
-            runs: vec![run_plain("second line")],
+            runs: vec![run_plain("second line")].into(),
             heading: 0,
             alignment: Alignment::default(),
             ..Default::default()
@@ -9022,14 +9067,14 @@ fn test_apply_line_alignment_targets_line_under_cursor_not_first_line() {
     let paragraphs = vec![
         Paragraph {
             list: None,
-            runs: vec![run_plain("first line")],
+            runs: vec![run_plain("first line")].into(),
             heading: 0,
             alignment: Alignment::default(),
             ..Default::default()
         },
         Paragraph {
             list: None,
-            runs: vec![run_plain("second line")],
+            runs: vec![run_plain("second line")].into(),
             heading: 0,
             alignment: Alignment::default(),
             ..Default::default()
@@ -9458,14 +9503,15 @@ fn test_condense_with_pilcrows_preserves_run_formatting() {
                 text: "bold".into(),
                 bold: true,
                 ..Run::default()
-            }],
+            }]
+            .into(),
             heading: 0,
             alignment: Alignment::default(),
             ..Default::default()
         },
         Paragraph {
             list: None,
-            runs: vec![run_plain("plain")],
+            runs: vec![run_plain("plain")].into(),
             heading: 0,
             alignment: Alignment::default(),
             ..Default::default()
@@ -9495,7 +9541,8 @@ fn remove_emphasis_strips_only_marked_runs() {
                 text: "manually bold".into(),
                 bold: true,
                 ..Run::default()
-            }],
+            }]
+            .into(),
             heading: 0,
             alignment: Alignment::default(),
             ..Default::default()
@@ -9508,7 +9555,8 @@ fn remove_emphasis_strips_only_marked_runs() {
                 underline: true,
                 emphasis: true,
                 ..Run::default()
-            }],
+            }]
+            .into(),
             heading: 0,
             alignment: Alignment::default(),
             ..Default::default()
@@ -9545,7 +9593,8 @@ fn remove_emphasis_is_a_no_op_when_nothing_is_marked() {
             text: "plain text".into(),
             bold: true,
             ..Run::default()
-        }],
+        }]
+        .into(),
         heading: 0,
         alignment: Alignment::default(),
         ..Default::default()
@@ -9572,7 +9621,8 @@ fn remove_emphasis_respects_an_active_selection() {
                 bold: true,
                 emphasis: true,
                 ..Run::default()
-            }],
+            }]
+            .into(),
             heading: 0,
             alignment: Alignment::default(),
             ..Default::default()
@@ -9584,7 +9634,8 @@ fn remove_emphasis_respects_an_active_selection() {
                 bold: true,
                 emphasis: true,
                 ..Run::default()
-            }],
+            }]
+            .into(),
             heading: 0,
             alignment: Alignment::default(),
             ..Default::default()
@@ -9619,7 +9670,8 @@ fn remove_non_highlighted_underlining_skips_highlighted_runs() {
                 highlight: true,
                 ..Run::default()
             },
-        ],
+        ]
+        .into(),
         heading: 0,
         alignment: Alignment::default(),
         ..Default::default()
@@ -9653,7 +9705,8 @@ fn remove_non_highlighted_underlining_respects_an_active_selection() {
                 text: "one".into(),
                 underline: true,
                 ..Run::default()
-            }],
+            }]
+            .into(),
             heading: 0,
             alignment: Alignment::default(),
             ..Default::default()
@@ -9664,7 +9717,8 @@ fn remove_non_highlighted_underlining_respects_an_active_selection() {
                 text: "two".into(),
                 underline: true,
                 ..Run::default()
-            }],
+            }]
+            .into(),
             heading: 0,
             alignment: Alignment::default(),
             ..Default::default()
@@ -9719,7 +9773,8 @@ fn remove_pilcrows_strips_the_marker_and_keeps_formatting() {
             text: "bold¶text".into(),
             bold: true,
             ..Run::default()
-        }],
+        }]
+        .into(),
         heading: 0,
         alignment: Alignment::default(),
         ..Default::default()
@@ -9757,7 +9812,8 @@ fn tag_para(text: &str) -> Paragraph {
             size: 26,
             style: Some(CardStyle::Tag),
             ..Run::default()
-        }],
+        }]
+        .into(),
         heading: CardStyleKind::Tag.heading_level(),
         alignment: Alignment::default(),
         ..Default::default()
@@ -9858,7 +9914,8 @@ fn spoken_words_in_selection_counts_only_read_aloud_text() {
                 style: Some(CardStyle::Cite),
                 ..Run::default()
             },
-        ],
+        ]
+        .into(),
         heading: 0,
         alignment: Alignment::default(),
         ..Default::default()
@@ -9894,7 +9951,7 @@ fn tagged(text: &str) -> Run {
 fn tagged_doc(cursor: usize) -> AppState {
     let para = || Paragraph {
         list: None,
-        runs: vec![tagged("TAG"), run_plain(" body")],
+        runs: vec![tagged("TAG"), run_plain(" body")].into(),
         heading: 0,
         alignment: Alignment::default(),
         ..Default::default()
@@ -10021,14 +10078,15 @@ fn test_condense_selection_preserves_run_formatting() {
                 text: "bold".into(),
                 bold: true,
                 ..Run::default()
-            }],
+            }]
+            .into(),
             heading: 0,
             alignment: Alignment::default(),
             ..Default::default()
         },
         Paragraph {
             list: None,
-            runs: vec![run_plain("plain")],
+            runs: vec![run_plain("plain")].into(),
             heading: 0,
             alignment: Alignment::default(),
             ..Default::default()
@@ -10107,7 +10165,8 @@ fn underlining_leaves_sizes_that_are_not_the_shrink_size_alone() {
                 size: 8,
                 ..Run::default()
             },
-        ],
+        ]
+        .into(),
         heading: 0,
         alignment: Alignment::default(),
         ..Default::default()
@@ -10133,7 +10192,8 @@ fn un_underlining_does_not_resize() {
             underline: true,
             size: 8,
             ..Run::default()
-        }],
+        }]
+        .into(),
         heading: 0,
         alignment: Alignment::default(),
         ..Default::default()
@@ -10167,7 +10227,8 @@ fn test_shrink_text_leaves_underlined_runs_untouched() {
                 size: 24,
                 ..Run::default()
             },
-        ],
+        ]
+        .into(),
         heading: 0,
         alignment: Alignment::default(),
         ..Default::default()
@@ -10190,14 +10251,14 @@ fn test_apply_card_style_sets_heading_on_correct_line_when_cursor_on_second_line
     let paragraphs = vec![
         Paragraph {
             list: None,
-            runs: vec![run_plain("first line")],
+            runs: vec![run_plain("first line")].into(),
             heading: 0,
             alignment: Alignment::default(),
             ..Default::default()
         },
         Paragraph {
             list: None,
-            runs: vec![run_plain("second line")],
+            runs: vec![run_plain("second line")].into(),
             heading: 0,
             alignment: Alignment::default(),
             ..Default::default()
@@ -10237,35 +10298,35 @@ fn test_apply_card_style_end_to_end_through_wikifi_export() {
     let paragraphs = vec![
         Paragraph {
             list: None,
-            runs: vec![run_plain("Case Title")],
+            runs: vec![run_plain("Case Title")].into(),
             heading: 0,
             alignment: Alignment::default(),
             ..Default::default()
         },
         Paragraph {
             list: None,
-            runs: vec![run_plain("Off-case Subtitle")],
+            runs: vec![run_plain("Off-case Subtitle")].into(),
             heading: 0,
             alignment: Alignment::default(),
             ..Default::default()
         },
         Paragraph {
             list: None,
-            runs: vec![run_plain("Block heading")],
+            runs: vec![run_plain("Block heading")].into(),
             heading: 0,
             alignment: Alignment::default(),
             ..Default::default()
         },
         Paragraph {
             list: None,
-            runs: vec![run_plain("Tag text")],
+            runs: vec![run_plain("Tag text")].into(),
             heading: 0,
             alignment: Alignment::default(),
             ..Default::default()
         },
         Paragraph {
             list: None,
-            runs: vec![run_plain("plain body text")],
+            runs: vec![run_plain("plain body text")].into(),
             heading: 0,
             alignment: Alignment::default(),
             ..Default::default()
@@ -10564,7 +10625,8 @@ fn document_stats_counts_total_tag_and_highlighted_words() {
             text: "extinction comes first".into(),
             bold: true,
             ..Run::default()
-        }],
+        }]
+        .into(),
         heading: 4, // Tag — CardStyleKind::heading_level
         alignment: Alignment::default(),
         ..Default::default()
@@ -10586,7 +10648,8 @@ fn document_stats_counts_total_tag_and_highlighted_words() {
                 text: " unread tail".into(),
                 ..Run::default()
             },
-        ],
+        ]
+        .into(),
         heading: 0,
         alignment: Alignment::default(),
         ..Default::default()
@@ -10609,7 +10672,8 @@ fn document_stats_ignores_heading_levels_that_are_not_tag() {
         runs: vec![Run {
             text: "not a tag".into(),
             ..Run::default()
-        }],
+        }]
+        .into(),
         heading: 1,
         alignment: Alignment::default(),
         ..Default::default()
@@ -11820,7 +11884,8 @@ fn nav_para(text: &str, heading: u8) -> Paragraph {
         runs: vec![Run {
             text: text.to_string(),
             ..Run::default()
-        }],
+        }]
+        .into(),
         heading,
         alignment: Alignment::default(),
         ..Default::default()
@@ -12393,7 +12458,8 @@ fn paste_into_a_large_document_is_not_quadratic() {
             runs: vec![Run {
                 text: "lorem ipsum dolor sit amet ".repeat(8),
                 ..Run::default()
-            }],
+            }]
+            .into(),
             ..Paragraph::default()
         })
         .collect();
@@ -12455,7 +12521,8 @@ fn outline_state() -> AppState {
         runs: vec![Run {
             text: text.to_string(),
             ..Run::default()
-        }],
+        }]
+        .into(),
         ..Paragraph::default()
     };
     make_state_with_paragraphs(
@@ -12769,7 +12836,8 @@ fn copy_source_keeps_run_formatting_in_a_partial_selection() {
                 underline: true,
                 ..Default::default()
             },
-        ],
+        ]
+        .into(),
         ..Default::default()
     };
     let mut s = make_state_with_paragraphs(vec![tag_para("T"), marked], 0);
@@ -13472,7 +13540,8 @@ fn cite_para(text: &str) -> Paragraph {
         size: 26,
         style: Some(CardStyle::Cite),
         ..Run::default()
-    }];
+    }]
+    .into();
     p
 }
 
@@ -13995,7 +14064,8 @@ fn stats_for_counts_tag_highlighted_and_cite_words() {
             text: " gamma".into(),
             ..Run::default()
         },
-    ];
+    ]
+    .into();
     let stats = crate::state::stats_for(&[tag_para("one two three"), body]);
     assert_eq!(
         (stats.total_words, stats.tag_words, stats.highlighted_words),
@@ -14011,7 +14081,8 @@ fn stats_for_counts_unhighlighted_cite_runs_as_spoken() {
         text: "Smith 24".into(),
         style: Some(CardStyle::Cite),
         ..Run::default()
-    }];
+    }]
+    .into();
     let stats = crate::state::stats_for(&[cite]);
     assert_eq!((stats.cite_words, stats.spoken_words), (2, 2));
 }
@@ -15361,7 +15432,8 @@ fn standardize_repaints_custom_hex_but_spares_the_lock_color() {
                 hl("b", "d9d9d9"),
                 run_plain(" "),
                 hl("c", "D9D9D9"),
-            ],
+            ]
+            .into(),
             ..Default::default()
         }],
         0,
@@ -15927,7 +15999,8 @@ fn bullet(text: &str) -> Paragraph {
         runs: vec![Run {
             text: text.into(),
             ..Run::default()
-        }],
+        }]
+        .into(),
         list: Some(ListItem {
             kind: ListKind::BulletSolid,
             level: 0,
@@ -16223,71 +16296,235 @@ fn unreadable() -> Result<(Vec<Paragraph>, DocxOrigin), crate::app::error::AppEr
     ))
 }
 
-#[test]
-fn opening_a_pdf_adds_no_tab() {
-    let path = std::path::PathBuf::from("/x/Smith 24.PDF");
-    let mut s = make_state("draft", 0, None);
-    s.complete_open_file(path.clone(), unreadable());
-    assert_eq!(s.workspace.pdf.as_ref(), Some(&path));
-    assert_eq!(s.workspace.tabs.len(), 1);
-    assert_eq!(s.workspace.tabs[0].document.content(), "draft");
+fn titles(s: &AppState) -> Vec<String> {
+    s.strip_tabs().into_iter().map(|t| t.title).collect()
+}
 
-    let mut s = make_state("draft", 0, None);
-    let id = s.workspace.tabs[0].id;
-    s.complete_open_file_in_current_tab(path.clone(), Some(id), unreadable());
-    assert_eq!(s.workspace.pdf.as_ref(), Some(&path));
-    assert_eq!(s.workspace.tabs.len(), 1);
-    assert_eq!(s.workspace.tabs[0].id, id);
-    assert!(s.ui.notifications.is_empty());
+/// What each pane shows, by title, and what the document commands act on.
+fn shown(s: &AppState) -> (String, String, Option<String>) {
+    let title = |id: Option<TabId>| {
+        let tabs = s.strip_tabs();
+        let tab = tabs.into_iter().find(|t| Some(t.id) == id);
+        tab.map(|t| t.title).unwrap_or_default()
+    };
+    let active = s.workspace.tabs.get(s.workspace.active_tab);
+    (
+        title(s.pane_tab_id(Pane::Primary)),
+        title(s.pane_tab_id(Pane::Secondary)),
+        active.map(|t| t.title.clone()),
+    )
+}
+
+/// Documents "A" and "B", then a.pdf, which is on screen.
+fn docs_and_pdf() -> (AppState, TabId) {
+    let mut s = make_state_with_tabs(2);
+    for (tab, title) in s.workspace.tabs.iter_mut().zip(["A", "B"]) {
+        tab.title = title.into();
+        let mut paras = default_paragraphs();
+        paras[0].runs[0].text = title.into();
+        tab.document.replace_paragraphs(paras);
+    }
+    s.set_active_tab(0);
+    let id = s.open_view(TabKind::Pdf("/x/a.pdf".into()));
+    (s, id)
 }
 
 #[test]
-fn pdf_and_split_replace_each_other() {
+fn a_pdf_opens_in_its_own_tab() {
+    let path = std::path::PathBuf::from("/x/Smith 24.PDF");
     let mut s = make_state("draft", 0, None);
-    s.open_split();
-    let tabs = s.workspace.tabs.len();
+    s.complete_open_file(path.clone(), unreadable());
+    assert_eq!(s.workspace.tabs.len(), 1, "a PDF is never a document");
+    assert_eq!(s.workspace.tabs[0].document.content(), "draft");
+    assert_eq!(titles(&s)[1], "Smith 24.PDF");
+    assert_eq!(shown(&s).0, "Smith 24.PDF");
+    assert_eq!(s.workspace.active_tab, NO_DOCUMENT);
+    assert!(s.ui.notifications.is_empty());
+
+    // Again: the same tab, asked for once more.
+    let asked = s.workspace.pdf_requests;
+    s.set_active_tab(0);
+    let id = s.workspace.tabs[0].id;
+    s.complete_open_file_in_current_tab(path, Some(id), unreadable());
+    assert_eq!(titles(&s).len(), 2);
+    assert_eq!(shown(&s).0, "Smith 24.PDF");
+    assert_eq!(s.workspace.pdf_requests, asked + 1);
+}
+
+#[test]
+fn a_pdf_takes_the_place_of_an_untouched_blank_tab() {
+    let mut s = make_state("", 0, None);
+    s.workspace.tabs = vec![Tab::new_empty(TabId(0))];
     s.open_pdf("/x/a.pdf".into());
-    assert!(!s.workspace.split_view);
-    assert_eq!(s.workspace.tabs.len(), tabs);
+    assert_eq!(titles(&s), ["a.pdf"]);
+    assert!(s.workspace.tabs.is_empty());
+    // The only tab: it stays.
+    s.request_close_tab(0);
+    assert_eq!(titles(&s), ["a.pdf"]);
+    s.new_tab();
+    assert_eq!(titles(&s).len(), 2);
+    assert_eq!(s.workspace.active_tab, 0);
+}
+
+#[test]
+fn tabs_of_every_kind_share_the_tab_bar() {
+    let (mut s, _) = docs_and_pdf();
+    s.move_tab(2, 1);
+    assert_eq!(titles(&s), ["A", "a.pdf", "B"]);
+    assert_eq!(shown(&s), ("a.pdf".into(), "".into(), None));
+    s.next_tab();
+    assert_eq!(shown(&s), ("B".into(), "".into(), Some("B".into())));
+    s.prev_tab();
+    s.prev_tab();
+    assert_eq!(shown(&s).0, "A");
+    s.prev_tab();
+    assert_eq!(shown(&s).0, "B");
+    // Moving documents keeps the same one active.
+    s.move_tab(2, 0);
+    assert_eq!(titles(&s), ["B", "A", "a.pdf"]);
+    assert_eq!(shown(&s), ("B".into(), "".into(), Some("B".into())));
+
+    s.close_tabs_to_left(2);
+    assert_eq!(s.ui.pending_close, None);
+    assert_eq!(titles(&s), ["a.pdf"]);
+}
+
+#[test]
+fn closing_a_pdf_shows_the_next_tab_and_it_can_be_reopened() {
+    let (mut s, _) = docs_and_pdf();
+    s.request_close_tab(s.focused_position());
+    assert_eq!(titles(&s), ["A", "B"]);
+    assert_eq!(shown(&s), ("B".into(), "".into(), Some("B".into())));
+    assert_eq!(s.workspace.pending_focus_editor, Some(Pane::Primary));
+    s.reopen_closed_tab();
+    assert_eq!(shown(&s).0, "a.pdf");
+}
+
+#[test]
+fn commands_act_on_the_document_beside_a_pdf_and_on_none_without_one() {
+    let (mut s, id) = docs_and_pdf();
+    assert_eq!(s.workspace.active_tab, NO_DOCUMENT);
+    s.insert_str("typed");
+    s.move_to_other_pane(id);
+    // The last document used goes beside it.
+    assert_eq!(shown(&s), ("A".into(), "a.pdf".into(), Some("A".into())));
+    assert_eq!(s.workspace.focused_pane, Pane::Secondary);
+    s.focus_document();
     assert_eq!(s.workspace.focused_pane, Pane::Primary);
-    s.open_split();
-    assert!(s.workspace.split_view);
-    assert_eq!(s.workspace.pdf, None);
+    assert_eq!(s.workspace.tabs[0].document.content(), "A");
+    // Another tab takes the focused pane's place; the PDF stays.
+    s.set_active_tab(1);
+    assert_eq!(shown(&s), ("B".into(), "a.pdf".into(), Some("B".into())));
+    // Choosing the PDF's tab focuses its pane.
+    s.set_active_tab(2);
+    assert_eq!(s.workspace.focused_pane, Pane::Secondary);
+    s.close_split();
+    assert_eq!(shown(&s), ("a.pdf".into(), "".into(), None));
+}
+
+#[test]
+fn closing_a_tab_beside_another_leaves_the_other_in_place() {
+    let (mut s, id) = docs_and_pdf();
+    s.move_to_other_pane(id);
+    s.close_tab(2);
+    assert_eq!(shown(&s), ("A".into(), "".into(), Some("A".into())));
+
+    let (mut s, id) = docs_and_pdf();
+    s.move_to_other_pane(id);
+    s.close_tab(0);
+    assert_eq!(shown(&s), ("B".into(), "a.pdf".into(), Some("B".into())));
+    s.close_tab(0);
+    assert_eq!(shown(&s), ("a.pdf".into(), "".into(), None));
+}
+
+#[test]
+fn the_only_tab_opens_in_the_split_beside_a_new_document() {
+    let mut s = make_state("", 0, None);
+    s.workspace.tabs = vec![Tab::new_empty(TabId(0))];
+    s.open_pdf("/x/a.pdf".into());
+    let id = s.strip()[0];
+    s.move_to_other_pane(id);
+    assert_eq!(s.workspace.tabs.len(), 1);
+    assert_eq!(shown(&s).1, "a.pdf");
+    assert_eq!(s.workspace.active_tab, 0);
 }
 
 #[test]
 fn arranging_the_speech_doc_replaces_the_pdf() {
-    let mut s = make_state_with_tabs(2);
+    let (mut s, id) = docs_and_pdf();
     s.workspace.speech_tab = Some(s.workspace.tabs[1].id);
-    s.open_pdf("/x/a.pdf".into());
+    s.move_to_other_pane(id);
     s.arrange_speech_doc();
-    assert!(s.workspace.split_view);
-    assert_eq!(s.workspace.pdf, None);
-}
-
-#[test]
-fn opening_a_pdf_keeps_the_cursor_in_the_document() {
-    let mut s = make_state("draft", 0, None);
-    s.open_pdf("/x/a.pdf".into());
-    assert_eq!(s.workspace.pending_focus_editor, Some(Pane::Primary));
+    assert_eq!(shown(&s), ("A".into(), "B".into(), Some("A".into())));
+    assert_eq!(titles(&s).len(), 3);
 }
 
 #[test]
 fn opening_a_pdf_in_the_side_pane_leaves_no_blank_tab() {
     let mut s = make_state("draft", 0, None);
     s.open_file_in_side_pane("/x/a.pdf".into());
-    assert!(s.workspace.pdf.is_some());
-    assert!(!s.workspace.split_view);
-    assert_eq!(s.workspace.tabs.len(), 1);
+    assert!(s.workspace.split_view);
+    assert_eq!(shown(&s).1, "a.pdf");
+    assert_eq!(s.workspace.active_tab, 0);
+    assert_eq!(titles(&s).len(), 2);
 }
 
 #[test]
-fn closing_a_pdf_returns_to_the_editor() {
+fn insert_from_a_pdf_alone_brings_back_the_last_document() {
+    let (mut s, _) = docs_and_pdf();
+    s.insert_from_pdf("quote ", &[]);
+    assert_eq!(s.workspace.tabs[0].document.content(), "quote A");
+    assert_eq!(shown(&s), ("A".into(), "a.pdf".into(), Some("A".into())));
+    assert_eq!(s.workspace.focused_pane, Pane::Primary);
+}
+
+#[test]
+fn session_brings_back_every_kind_of_tab_in_order() {
+    let dir = temp_test_dir("session_kinds");
+    let (doc, pdf) = (dir.join("c.docx"), dir.join("a.pdf"));
+    let blank = crate::state::default_paragraphs();
+    crate::docx_parser::create_new_docx(&blank, &doc, Default::default()).unwrap();
+    std::fs::write(&pdf, b"%PDF").unwrap();
+    let mut s = make_state("", 0, None);
+    s.settings_path = dir.join("settings.conf");
+    s.workspace.tabs = vec![Tab::new_empty(TabId(0))];
+    s.open_file(pdf);
+    s.open_view(TabKind::Chat("17-3".into()));
+    s.open_file(doc);
+    s.set_active_tab(1);
+    s.persist_session();
+
+    let mut again = make_state("", 0, None);
+    again.settings_path = s.settings_path.clone();
+    again.workspace.tabs = vec![Tab::new_empty(TabId(0))];
+    again.restore_session();
+    assert_eq!(titles(&again), ["a.pdf", "AI chat", "c.docx"]);
+    assert_eq!(again.chat_tab().unwrap().1, "17-3");
+    assert_eq!(shown(&again).0, "AI chat");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn the_chat_tab_follows_the_conversation_and_goes_back_to_the_sidebar() {
+    let (mut s, _) = docs_and_pdf();
+    s.open_view(TabKind::Chat("1".into()));
+    assert!(s.set_chat_id("2") && !s.set_chat_id("2"));
+    let tabs = titles(&s).len();
+    s.open_view(TabKind::Chat("2".into()));
+    assert_eq!(titles(&s).len(), tabs);
+    assert!(s.close_chat_tab() && !s.close_chat_tab());
+    assert_eq!(titles(&s), ["A", "B", "a.pdf"]);
+}
+
+#[test]
+fn renaming_a_pdf_keeps_its_tab() {
+    let dir = temp_test_dir("rename_open_pdf");
+    std::fs::write(dir.join("a.pdf"), b"%PDF").unwrap();
     let mut s = make_state("draft", 0, None);
-    s.open_pdf("/x/a.pdf".into());
-    s.close_pdf();
-    assert_eq!(s.workspace.pdf, None);
-    assert_eq!(s.workspace.pending_focus_editor, Some(Pane::Primary));
+    s.open_pdf(dir.join("a.pdf"));
+    s.rename_path(&dir.join("a.pdf"), "b.pdf").unwrap();
+    assert_eq!(titles(&s)[1], "b.pdf");
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -16387,7 +16624,7 @@ fn sidebar_lists_pdfs_but_open_all_and_nav_skip_them() {
         [dir.join("c.docx")]
     );
     s.open_all_files_in_dir(&dir);
-    assert_eq!(s.workspace.pdf, None);
+    assert!(s.workspace.views.is_empty());
     assert_eq!(s.workspace.tabs.last().unwrap().title, "c.docx");
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -16397,6 +16634,9 @@ fn opening_a_pdf_leaves_read_mode() {
     let mut s = make_state("draft", 0, None);
     s.toggle_read_mode();
     s.open_pdf("/x/a.pdf".into());
+    assert!(!s.ui.read_mode);
+    // And it needs a document.
+    s.toggle_read_mode();
     assert!(!s.ui.read_mode);
 }
 
@@ -16408,4 +16648,188 @@ fn a_pdf_is_never_read_as_a_document() {
         .load_document(std::path::Path::new("/no/such/file.pdf"))
         .unwrap_err();
     assert!(error.to_string().contains("PDF"), "{error}");
+}
+
+/// Documents "A" to "D", with "A" on screen.
+fn four_docs() -> (AppState, Vec<TabId>) {
+    let mut s = make_state_with_tabs(4);
+    for (tab, title) in s.workspace.tabs.iter_mut().zip(["A", "B", "C", "D"]) {
+        tab.title = title.into();
+        let mut paras = default_paragraphs();
+        paras[0].runs[0].text = title.into();
+        tab.document.replace_paragraphs(paras);
+    }
+    s.set_active_tab(0);
+    let ids = s.strip();
+    (s, ids)
+}
+
+/// The titles of each pane's tabs.
+fn sides(s: &AppState) -> [String; 2] {
+    [Pane::Primary, Pane::Secondary].map(|pane| {
+        let tabs = s.strip_tabs().into_iter().filter(|t| t.pane == pane);
+        tabs.map(|t| t.title).collect::<Vec<_>>().join(" ")
+    })
+}
+
+#[test]
+fn a_tab_dropped_on_a_side_splits_to_that_side() {
+    let (mut s, ids) = four_docs();
+    s.move_to_pane(ids[2], Pane::Secondary);
+    assert_eq!(sides(&s), ["A B D", "C"]);
+    assert_eq!(shown(&s), ("A".into(), "C".into(), Some("C".into())));
+
+    let (mut s, ids) = four_docs();
+    s.move_to_pane(ids[2], Pane::Primary);
+    assert_eq!(sides(&s), ["C", "A B D"]);
+    assert_eq!(shown(&s), ("C".into(), "A".into(), Some("C".into())));
+
+    // The tab on screen can't be beside itself.
+    let (mut s, ids) = four_docs();
+    s.move_to_pane(ids[0], Pane::Secondary);
+    assert_eq!(sides(&s), ["B C D", "A"]);
+    assert_eq!(shown(&s).1, "A");
+    assert_ne!(shown(&s).0, "A");
+}
+
+#[test]
+fn a_pane_closes_when_its_last_tab_leaves_or_closes() {
+    let (mut s, ids) = four_docs();
+    s.move_to_pane(ids[2], Pane::Secondary);
+    s.move_to_other_pane(ids[2]);
+    assert!(!s.workspace.split_view);
+    assert_eq!(shown(&s).0, "C");
+
+    s.move_to_pane(ids[1], Pane::Primary);
+    assert_eq!(sides(&s)[0], "B");
+    s.close_tab(0);
+    assert!(!s.workspace.split_view);
+    assert_eq!(s.strip().len(), 3);
+    assert!(s.workspace.second_tabs.is_empty());
+}
+
+#[test]
+fn closing_a_tab_shows_the_next_one_of_the_same_pane() {
+    let (mut s, ids) = four_docs();
+    s.move_to_pane(ids[2], Pane::Secondary);
+    s.move_to_pane(ids[3], Pane::Secondary);
+    assert_eq!(sides(&s), ["A B", "C D"]);
+    s.close_tab(3);
+    assert_eq!(shown(&s), ("A".into(), "C".into(), Some("C".into())));
+    s.close_tab(0);
+    assert_eq!(shown(&s), ("B".into(), "C".into(), Some("C".into())));
+}
+
+#[test]
+fn next_tab_and_close_to_the_right_stay_in_their_pane() {
+    let (mut s, ids) = four_docs();
+    s.move_to_pane(ids[2], Pane::Secondary);
+    s.move_to_pane(ids[3], Pane::Secondary);
+    s.next_tab();
+    assert_eq!(shown(&s), ("A".into(), "C".into(), Some("C".into())));
+    s.prev_tab();
+    assert_eq!(shown(&s).1, "D");
+    s.close_tabs_to_right(0);
+    assert_eq!(sides(&s), ["A", "C D"]);
+    s.close_tabs_to_left(2);
+    assert_eq!(sides(&s), ["A", "D"]);
+}
+
+#[test]
+fn a_tab_can_be_placed_among_the_other_panes_tabs() {
+    let (mut s, ids) = four_docs();
+    s.move_to_pane(ids[2], Pane::Secondary);
+    s.move_to_pane(ids[3], Pane::Secondary);
+    s.place_tab(ids[0], Pane::Secondary, Some(ids[3]));
+    assert_eq!(sides(&s), ["B", "C A D"]);
+    s.place_tab(ids[3], Pane::Primary, Some(ids[1]));
+    assert_eq!(sides(&s), ["D B", "C A"]);
+    s.place_tab(ids[2], Pane::Secondary, None);
+    assert_eq!(sides(&s), ["D B", "A C"]);
+    // Every document kept its own text through the moves.
+    for tab in &s.workspace.tabs {
+        assert_eq!(tab.document.content(), tab.title);
+    }
+}
+
+#[test]
+fn a_blank_half_takes_the_next_tab_opened_and_leaves_nothing_behind() {
+    let (mut s, _) = four_docs();
+    s.toggle_split();
+    assert_eq!(s.strip().len(), 5);
+    s.open_view(TabKind::Pdf("/x/a.pdf".into()));
+    assert_eq!(sides(&s), ["A B C D", "a.pdf"]);
+    s.toggle_split();
+    // Beside a PDF goes the last document, not a blank tab.
+    s.toggle_split();
+    assert_eq!(shown(&s).1, "a.pdf");
+    assert_eq!(shown(&s).0, "A");
+    s.toggle_split();
+    assert_eq!(s.strip().len(), 5);
+
+    let (mut s, _) = four_docs();
+    s.toggle_split();
+    s.toggle_split();
+    assert_eq!(s.strip().len(), 4, "the unused blank tab goes away");
+    assert_eq!(shown(&s).0, "A");
+}
+
+#[test]
+fn session_brings_back_the_split() {
+    let dir = temp_test_dir("session_split");
+    let mut s = make_state("", 0, None);
+    s.settings_path = dir.join("settings.conf");
+    s.workspace.tabs = vec![Tab::new_empty(TabId(0))];
+    for name in ["a", "b", "c", "d"] {
+        let path = dir.join(format!("{name}.docx"));
+        crate::docx_parser::create_new_docx(&default_paragraphs(), &path, Default::default())
+            .unwrap();
+        s.open_file(path);
+    }
+    let ids = s.strip();
+    s.move_to_pane(ids[1], Pane::Secondary);
+    s.move_to_pane(ids[3], Pane::Secondary);
+    s.set_active_tab(0);
+    s.workspace.split_ratio = 0.3;
+    s.persist_session();
+    let restored = || {
+        let mut again = make_state("", 0, None);
+        again.settings_path = dir.join("settings.conf");
+        again.workspace.tabs = vec![Tab::new_empty(TabId(0))];
+        again.restore_session();
+        again
+    };
+    let again = restored();
+    assert_eq!(sides(&again), sides(&s));
+    assert_eq!(shown(&again), shown(&s));
+    assert_eq!(again.workspace.split_ratio, 0.3);
+    assert_eq!(again.workspace.focused_pane, Pane::Primary);
+
+    // With one side's files gone there is nothing to split.
+    s.persist_session();
+    for name in ["b", "d"] {
+        std::fs::remove_file(dir.join(format!("{name}.docx"))).unwrap();
+    }
+    let again = restored();
+    assert!(!again.workspace.split_view);
+    assert_eq!(again.strip().len(), 2);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Typing in a long document copies only the paragraph typed in: undo steps, the layout and
+/// recovery snapshots share the rest.
+#[test]
+fn an_edit_copies_only_the_paragraph_it_changes() {
+    let mut s = make_state("one\ntwo\nthree", 5, None);
+    let before = s.workspace.tabs[0].document.paragraphs().to_vec();
+    s.insert_char('x');
+    s.workspace.tabs[0].selection = Some((4, 6));
+    s.apply_formatting_to_selection(FormatOp::Bold(true));
+    let doc = &s.workspace.tabs[0].document;
+    let shared = |a: &[Paragraph], b: &[Paragraph]| -> Vec<bool> {
+        let same = |(a, b): (&Paragraph, &Paragraph)| a.runs.as_ptr() == b.runs.as_ptr();
+        a.iter().zip(b).map(same).collect()
+    };
+    assert_eq!(shared(&before, doc.paragraphs()), [true, false, true]);
+    assert_eq!(shared(&before, &doc.undo_stack[0]), [true, true, true]);
 }

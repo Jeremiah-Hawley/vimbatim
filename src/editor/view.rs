@@ -17,7 +17,7 @@ use crate::editor::geometry::{
 use crate::editor::layout::{
     build_visual_rows_reusing, column_for_x_in_row, display_line, document_lines, drawing_size_px,
     expand_rows_for_display, hidden_wrap_rows, line_for_y, line_height_px, list_item_ordinal,
-    list_marker_text, nearest_wrap_row_for_display_row, paints_run_box, picture_key,
+    list_marker_text, nearest_wrap_row_for_display_row, paints_run_box, para_facts, picture_key,
     picture_placements, row_cache_is_valid_for, row_edge_target_col, row_slot_px,
     selection_span_for_line, split_object_spans, sub_cursor_for_run, text_line_box_px,
     visual_row_for_line_col, x_for_col_in_row, PicturePlacement, RowCache, RowEdge, WrapKey,
@@ -413,7 +413,10 @@ pub struct TextEditor {
     auto_scroller: AutoScroller,
     /// `@` was pressed, awaiting the register.
     macro_at_pending: bool,
-    row_cache: Option<RowCache>,
+    /// One per tab lately shown here, the current one first. Shared with the auto-scroller.
+    row_cache: Rc<RefCell<Vec<Rc<RowCache>>>>,
+    /// `row_cache` was rebuilt since the last frame.
+    rows_rebuilt: Cell<bool>,
     /// Lives here because the decoration is rebuilt every frame.
     scrollbar_grab: Rc<Cell<f32>>,
     /// Whether the pointer is currently down on the scrollbar — see
@@ -483,6 +486,9 @@ fn spell_ranges_cached(
     cache.entries.insert(line.to_string(), ranges.clone());
     ranges
 }
+/// How many tabs' layouts a pane keeps, so that switching back to a long document is instant.
+const ROW_CACHE_TABS: usize = 6;
+
 impl TextEditor {
     pub fn new(state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
         Self::for_pane(state, Pane::Primary, cx)
@@ -501,11 +507,14 @@ impl TextEditor {
         let auto_scroll_list = uniform_list_scroll_handle.clone();
         let list_len = Rc::new(Cell::new(0));
         let auto_scroll_list_len = list_len.clone();
+        let row_cache = Rc::new(RefCell::new(Vec::new()));
+        let auto_scroll_rows = row_cache.clone();
         let auto_scroller = AutoScroller::new(
             scroll_handle.clone(),
             Rc::new(move |position, bounds, scroll_y, cx| {
                 extend_auto_scroll_selection(
                     &auto_scroll_state,
+                    &auto_scroll_rows,
                     &auto_scroll_list,
                     auto_scroll_list_len.get(),
                     position,
@@ -523,7 +532,8 @@ impl TextEditor {
             list_len,
             auto_scroller,
             macro_at_pending: false,
-            row_cache: None,
+            row_cache,
+            rows_rebuilt: Cell::new(false),
             scrollbar_grab: Rc::new(Cell::new(0.0)),
             scrollbar_pressed: Rc::new(Cell::new(false)),
             card_drag: None,
@@ -619,7 +629,7 @@ impl TextEditor {
         ))
     }
 
-    /// Cached row tables if still valid, else computed fresh (without storing).
+    /// The parts of `row_tables` that most callers want.
     fn cached_or_fresh_row_tables(
         &self,
         cx: &Context<Self>,
@@ -629,31 +639,35 @@ impl TextEditor {
         Rc<Vec<Option<usize>>>,
         Rc<Vec<usize>>,
     ) {
-        let idx = self.tab_index(cx);
+        let cache = self.row_tables(cx, viewport_width);
+        (
+            cache.rows.clone(),
+            cache.display_to_wrap.clone(),
+            cache.wrap_to_display.clone(),
+        )
+    }
+
+    /// This pane's document laid out in rows: built once per change, and kept for painting,
+    /// scrolling and hit-testing alike.
+    fn row_tables(&self, cx: &Context<Self>, viewport_width: f32) -> Rc<RowCache> {
         let state = self.state.read(cx);
+        let tab = self
+            .tab_index(cx)
+            .and_then(|i| state.workspace().tabs.get(i));
         let dragging = state.workspace().split_dragging;
         let invisibility = state.ui().invisibility_mode;
-        let cite_size = state.preferences().cite_size_half_points;
-        let fold_version = idx
-            .and_then(|i| state.workspace().tabs.get(i))
-            .map(|t| t.fold_version)
-            .unwrap_or(0);
-        let folds = idx
-            .and_then(|i| state.workspace().tabs.get(i))
-            .map(|t| t.folded_headings.clone())
-            .unwrap_or_default();
-        let tab_id = idx
-            .and_then(|i| state.workspace().tabs.get(i))
-            .map(|t| t.id.0)
-            .unwrap_or(usize::MAX);
-        let content_version = idx
-            .and_then(|i| state.workspace().tabs.get(i))
-            .map(|t| t.document.content_version)
-            .unwrap_or(0);
+        let fold_version = tab.map_or(0, |t| t.fold_version);
+        let tab_id = tab.map_or(usize::MAX, |t| t.id.0);
+        let content_version = tab.map_or(0, |t| t.document.content_version);
         let zoom = state.zoom();
         let line_spacing = state.preferences().line_spacing;
-        if let Some(cache) = self.row_cache.as_ref() {
-            if row_cache_is_valid_for(
+        let mut caches = self.row_cache.borrow_mut();
+        if let Some(i) = caches.iter().position(|c| c.tab_id == tab_id) {
+            caches[..=i].rotate_right(1);
+        }
+        let old = caches.first().filter(|c| c.tab_id == tab_id).cloned();
+        if let Some(cache) = old.as_ref().filter(|cache| {
+            row_cache_is_valid_for(
                 cache,
                 tab_id,
                 content_version,
@@ -663,21 +677,21 @@ impl TextEditor {
                 dragging,
                 invisibility,
                 fold_version,
-            ) {
-                return (
-                    cache.rows.clone(),
-                    cache.display_to_wrap.clone(),
-                    cache.wrap_to_display.clone(),
-                );
-            }
+            )
+        }) {
+            return cache.clone();
         }
-        let content = state.pane_content(self.pane).to_string();
-        let paragraphs = idx
-            .and_then(|i| state.workspace().tabs.get(i))
-            .map(|t| t.document.paragraphs().to_vec())
-            .unwrap_or_default();
+
+        let text = state.pane_content(self.pane);
+        let paragraphs = tab.map_or_else(Vec::new, |t| t.document.paragraphs().to_vec());
         let normal_size_px = state.effective_normal_size_half_points() as f32 / 2.0;
-        let lines = document_lines(&content);
+        let lines = document_lines(&text);
+        let mut line_starts = Vec::with_capacity(lines.len());
+        let mut start = 0;
+        for line in &lines {
+            line_starts.push(start);
+            start += line.len() + 1; // the '\n'
+        }
         let (rows, wrap_key) = visual_rows_for_viewport(
             cx,
             &lines,
@@ -685,12 +699,28 @@ impl TextEditor {
             zoom,
             &paragraphs,
             normal_size_px,
-            self.row_cache.as_ref(),
+            old.as_deref(),
             &body_render_font(state.effective_body_font()),
         );
-        let rows = Rc::new(rows);
-        let folded_paras = AppState::folded_paragraphs(&paragraphs, &folds);
-        let hidden = hidden_wrap_rows(&rows, &paragraphs, invisibility, cite_size, &folded_paras);
+        let no_folds = HashSet::new();
+        let folds = tab.map_or(&no_folds, |t| &t.folded_headings);
+        let hidden = hidden_wrap_rows(
+            &rows,
+            &paragraphs,
+            invisibility,
+            state.preferences().cite_size_half_points,
+            &AppState::folded_paragraphs(&paragraphs, folds),
+        );
+        let same_sizes = old
+            .as_ref()
+            .filter(|c| c.wrap_key == wrap_key && c.line_spacing_bits == line_spacing.to_bits());
+        let facts = para_facts(
+            &paragraphs,
+            zoom,
+            normal_size_px,
+            line_spacing,
+            same_sizes.map(|c| (c.paragraphs.as_slice(), c.facts.as_slice())),
+        );
         let (display_to_wrap, wrap_to_display) = expand_rows_for_display(
             &rows,
             &paragraphs,
@@ -699,8 +729,38 @@ impl TextEditor {
             normal_size_px,
             line_spacing,
             wrap_key.wrap_width_px,
+            &facts,
         );
-        (rows, Rc::new(display_to_wrap), Rc::new(wrap_to_display))
+        let pictures = picture_placements(&rows, &paragraphs, &wrap_to_display, &hidden, &facts);
+        let note_ids = match facts.iter().any(|f| f.note) {
+            true => crate::document::note_numbers(&paragraphs),
+            false => Vec::new(),
+        };
+        let cache = Rc::new(RowCache {
+            tab_id,
+            content_version,
+            invisibility,
+            fold_version,
+            viewport_width_bits: viewport_width.to_bits(),
+            zoom_bits: zoom.to_bits(),
+            line_spacing_bits: line_spacing.to_bits(),
+            line_starts,
+            rows: Rc::new(rows),
+            note_ids: Rc::new(note_ids),
+            facts,
+            paragraphs: Rc::new(paragraphs),
+            display_to_wrap: Rc::new(display_to_wrap),
+            wrap_to_display: Rc::new(wrap_to_display),
+            wrap_key,
+            pictures: Rc::new(pictures),
+            text,
+        });
+        let open = |c: &Rc<RowCache>| state.workspace().tabs.iter().any(|t| t.id.0 == c.tab_id);
+        caches.retain(|c| c.tab_id != tab_id && open(c));
+        caches.insert(0, cache.clone());
+        caches.truncate(ROW_CACHE_TABS);
+        self.rows_rebuilt.set(true);
+        cache
     }
 
     /// The list's bounds and row height as last laid out, which pages are computed from.
@@ -820,12 +880,7 @@ impl TextEditor {
     /// `$`/`0`/Home/End target the visual row, not the paragraph (debate paragraphs are very long);
     /// `g$`/`g0` give the logical line.
     fn move_cursor_to_row_edge(&self, cx: &mut Context<Self>, edge: RowEdge, extend: bool) {
-        let state = self.state.read(cx);
-        let content = state.pane_content(self.pane).to_string();
-        let (cursor_line, cursor_col) = state.pane_cursor_line_col(self.pane);
-        let _ = state;
-
-        let lines = document_lines(&content);
+        let (cursor_line, cursor_col) = self.state.read(cx).pane_cursor_line_col(self.pane);
         let viewport_width = text_bounds(
             self.scroll_handle.bounds(),
             self.state.read(cx).preferences().max_text_width_px,
@@ -834,13 +889,10 @@ impl TextEditor {
         .size
         .width
         .as_f32();
-        let (rows, _, _) = self.cached_or_fresh_row_tables(cx, viewport_width);
-        let current_row = visual_row_for_line_col(&rows, cursor_line, cursor_col);
-        let (line, row_start, row_end) = rows[current_row];
-        let line_chars: Vec<char> = lines
-            .get(line)
-            .map(|l| l.chars().collect())
-            .unwrap_or_default();
+        let cache = self.row_tables(cx, viewport_width);
+        let current_row = visual_row_for_line_col(&cache.rows, cursor_line, cursor_col);
+        let (line, row_start, row_end) = cache.rows[current_row];
+        let line_chars: Vec<char> = cache.line(line).chars().collect();
         let target_col = row_edge_target_col(edge, &line_chars, row_start, row_end);
 
         self.state.update(cx, |state, cx| {
@@ -1701,7 +1753,7 @@ pub(crate) fn measure_advance_ratio(cx: &App, family: &str) -> f32 {
 
 pub(crate) fn visual_rows_for_viewport(
     cx: &App,
-    lines: &[String],
+    lines: &[&str],
     viewport_width_px: f32,
     zoom: f32,
     paragraphs: &[Paragraph],
@@ -1733,7 +1785,19 @@ pub(crate) fn visual_rows_for_viewport(
     let wrap_width_px = (usable_wrap_width(viewport_width_px) - list_gutter).max(1.0);
 
     let mut cached_spans: Option<(usize, Vec<(usize, usize, usize)>)> = None;
+    // The run last measured: its line, char range, index in `measures`, and size.
+    let mut in_run: Option<(usize, std::ops::Range<usize>, usize, f32)> = None;
+    let scale = |size: f32| match reference_px > 0.0 {
+        // Advances scale linearly with size, so one measurement covers all sizes.
+        true => size / reference_px,
+        false => 1.0,
+    };
     let mut width_at = |line_idx: usize, char_idx: usize, ch: char| {
+        if let Some((line, chars, slot, size)) = &in_run {
+            if *line == line_idx && chars.contains(&char_idx) && ch != OBJECT_CHAR {
+                return (measures[*slot].1)(ch) * scale(*size);
+            }
+        }
         if cached_spans.as_ref().map(|(i, _)| *i) != Some(line_idx) {
             let spans = paragraphs
                 .get(line_idx)
@@ -1773,13 +1837,11 @@ pub(crate) fn visual_rows_for_viewport(
                 measures.len() - 1
             }
         };
-        let measured = (measures[slot].1)(ch);
-        // Advances scale linearly with size, so one measurement covers all sizes.
-        if reference_px > 0.0 {
-            measured * (size / reference_px)
-        } else {
-            measured
-        }
+        let span = spans.partition_point(|&(_, end, _)| end <= char_idx);
+        in_run = spans
+            .get(span)
+            .map(|&(start, end, _)| (line_idx, start..end, slot, size));
+        (measures[slot].1)(ch) * scale(size)
     };
 
     let key = WrapKey {
@@ -1850,6 +1912,7 @@ fn visual_row_step(
 /// `ItemSize.item` is the viewport, so use `contents.height / item_count`.
 fn extend_auto_scroll_selection(
     state: &Entity<AppState>,
+    row_cache: &RefCell<Vec<Rc<RowCache>>>,
     list_handle: &UniformListScrollHandle,
     list_len: usize,
     position: Point<Pixels>,
@@ -1857,62 +1920,26 @@ fn extend_auto_scroll_selection(
     scroll_y: f32,
     cx: &mut App,
 ) {
-    // ponytail: uncached full-document rewrap once per animation frame while
-    // edge-dragging; thread RowCache through only if this measures as a cost.
+    // What is on screen, so its layout is there already.
+    let Some(cache) = row_cache.borrow().first().cloned() else {
+        return;
+    };
     let st = state.read(cx);
     let bounds = text_bounds(bounds, st.preferences().max_text_width_px).1;
     let zoom = st.zoom();
     let body_font = body_render_font(st.effective_body_font());
-    let font_size_px = st.preferences().normal_text_size_half_points as f32 / 2.0;
+    let font_size_px = st.effective_normal_size_half_points() as f32 / 2.0;
     let line_spacing = st.preferences().line_spacing;
-    let content = st.active_content().to_string();
-    let paragraphs = st
-        .workspace()
-        .tabs
-        .get(st.workspace().active_tab)
-        .map(|tab| tab.document.paragraphs().to_vec())
-        .unwrap_or_default();
-    let invisibility = st.ui().invisibility_mode;
-    let cite_size = st.preferences().cite_size_half_points;
-    let folds = st
-        .workspace()
-        .tabs
-        .get(st.workspace().active_tab)
-        .map(|tab| tab.folded_headings.clone())
-        .unwrap_or_default();
-
-    let lines = document_lines(&content);
-    let (rows, wrap_key) = visual_rows_for_viewport(
-        cx,
-        &lines,
-        bounds.size.width.as_f32(),
-        zoom,
-        &paragraphs,
-        font_size_px,
-        None,
-        &body_font,
-    );
-    let folded_paras = AppState::folded_paragraphs(&paragraphs, &folds);
-    let hidden = hidden_wrap_rows(&rows, &paragraphs, invisibility, cite_size, &folded_paras);
-    let (display_to_wrap, _) = expand_rows_for_display(
-        &rows,
-        &paragraphs,
-        zoom,
-        &hidden,
-        font_size_px,
-        line_spacing,
-        wrap_key.wrap_width_px,
-    );
     let row_height_px = real_row_height_px(list_handle, list_len, font_size_px, zoom, line_spacing);
     let (line, col) = line_col_from_mouse_position(
         position,
         bounds,
         scroll_y,
-        &rows,
-        &display_to_wrap,
+        &cache.rows,
+        &cache.display_to_wrap,
         zoom,
         font_size_px,
-        &paragraphs,
+        &cache.paragraphs,
         row_height_px,
         &body_font,
     );

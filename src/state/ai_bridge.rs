@@ -192,7 +192,8 @@ impl AppState {
                 runs: vec![Run {
                     text: s.into(),
                     ..Run::default()
-                }],
+                }]
+                .into(),
                 ..Paragraph::default()
             })
             .collect();
@@ -384,7 +385,7 @@ impl AppState {
         }
         Self::ai_snapshot(tab);
         tab.document
-            .edit_structure(|p| p[paragraph - 1].runs = runs);
+            .edit_structure(|p| p[paragraph - 1].runs = runs.into());
         Self::ai_clamp_position(tab);
         Ok(())
     }
@@ -404,7 +405,7 @@ impl AppState {
             p.drain(first - 1..last);
             if p.is_empty() {
                 p.push(Paragraph {
-                    runs: vec![Run::default()],
+                    runs: vec![Run::default()].into(),
                     ..Paragraph::default()
                 })
             }
@@ -594,7 +595,7 @@ impl AppState {
                 runs.push(after)
             }
         }
-        p.runs = runs;
+        p.runs = runs.into();
         Ok(())
     }
 }
@@ -611,7 +612,7 @@ mod tests {
         AppState::ai_test_state(lines)
     }
     fn text(state: &AppState) -> String {
-        state.workspace.tabs[0].document.content()
+        state.workspace.tabs[0].document.content().to_string()
     }
     fn id(state: &AppState) -> TabId {
         state.workspace.tabs[0].id
@@ -644,7 +645,8 @@ mod tests {
             runs: vec![Run {
                 text: text.into(),
                 ..Run::default()
-            }],
+            }]
+            .into(),
             ..Paragraph::default()
         }]
     }

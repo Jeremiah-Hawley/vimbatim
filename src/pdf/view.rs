@@ -1,4 +1,4 @@
-//! The PDF side pane: shows pages, selects their text and inserts it into the document.
+//! A PDF tab: shows pages, selects their text and inserts it into the document.
 //!
 //! Page windowing, zoom anchoring and texture handling follow `gpui-pdf` (MIT,
 //! `assets/gpui-pdf.LICENSE`).
@@ -10,7 +10,7 @@ use super::ocr::{ocr_scale, Ocr};
 use super::page::{guard, Extract, PdfFile};
 use super::text::{cols_between, hit_test, word_at, Line, PageText, Pos, Source};
 use crate::ai::pdf_section::PdfSection;
-use crate::document::Run;
+use crate::document::{Run, TabId};
 use crate::editor::color::highlight_color_hex;
 use crate::editor::geometry::scrollbar_geometry;
 use crate::file_safety::{disk_stamp, DiskStamp};
@@ -18,7 +18,7 @@ use crate::keybinds::{
     CopyAction, CutAction, HighlightAction, RedoAction, SelectAllAction, UnderlineAction,
     UnderlineKeyAction, UndoAction,
 };
-use crate::state::AppState;
+use crate::state::{AppState, TabKind};
 use crate::theme::{radius, space, Palette};
 use gpui::prelude::FluentBuilder;
 use gpui::*;
@@ -90,6 +90,10 @@ impl Render for ThumbDrag {
 
 pub struct PdfView {
     state: Entity<AppState>,
+    /// The tab this is the view of.
+    tab: TabId,
+    /// On screen in one of the panes. Hidden, it keeps its place but no pictures.
+    shown: bool,
     focus: FocusHandle,
     scroll: ScrollHandle,
     /// The page area, measured while drawing.
@@ -129,10 +133,12 @@ pub struct PdfView {
 }
 
 impl PdfView {
-    pub fn new(state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
+    pub fn new(state: Entity<AppState>, tab: TabId, cx: &mut Context<Self>) -> Self {
         cx.observe(&state, |this, _, cx| this.sync(cx)).detach();
         let mut this = Self {
             state,
+            tab,
+            shown: false,
             focus: cx.focus_handle(),
             scroll: ScrollHandle::new(),
             viewport: Bounds::default(),
@@ -163,10 +169,26 @@ impl PdfView {
         this
     }
 
-    /// Follows `workspace.pdf`: loads a newly opened file, lets go of a closed one.
+    pub fn focus_handle(&self) -> &FocusHandle {
+        &self.focus
+    }
+
+    /// Follows its tab: loads a newly opened file, lets go of a closed one, and gives up what
+    /// uses the most memory while another tab covers it.
     fn sync(&mut self, cx: &mut Context<Self>) {
+        let state = self.state.read(cx);
+        let path = match state.view_kind(self.tab) {
+            Some(TabKind::Pdf(path)) => Some(path.clone()),
+            _ => None,
+        };
+        self.shown = state.is_on_screen(self.tab);
+        if !self.shown {
+            self.ocr = None;
+            for (image, _) in self.slots.iter_mut().filter_map(|s| s.image.take()) {
+                cx.drop_image(image, None);
+            }
+        }
         let workspace = self.state.read(cx).workspace();
-        let path = workspace.pdf.clone();
         let asked_again = self.requests != workspace.pdf_requests;
         self.requests = workspace.pdf_requests;
         if path == self.path && !asked_again {
@@ -394,7 +416,7 @@ impl PdfView {
                 if this.generation != generation {
                     return;
                 }
-                let wanted = this.window_pages().contains(&page);
+                let wanted = this.shown && this.window_pages().contains(&page);
                 // Marked meanwhile: show it, but draw it again.
                 let scale = if this.revision == revision {
                     scale
@@ -494,7 +516,7 @@ impl PdfView {
                 if this.generation == generation {
                     this.slots[page].ocr = match done {
                         Ok((engine, text)) => {
-                            this.ocr = Some(engine);
+                            this.ocr = this.shown.then_some(engine);
                             this.texts[page] = Some(Arc::new(text));
                             // Its lines are other lines now.
                             let touched = |(a, b): (Pos, Pos)| {
@@ -571,6 +593,7 @@ impl PdfView {
         };
         lock(&pen.waiting, &mut |w| w.push_back(edit.clone()));
         let generation = self.generation;
+        let state = self.state.clone();
         let job = cx.background_executor().spawn(async move {
             // Whichever job gets the editor first takes the oldest edit.
             let mut editor = pen.editor.lock().unwrap_or_else(|e| e.into_inner());
@@ -580,10 +603,21 @@ impl PdfView {
         });
         cx.spawn(async move |this, cx| {
             let done = job.await;
+            // Even if the tab has been closed since: a mark that wasn't saved is lost.
+            let lost = match &done {
+                Err(Refused::Because(why)) => Some(why.to_string()),
+                Err(Refused::Changed) if this.upgrade().is_none() => Some(
+                    "The last mark wasn't saved: the PDF was changed by another program".into(),
+                ),
+                _ => None,
+            };
+            if let Some(why) = lost {
+                state.update(cx, |s, cx| {
+                    s.info(why);
+                    cx.notify();
+                });
+            }
             this.update(cx, |this, cx| {
-                if let Err(Refused::Because(why)) = &done {
-                    this.tell(why, cx);
-                }
                 if this.generation != generation {
                     return;
                 }
@@ -949,7 +983,7 @@ impl PdfView {
             "]" => self.step_section(true, cx),
             "[" => self.step_section(false, cx),
             "escape" => self.state.update(cx, |s, cx| {
-                s.focus_editor();
+                s.focus_document();
                 cx.notify();
             }),
             "j" if vim => self.scroll_to(self.scrolled() + 40.0),
@@ -1460,15 +1494,7 @@ impl Render for PdfView {
                         cx.notify();
                     })),
                 )
-            })
-            .child(
-                button("pdf-close", "\u{00d7}", true, p).on_click(cx.listener(|this, _, _, cx| {
-                    this.state.update(cx, |s, cx| {
-                        s.close_pdf();
-                        cx.notify();
-                    });
-                })),
-            );
+            });
 
         let footer = div()
             .flex()

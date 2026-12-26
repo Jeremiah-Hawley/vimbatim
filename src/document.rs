@@ -2,11 +2,10 @@
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct TabId(pub usize);
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct PlainTextIndex {
     pub text: String,
     pub paragraph_starts: Vec<usize>,
-    pub run_starts: Vec<Vec<usize>>,
 }
 
 /// The editable document state kept together so text, formatting, and history
@@ -79,6 +78,48 @@ impl DocumentBuffer {
         self.paragraphs.retain(keep);
     }
 
+    /// For changes of formatting only: the text index stays as it is.
+    pub(crate) fn paragraphs_mut_same_text(&mut self) -> &mut [Paragraph] {
+        &mut self.paragraphs
+    }
+
+    /// Edits `[start, end]`. If that is within one paragraph, `edit` gets only that one, with the
+    /// range moved to match, and the text index is patched rather than built again.
+    pub(crate) fn edit_range<R>(
+        &mut self,
+        start: usize,
+        end: usize,
+        edit: impl FnOnce(&mut Vec<Paragraph>, usize, usize) -> R,
+    ) -> R {
+        let index = self.plain_text_index();
+        let (para, _) = self.line_at(start);
+        let from = index.paragraph_starts.get(para).copied().unwrap_or(0);
+        let to = match self.paragraphs.get(para + 1) {
+            Some(_) => index.paragraph_starts[para + 1] - 1,
+            None => index.text.len(),
+        };
+        if self.paragraphs.is_empty() || end > to || start > to {
+            return self.edit_structure(|p| edit(p, start, end));
+        }
+        drop(index);
+        let mut one = vec![std::mem::take(&mut self.paragraphs[para])];
+        let result = edit(&mut one, start - from, end - from);
+        if let [only] = one.as_slice() {
+            if let Some(index) = self.index.get_mut() {
+                let index = std::sync::Arc::make_mut(index);
+                let text: String = only.runs.iter().map(|r| r.text.as_str()).collect();
+                for s in &mut index.paragraph_starts[para + 1..] {
+                    *s = *s - (to - from) + text.len();
+                }
+                index.text.replace_range(from..to, &text);
+            }
+        } else {
+            *self.index.get_mut() = None;
+        }
+        self.paragraphs.splice(para..=para, one);
+        result
+    }
+
     pub(crate) fn edit_structure<R>(&mut self, edit: impl FnOnce(&mut Vec<Paragraph>) -> R) -> R {
         *self.index.borrow_mut() = None;
         edit(&mut self.paragraphs)
@@ -91,16 +132,12 @@ impl DocumentBuffer {
 
         let mut text = String::with_capacity(32 * 1024);
         let mut paragraph_starts = Vec::with_capacity(self.paragraphs.len() + 1);
-        let mut run_starts = Vec::with_capacity(self.paragraphs.len());
 
         for p in &self.paragraphs {
             paragraph_starts.push(text.len());
-            let mut p_run_starts = Vec::with_capacity(p.runs.len());
             for r in &p.runs {
-                p_run_starts.push(text.len());
                 text.push_str(&r.text);
             }
-            run_starts.push(p_run_starts);
             text.push('\n');
         }
         if !self.paragraphs.is_empty() {
@@ -111,10 +148,25 @@ impl DocumentBuffer {
         let idx = std::sync::Arc::new(PlainTextIndex {
             text,
             paragraph_starts,
-            run_starts,
         });
         *self.index.borrow_mut() = Some(idx.clone());
         idx
+    }
+
+    /// The line holding a byte offset, and the char column in it.
+    pub fn line_col(&self, byte_offset: usize) -> (usize, usize) {
+        let (line, start) = self.line_at(byte_offset);
+        let text = &self.plain_text_index().text;
+        (line, text[start..byte_offset].chars().count())
+    }
+
+    /// The line holding a byte offset, and where it starts.
+    fn line_at(&self, byte_offset: usize) -> (usize, usize) {
+        let index = self.plain_text_index();
+        // The last entry is the end of the text, not a line.
+        let starts = &index.paragraph_starts[..self.paragraphs.len()];
+        let line = starts.partition_point(|&s| s <= byte_offset).max(1) - 1;
+        (line, starts.get(line).copied().unwrap_or(0))
     }
 
     /// Resolves a byte offset into `content()` into a `(paragraph_index, run_index, byte_offset_within_run)` triple.
@@ -131,22 +183,27 @@ impl DocumentBuffer {
             return (0, 0, 0);
         }
 
-        let runs = &idx.run_starts[p_idx];
-        if runs.is_empty() {
-            return (p_idx, 0, 0);
+        // The last run starting at or before the offset.
+        let runs = &self.paragraphs[p_idx].runs;
+        let (mut r_idx, mut run_start) = (0, idx.paragraph_starts[p_idx]);
+        for (i, pair) in runs.windows(2).enumerate() {
+            let next = run_start + pair[0].text.len();
+            if next > byte_offset {
+                break;
+            }
+            (r_idx, run_start) = (i + 1, next);
         }
-
-        let r_idx = match runs.binary_search(&byte_offset) {
-            Ok(i) => i,
-            Err(i) => i.saturating_sub(1),
-        }
-        .min(self.paragraphs[p_idx].runs.len().saturating_sub(1));
-
-        let run_start = runs[r_idx];
         let offset = byte_offset
             .saturating_sub(run_start)
-            .min(self.paragraphs[p_idx].runs[r_idx].text.len());
+            .min(runs.get(r_idx).map_or(0, |r| r.text.len()));
         (p_idx, r_idx, offset)
+    }
+
+    /// The paragraphs that `[start, end]` touches, and where the first one starts in the text.
+    pub fn paragraphs_in(&self, start: usize, end: usize) -> (&[Paragraph], usize) {
+        let (first, last) = (self.resolve_position(start).0, self.resolve_position(end).0);
+        let from = self.plain_text_index().paragraph_starts[first];
+        (self.paragraphs.get(first..=last).unwrap_or(&[]), from)
     }
 
     /// Whether changing `[start, end)` would alter part of a table. Deleting whole rows doesn't.
@@ -182,8 +239,8 @@ impl DocumentBuffer {
     }
 
     /// Plain text derived from the canonical rich paragraph representation.
-    pub fn content(&self) -> String {
-        self.plain_text_index().text.clone()
+    pub fn content(&self) -> Text {
+        Text(self.plain_text_index())
     }
 
     pub fn debug_assert_valid(&self, cursor: usize, selection: Option<(usize, usize)>) {
@@ -202,7 +259,7 @@ impl DocumentBuffer {
                     .collect::<String>())
                 .collect::<Vec<_>>()
                 .join("\n"),
-            self.content()
+            *self.content()
         );
         debug_assert!(cursor <= self.content().len() && self.content().is_char_boundary(cursor));
         if let Some((anchor, focus)) = selection {
@@ -218,7 +275,7 @@ impl Default for DocumentBuffer {
     fn default() -> Self {
         Self::new(vec![Paragraph {
             list: None,
-            runs: vec![Run::default()],
+            runs: vec![Run::default()].into(),
             heading: 0,
             alignment: Alignment::default(),
             ..Default::default()
@@ -496,11 +553,124 @@ pub struct NewMedia {
     pub ext: &'static str,
 }
 
+/// A paragraph's runs, shared until changed, so that copying a document for undo, drawing or saving
+/// doesn't copy its text. Reads like a `Vec<Run>`; any `&mut` use makes this copy its own.
+#[derive(Default, Clone)]
+pub struct Runs(std::sync::Arc<Vec<Run>>);
+
+impl PartialEq for Runs {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0) || self.0 == other.0
+    }
+}
+
+impl std::fmt::Debug for Runs {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl std::ops::Deref for Runs {
+    type Target = Vec<Run>;
+    fn deref(&self) -> &Vec<Run> {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Runs {
+    fn deref_mut(&mut self) -> &mut Vec<Run> {
+        std::sync::Arc::make_mut(&mut self.0)
+    }
+}
+
+impl From<Vec<Run>> for Runs {
+    fn from(runs: Vec<Run>) -> Self {
+        Self(std::sync::Arc::new(runs))
+    }
+}
+
+impl From<Runs> for Vec<Run> {
+    fn from(runs: Runs) -> Self {
+        std::sync::Arc::unwrap_or_clone(runs.0)
+    }
+}
+
+impl FromIterator<Run> for Runs {
+    fn from_iter<I: IntoIterator<Item = Run>>(runs: I) -> Self {
+        runs.into_iter().collect::<Vec<_>>().into()
+    }
+}
+
+impl IntoIterator for Runs {
+    type Item = Run;
+    type IntoIter = std::vec::IntoIter<Run>;
+    fn into_iter(self) -> Self::IntoIter {
+        Vec::from(self).into_iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a Runs {
+    type Item = &'a Run;
+    type IntoIter = std::slice::Iter<'a, Run>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a mut Runs {
+    type Item = &'a mut Run;
+    type IntoIter = std::slice::IterMut<'a, Run>;
+    fn into_iter(self) -> Self::IntoIter {
+        std::ops::DerefMut::deref_mut(self).iter_mut()
+    }
+}
+
+/// A document's plain text, shared with its index rather than copied. Reads like a `str`.
+#[derive(Clone, Default)]
+pub struct Text(std::sync::Arc<PlainTextIndex>);
+
+impl std::ops::Deref for Text {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.0.text
+    }
+}
+
+impl<T: AsRef<str> + ?Sized> PartialEq<T> for Text {
+    fn eq(&self, other: &T) -> bool {
+        **self == *other.as_ref()
+    }
+}
+
+impl PartialEq<Text> for &str {
+    fn eq(&self, other: &Text) -> bool {
+        **self == **other
+    }
+}
+
+impl AsRef<str> for Text {
+    fn as_ref(&self) -> &str {
+        self
+    }
+}
+
+impl std::fmt::Debug for Text {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        (**self).fmt(f)
+    }
+}
+
+impl std::fmt::Display for Text {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(self)
+    }
+}
+
 /// One paragraph of the document, composed of zero or more runs.
 /// `heading` is 0 for body text, or 1–9 mirroring Word's Heading 1–9 styles.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct Paragraph {
-    pub runs: Vec<Run>,
+    pub runs: Runs,
     pub heading: u8,
     pub alignment: Alignment, // left, center, right, justify
     /// The list style/level this paragraph carries, if any. See `ListItem`.
@@ -688,18 +858,15 @@ mod tests {
             ..Paragraph::default()
         };
         assert!(!is_undertag(&Paragraph::default()));
-        assert!(!is_undertag(&para(vec![run(
-            "",
-            Some(CardStyle::Undertag)
-        )])));
-        assert!(!is_undertag(&para(vec![
-            run("a", Some(CardStyle::Undertag)),
-            run("b", None)
-        ])));
-        assert!(is_undertag(&para(vec![
-            run("a", Some(CardStyle::Undertag)),
-            run("", None)
-        ])));
+        assert!(!is_undertag(&para(
+            vec![run("", Some(CardStyle::Undertag))].into()
+        )));
+        assert!(!is_undertag(&para(
+            vec![run("a", Some(CardStyle::Undertag)), run("b", None)].into()
+        )));
+        assert!(is_undertag(&para(
+            vec![run("a", Some(CardStyle::Undertag)), run("", None)].into()
+        )));
     }
 
     #[test]
@@ -709,7 +876,8 @@ mod tests {
             runs: vec![Run {
                 text: "hello".into(),
                 ..Run::default()
-            }],
+            }]
+            .into(),
             heading: 0,
             alignment: Alignment::default(),
             ..Default::default()
@@ -724,14 +892,16 @@ mod tests {
                 runs: vec![Run {
                     text: "aé".into(),
                     ..Run::default()
-                }],
+                }]
+                .into(),
                 ..Paragraph::default()
             },
             Paragraph {
                 runs: vec![Run {
                     text: "文".into(),
                     ..Run::default()
-                }],
+                }]
+                .into(),
                 ..Paragraph::default()
             },
         ]);
@@ -745,13 +915,80 @@ mod tests {
         assert_eq!(buffer.content(), "aé!\n文");
     }
 
+    /// Editing one paragraph on its own gives the same document, and the same index, as editing the
+    /// whole list and building the index again.
+    #[test]
+    fn edits_within_a_paragraph_match_edits_of_the_whole_document() {
+        use crate::document_ops::*;
+        let run = |text: &str, bold| Run {
+            text: text.into(),
+            bold,
+            ..Run::default()
+        };
+        let para = |runs: Vec<Run>| Paragraph {
+            runs: runs.into(),
+            ..Paragraph::default()
+        };
+        let mut buffer = DocumentBuffer::new(vec![
+            para(vec![run("aé", false), run("文b", true)]),
+            para(vec![run("", false)]),
+            para(vec![
+                run("one ", true),
+                run("two ", false),
+                run("thrée", true),
+            ]),
+        ]);
+        let mut whole = buffer.paragraphs.clone();
+        let mut seed = 7usize;
+        let mut random = |below: usize| {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) % below.max(1)
+        };
+        for step in 0..3000 {
+            let text = buffer.content();
+            let ends: Vec<usize> = (0..=text.len())
+                .filter(|&i| text.is_char_boundary(i))
+                .collect();
+            let i = random(ends.len());
+            let j = (i + random(4)).min(ends.len() - 1);
+            let (at, end) = (ends[i], ends[j]);
+            match random(if text.len() > 60 { 9 } else { 6 }) {
+                0..=2 => {
+                    let ch = ['x', 'é', '文', '\n'][random(4)];
+                    buffer_insert_char(&mut buffer, at, ch);
+                    sync_insert_char(&mut whole, at, ch);
+                }
+                3 => {
+                    let text = ["", "ab", "ü\nq"][random(3)];
+                    buffer_insert_str(&mut buffer, at, text);
+                    sync_insert_str(&mut whole, at, text);
+                }
+                _ => {
+                    buffer_delete_range(&mut buffer, at, end);
+                    sync_delete_range(&mut whole, at, end);
+                }
+            }
+            assert_eq!(buffer.paragraphs, whole, "step {step}");
+            let fresh = DocumentBuffer::new(whole.clone()).plain_text_index();
+            let patched = buffer.plain_text_index();
+            assert_eq!(patched.text, fresh.text, "step {step}");
+            assert_eq!(
+                patched.paragraph_starts, fresh.paragraph_starts,
+                "step {step}"
+            );
+        }
+    }
+
     #[test]
     fn focused_structural_edits_invalidate_the_plain_text_index() {
         let mut buffer = DocumentBuffer::new(vec![Paragraph {
             runs: vec![Run {
                 text: "ab".into(),
                 ..Run::default()
-            }],
+            }]
+            .into(),
             ..Paragraph::default()
         }]);
         let original = buffer.plain_text_index();
@@ -773,7 +1010,8 @@ mod tests {
             runs: vec![Run {
                 text: "original".into(),
                 ..Run::default()
-            }],
+            }]
+            .into(),
             ..Paragraph::default()
         }]);
         let mut cloned = original.clone();

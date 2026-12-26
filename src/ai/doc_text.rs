@@ -238,14 +238,16 @@ mod tests {
                     text: "one".into(),
                     bold: true,
                     ..Run::default()
-                }],
+                }]
+                .into(),
                 ..Paragraph::default()
             },
             Paragraph {
                 runs: vec![Run {
                     text: "two".into(),
                     ..Run::default()
-                }],
+                }]
+                .into(),
                 ..Paragraph::default()
             },
         ];
@@ -267,7 +269,7 @@ mod tests {
     }
     fn para(runs: Vec<Run>) -> Paragraph {
         Paragraph {
-            runs,
+            runs: runs.into(),
             ..Paragraph::default()
         }
     }
