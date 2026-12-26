@@ -1374,14 +1374,13 @@ impl FormattingRibbon {
         let (tabs, active_tab) = {
             let state = self.state.read(cx);
             let tabs: Vec<(usize, TabId, String)> = state
-                .workspace()
-                .tabs
-                .iter()
+                .strip_tabs()
+                .into_iter()
                 .enumerate()
-                .map(|(idx, t)| (idx, t.id, t.title.clone()))
+                .map(|(idx, t)| (idx, t.id, t.title))
                 .filter(|(_, _, title)| query.is_empty() || title.to_lowercase().contains(&query))
                 .collect();
-            (tabs, state.workspace().active_tab)
+            (tabs, state.focused_position())
         };
 
         let typed = self.tab_search_buffer.clone();
@@ -1504,9 +1503,8 @@ impl FormattingRibbon {
                 let hit = {
                     let state = self.state.read(cx);
                     state
-                        .workspace()
-                        .tabs
-                        .iter()
+                        .strip_tabs()
+                        .into_iter()
                         .find(|t| query.is_empty() || t.title.to_lowercase().contains(&query))
                         .map(|t| t.id)
                 };

@@ -475,7 +475,9 @@ pub(crate) fn make_state(
             split_ratio: 0.5,
             split_dragging: false,
             speech_tab: None,
-            pdf: None,
+            views: Vec::new(),
+            tab_order: Vec::new(),
+            last_document: None,
             pdf_requests: 0,
         },
         ui: UiState::default(),
@@ -16223,71 +16225,235 @@ fn unreadable() -> Result<(Vec<Paragraph>, DocxOrigin), crate::app::error::AppEr
     ))
 }
 
-#[test]
-fn opening_a_pdf_adds_no_tab() {
-    let path = std::path::PathBuf::from("/x/Smith 24.PDF");
-    let mut s = make_state("draft", 0, None);
-    s.complete_open_file(path.clone(), unreadable());
-    assert_eq!(s.workspace.pdf.as_ref(), Some(&path));
-    assert_eq!(s.workspace.tabs.len(), 1);
-    assert_eq!(s.workspace.tabs[0].document.content(), "draft");
+fn titles(s: &AppState) -> Vec<String> {
+    s.strip_tabs().into_iter().map(|t| t.title).collect()
+}
 
-    let mut s = make_state("draft", 0, None);
-    let id = s.workspace.tabs[0].id;
-    s.complete_open_file_in_current_tab(path.clone(), Some(id), unreadable());
-    assert_eq!(s.workspace.pdf.as_ref(), Some(&path));
-    assert_eq!(s.workspace.tabs.len(), 1);
-    assert_eq!(s.workspace.tabs[0].id, id);
-    assert!(s.ui.notifications.is_empty());
+/// What each pane shows, by title, and what the document commands act on.
+fn shown(s: &AppState) -> (String, String, Option<String>) {
+    let title = |id: Option<TabId>| {
+        let tabs = s.strip_tabs();
+        let tab = tabs.into_iter().find(|t| Some(t.id) == id);
+        tab.map(|t| t.title).unwrap_or_default()
+    };
+    let active = s.workspace.tabs.get(s.workspace.active_tab);
+    (
+        title(s.pane_tab_id(Pane::Primary)),
+        title(s.pane_tab_id(Pane::Secondary)),
+        active.map(|t| t.title.clone()),
+    )
+}
+
+/// Documents "A" and "B", then a.pdf, which is on screen.
+fn docs_and_pdf() -> (AppState, TabId) {
+    let mut s = make_state_with_tabs(2);
+    for (tab, title) in s.workspace.tabs.iter_mut().zip(["A", "B"]) {
+        tab.title = title.into();
+        let mut paras = default_paragraphs();
+        paras[0].runs[0].text = title.into();
+        tab.document.replace_paragraphs(paras);
+    }
+    s.set_active_tab(0);
+    let id = s.open_view(TabKind::Pdf("/x/a.pdf".into()));
+    (s, id)
 }
 
 #[test]
-fn pdf_and_split_replace_each_other() {
+fn a_pdf_opens_in_its_own_tab() {
+    let path = std::path::PathBuf::from("/x/Smith 24.PDF");
     let mut s = make_state("draft", 0, None);
-    s.open_split();
-    let tabs = s.workspace.tabs.len();
+    s.complete_open_file(path.clone(), unreadable());
+    assert_eq!(s.workspace.tabs.len(), 1, "a PDF is never a document");
+    assert_eq!(s.workspace.tabs[0].document.content(), "draft");
+    assert_eq!(titles(&s)[1], "Smith 24.PDF");
+    assert_eq!(shown(&s).0, "Smith 24.PDF");
+    assert_eq!(s.workspace.active_tab, NO_DOCUMENT);
+    assert!(s.ui.notifications.is_empty());
+
+    // Again: the same tab, asked for once more.
+    let asked = s.workspace.pdf_requests;
+    s.set_active_tab(0);
+    let id = s.workspace.tabs[0].id;
+    s.complete_open_file_in_current_tab(path, Some(id), unreadable());
+    assert_eq!(titles(&s).len(), 2);
+    assert_eq!(shown(&s).0, "Smith 24.PDF");
+    assert_eq!(s.workspace.pdf_requests, asked + 1);
+}
+
+#[test]
+fn a_pdf_takes_the_place_of_an_untouched_blank_tab() {
+    let mut s = make_state("", 0, None);
+    s.workspace.tabs = vec![Tab::new_empty(TabId(0))];
     s.open_pdf("/x/a.pdf".into());
-    assert!(!s.workspace.split_view);
-    assert_eq!(s.workspace.tabs.len(), tabs);
+    assert_eq!(titles(&s), ["a.pdf"]);
+    assert!(s.workspace.tabs.is_empty());
+    // The only tab: it stays.
+    s.request_close_tab(0);
+    assert_eq!(titles(&s), ["a.pdf"]);
+    s.new_tab();
+    assert_eq!(titles(&s).len(), 2);
+    assert_eq!(s.workspace.active_tab, 0);
+}
+
+#[test]
+fn tabs_of_every_kind_share_the_tab_bar() {
+    let (mut s, _) = docs_and_pdf();
+    s.move_tab(2, 1);
+    assert_eq!(titles(&s), ["A", "a.pdf", "B"]);
+    assert_eq!(shown(&s), ("a.pdf".into(), "".into(), None));
+    s.next_tab();
+    assert_eq!(shown(&s), ("B".into(), "".into(), Some("B".into())));
+    s.prev_tab();
+    s.prev_tab();
+    assert_eq!(shown(&s).0, "A");
+    s.prev_tab();
+    assert_eq!(shown(&s).0, "B");
+    // Moving documents keeps the same one active.
+    s.move_tab(2, 0);
+    assert_eq!(titles(&s), ["B", "A", "a.pdf"]);
+    assert_eq!(shown(&s), ("B".into(), "".into(), Some("B".into())));
+
+    s.close_tabs_to_left(2);
+    assert_eq!(s.ui.pending_close, None);
+    assert_eq!(titles(&s), ["a.pdf"]);
+}
+
+#[test]
+fn closing_a_pdf_shows_the_next_tab_and_it_can_be_reopened() {
+    let (mut s, _) = docs_and_pdf();
+    s.request_close_tab(s.focused_position());
+    assert_eq!(titles(&s), ["A", "B"]);
+    assert_eq!(shown(&s), ("B".into(), "".into(), Some("B".into())));
+    assert_eq!(s.workspace.pending_focus_editor, Some(Pane::Primary));
+    s.reopen_closed_tab();
+    assert_eq!(shown(&s).0, "a.pdf");
+}
+
+#[test]
+fn commands_act_on_the_document_beside_a_pdf_and_on_none_without_one() {
+    let (mut s, id) = docs_and_pdf();
+    assert_eq!(s.workspace.active_tab, NO_DOCUMENT);
+    s.insert_str("typed");
+    s.open_in_split(id);
+    // The last document used goes beside it.
+    assert_eq!(shown(&s), ("A".into(), "a.pdf".into(), Some("A".into())));
+    assert_eq!(s.workspace.focused_pane, Pane::Secondary);
+    s.focus_document();
     assert_eq!(s.workspace.focused_pane, Pane::Primary);
-    s.open_split();
-    assert!(s.workspace.split_view);
-    assert_eq!(s.workspace.pdf, None);
+    assert_eq!(s.workspace.tabs[0].document.content(), "A");
+    // Another tab takes the focused pane's place; the PDF stays.
+    s.set_active_tab(1);
+    assert_eq!(shown(&s), ("B".into(), "a.pdf".into(), Some("B".into())));
+    // Choosing the PDF's tab focuses its pane.
+    s.set_active_tab(2);
+    assert_eq!(s.workspace.focused_pane, Pane::Secondary);
+    s.close_split();
+    assert_eq!(shown(&s), ("a.pdf".into(), "".into(), None));
+}
+
+#[test]
+fn closing_a_tab_beside_another_leaves_the_other_in_place() {
+    let (mut s, id) = docs_and_pdf();
+    s.open_in_split(id);
+    s.close_tab(2);
+    assert_eq!(shown(&s), ("A".into(), "".into(), Some("A".into())));
+
+    let (mut s, id) = docs_and_pdf();
+    s.open_in_split(id);
+    s.close_tab(0);
+    assert_eq!(shown(&s), ("B".into(), "a.pdf".into(), Some("B".into())));
+    s.close_tab(0);
+    assert_eq!(shown(&s), ("a.pdf".into(), "".into(), None));
+}
+
+#[test]
+fn the_only_tab_opens_in_the_split_beside_a_new_document() {
+    let mut s = make_state("", 0, None);
+    s.workspace.tabs = vec![Tab::new_empty(TabId(0))];
+    s.open_pdf("/x/a.pdf".into());
+    let id = s.strip()[0];
+    s.open_in_split(id);
+    assert_eq!(s.workspace.tabs.len(), 1);
+    assert_eq!(shown(&s).1, "a.pdf");
+    assert_eq!(s.workspace.active_tab, 0);
 }
 
 #[test]
 fn arranging_the_speech_doc_replaces_the_pdf() {
-    let mut s = make_state_with_tabs(2);
+    let (mut s, id) = docs_and_pdf();
     s.workspace.speech_tab = Some(s.workspace.tabs[1].id);
-    s.open_pdf("/x/a.pdf".into());
+    s.open_in_split(id);
     s.arrange_speech_doc();
-    assert!(s.workspace.split_view);
-    assert_eq!(s.workspace.pdf, None);
-}
-
-#[test]
-fn opening_a_pdf_keeps_the_cursor_in_the_document() {
-    let mut s = make_state("draft", 0, None);
-    s.open_pdf("/x/a.pdf".into());
-    assert_eq!(s.workspace.pending_focus_editor, Some(Pane::Primary));
+    assert_eq!(shown(&s), ("A".into(), "B".into(), Some("A".into())));
+    assert_eq!(titles(&s).len(), 3);
 }
 
 #[test]
 fn opening_a_pdf_in_the_side_pane_leaves_no_blank_tab() {
     let mut s = make_state("draft", 0, None);
     s.open_file_in_side_pane("/x/a.pdf".into());
-    assert!(s.workspace.pdf.is_some());
-    assert!(!s.workspace.split_view);
-    assert_eq!(s.workspace.tabs.len(), 1);
+    assert!(s.workspace.split_view);
+    assert_eq!(shown(&s).1, "a.pdf");
+    assert_eq!(s.workspace.active_tab, 0);
+    assert_eq!(titles(&s).len(), 2);
 }
 
 #[test]
-fn closing_a_pdf_returns_to_the_editor() {
+fn insert_from_a_pdf_alone_brings_back_the_last_document() {
+    let (mut s, _) = docs_and_pdf();
+    s.insert_from_pdf("quote ", &[]);
+    assert_eq!(s.workspace.tabs[0].document.content(), "quote A");
+    assert_eq!(shown(&s), ("A".into(), "a.pdf".into(), Some("A".into())));
+    assert_eq!(s.workspace.focused_pane, Pane::Primary);
+}
+
+#[test]
+fn session_brings_back_every_kind_of_tab_in_order() {
+    let dir = temp_test_dir("session_kinds");
+    let (doc, pdf) = (dir.join("c.docx"), dir.join("a.pdf"));
+    let blank = crate::state::default_paragraphs();
+    crate::docx_parser::create_new_docx(&blank, &doc, Default::default()).unwrap();
+    std::fs::write(&pdf, b"%PDF").unwrap();
+    let mut s = make_state("", 0, None);
+    s.settings_path = dir.join("settings.conf");
+    s.workspace.tabs = vec![Tab::new_empty(TabId(0))];
+    s.open_file(pdf);
+    s.open_view(TabKind::Chat("17-3".into()));
+    s.open_file(doc);
+    s.set_active_tab(1);
+    s.persist_session();
+
+    let mut again = make_state("", 0, None);
+    again.settings_path = s.settings_path.clone();
+    again.workspace.tabs = vec![Tab::new_empty(TabId(0))];
+    again.restore_session();
+    assert_eq!(titles(&again), ["a.pdf", "AI chat", "c.docx"]);
+    assert_eq!(again.chat_tab().unwrap().1, "17-3");
+    assert_eq!(shown(&again).0, "AI chat");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn the_chat_tab_follows_the_conversation_and_goes_back_to_the_sidebar() {
+    let (mut s, _) = docs_and_pdf();
+    s.open_view(TabKind::Chat("1".into()));
+    assert!(s.set_chat_id("2") && !s.set_chat_id("2"));
+    let tabs = titles(&s).len();
+    s.open_view(TabKind::Chat("2".into()));
+    assert_eq!(titles(&s).len(), tabs);
+    assert!(s.close_chat_tab() && !s.close_chat_tab());
+    assert_eq!(titles(&s), ["A", "B", "a.pdf"]);
+}
+
+#[test]
+fn renaming_a_pdf_keeps_its_tab() {
+    let dir = temp_test_dir("rename_open_pdf");
+    std::fs::write(dir.join("a.pdf"), b"%PDF").unwrap();
     let mut s = make_state("draft", 0, None);
-    s.open_pdf("/x/a.pdf".into());
-    s.close_pdf();
-    assert_eq!(s.workspace.pdf, None);
-    assert_eq!(s.workspace.pending_focus_editor, Some(Pane::Primary));
+    s.open_pdf(dir.join("a.pdf"));
+    s.rename_path(&dir.join("a.pdf"), "b.pdf").unwrap();
+    assert_eq!(titles(&s)[1], "b.pdf");
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -16387,7 +16553,7 @@ fn sidebar_lists_pdfs_but_open_all_and_nav_skip_them() {
         [dir.join("c.docx")]
     );
     s.open_all_files_in_dir(&dir);
-    assert_eq!(s.workspace.pdf, None);
+    assert!(s.workspace.views.is_empty());
     assert_eq!(s.workspace.tabs.last().unwrap().title, "c.docx");
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -16397,6 +16563,9 @@ fn opening_a_pdf_leaves_read_mode() {
     let mut s = make_state("draft", 0, None);
     s.toggle_read_mode();
     s.open_pdf("/x/a.pdf".into());
+    assert!(!s.ui.read_mode);
+    // And it needs a document.
+    s.toggle_read_mode();
     assert!(!s.ui.read_mode);
 }
 

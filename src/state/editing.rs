@@ -629,10 +629,10 @@ impl AppState {
 
     /// Runs `f` on a copy of the active tab's paragraphs; one undo step when it returns true.
     fn edit_paragraphs(&mut self, f: impl FnOnce(&mut [Paragraph]) -> bool) {
-        let mut paras = self.workspace.tabs[self.workspace.active_tab]
-            .document
-            .paragraphs()
-            .to_vec();
+        let Some(tab) = self.workspace.tabs.get(self.workspace.active_tab) else {
+            return;
+        };
+        let mut paras = tab.document.paragraphs().to_vec();
         if !f(&mut paras) {
             return self.info("Nothing to change");
         }
@@ -965,6 +965,9 @@ impl AppState {
             workspace: WorkspaceState {
                 tabs: vec![Tab::new_empty(TabId(0))],
                 active_tab: 0,
+                views: Vec::new(),
+                tab_order: Vec::new(),
+                last_document: None,
                 pending_focus_editor: None,
                 next_tab_id: 1,
                 closed_tabs: Vec::new(),
@@ -977,7 +980,6 @@ impl AppState {
                 split_ratio: 0.5,
                 split_dragging: false,
                 speech_tab: None,
-                pdf: None,
                 pdf_requests: 0,
             },
             ui,
@@ -3465,9 +3467,7 @@ impl AppState {
                 vec![]
             }
             AppCommand::SwitchTab(id) => {
-                if let Some(idx) = self.tab_index(id) {
-                    self.set_active_tab(idx);
-                }
+                self.switch_to(id);
                 vec![]
             }
             AppCommand::Undo => {

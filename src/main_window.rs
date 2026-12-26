@@ -2,6 +2,7 @@
 #[path = "main_window_tests.rs"]
 mod tests;
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -47,9 +48,12 @@ use crate::keybinds::{
     UndertagAction, UndoAction, UnshrinkAllAction, WikifiAction, ZoomInAction, ZoomOutAction,
     ZoomResetAction,
 };
+use crate::pdf::view::PdfView;
 use crate::recovery_prompt::RecoveryPrompt;
 use crate::settings_modal::SettingsModal;
-use crate::state::{clamp_sidebar_width, clamp_split_ratio, AppState, CardStyleKind, SidebarMode};
+use crate::state::{
+    clamp_sidebar_width, clamp_split_ratio, AppState, CardStyleKind, Pane, SidebarMode, TabKind,
+};
 use crate::tab_bar::TabBar;
 use crate::text_editor::TextEditor;
 use crate::timer::Timer;
@@ -74,7 +78,8 @@ pub struct MainWindow {
     formatting_ribbon: Entity<FormattingRibbon>,
     text_editor: Entity<TextEditor>,
     text_editor_secondary: Entity<TextEditor>,
-    pdf_view: Entity<crate::pdf::view::PdfView>,
+    /// One for each open PDF tab.
+    pdf_views: HashMap<TabId, Entity<PdfView>>,
     file_explorer: Entity<FileExplorer>,
     find_bar: Entity<FindBarView>,
     command_palette: Entity<CommandPaletteView>,
@@ -200,8 +205,22 @@ impl MainWindow {
         }
         let timer = cx.new(|cx| Timer::new(state.clone(), cx));
         let (ai_store, ai_sidebar) = crate::ai::install(state.clone(), cx);
-        let pdf_view = cx.new(|cx| crate::pdf::view::PdfView::new(state.clone(), cx));
-        cx.observe(&ai_store, |_, _, cx| cx.notify()).detach();
+        cx.observe(&ai_store, |this, ai, cx| {
+            let ai = ai.read(cx);
+            let (enabled, chat) = (ai.settings.enabled, ai.conversation.id.clone());
+            this.state.update(cx, |s, cx| {
+                if (!enabled && s.close_chat_tab()) || s.set_chat_id(&chat) {
+                    cx.notify();
+                }
+            });
+            cx.notify()
+        })
+        .detach();
+        // The last session's chat tab.
+        let chat = state.read(cx).chat_tab().map(|(_, chat)| chat.to_string());
+        if let Some(chat) = chat {
+            ai_store.update(cx, |ai, cx| ai.open_conversation(&chat, cx));
+        }
         let file_explorer = cx.new(|cx| FileExplorer::new(state.clone(), timer.clone(), cx));
         let find_bar = cx.new(|cx| FindBarView::new(state.clone(), cx));
         let command_palette = cx.new(|cx| CommandPaletteView::new(state.clone(), cx));
@@ -351,7 +370,7 @@ impl MainWindow {
             timer,
             ai_store,
             ai_sidebar,
-            pdf_view,
+            pdf_views: HashMap::new(),
         }
     }
 
@@ -687,9 +706,8 @@ impl MainWindow {
         let s = state.clone();
         cx.on_action(move |_: &CloseTabAction, cx| {
             // Goes through the unsaved-changes prompt.
-            let idx = s.read(cx).workspace().active_tab;
             s.update(cx, |st, cx| {
-                st.request_close_tab(idx);
+                st.request_close_tab(st.focused_position());
                 cx.notify();
             });
         });
@@ -1622,6 +1640,58 @@ impl MainWindow {
     }
 }
 
+impl MainWindow {
+    /// The view of whatever tab a pane shows.
+    fn pane_view(&mut self, pane: Pane, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let state = self.state.read(cx);
+        self.pdf_views
+            .retain(|&id, _| state.view_kind(id).is_some());
+        let shown = state.pane_tab_id(pane);
+        let shown = shown.and_then(|id| Some((id, state.view_kind(id)?.clone())));
+        let Some((id, kind)) = shown else {
+            let editor = match pane {
+                Pane::Primary => &self.text_editor,
+                Pane::Secondary => &self.text_editor_secondary,
+            };
+            return editor.clone().into_any_element();
+        };
+        let (view, focus) = match kind {
+            TabKind::Pdf(_) => {
+                let state = self.state.clone();
+                let view = self.pdf_views.entry(id);
+                let view = view.or_insert_with(|| cx.new(|cx| PdfView::new(state, id, cx)));
+                let focus = view.read(cx).focus_handle().clone();
+                (view.clone().into_any_element(), focus)
+            }
+            TabKind::Chat(_) => {
+                let focus = self.ai_sidebar.read(cx).focus_handle().clone();
+                (self.ai_sidebar.clone().into_any_element(), focus)
+            }
+        };
+        // The editors do these two for themselves.
+        if self
+            .state
+            .update(cx, |s, _| s.take_pending_editor_focus(pane))
+        {
+            focus.focus(window, cx);
+        }
+        div()
+            .size_full()
+            .capture_any_mouse_down(cx.listener(move |this, _, _, cx| {
+                this.state.update(cx, |s, cx| {
+                    if s.workspace().focused_pane != pane {
+                        s.focus_pane(pane);
+                        // The click itself decides what in the view gets the keyboard.
+                        s.take_pending_editor_focus(pane);
+                        cx.notify();
+                    }
+                });
+            }))
+            .child(view)
+            .into_any_element()
+    }
+}
+
 impl Render for MainWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // Lays out tab bar, ribbon, sidebar and editor, plus overlays.
@@ -1631,10 +1701,7 @@ impl Render for MainWindow {
         for action in pending_keybinds {
             window.dispatch_action(crate::keybinds::action_for(action), cx);
         }
-        let ai_visible = {
-            let ai = self.ai_store.read(cx);
-            ai.settings.enabled && ai.visible
-        };
+        let ai_visible = self.ai_store.read(cx).is_docked(cx);
         let ai_resize_store = self.ai_store.clone();
         let sidebar_visible = self.state.read(cx).ui().sidebar_visible;
         let read_mode = self.state.read(cx).ui().read_mode;
@@ -1656,8 +1723,9 @@ impl Render for MainWindow {
         let timer_panel_showing =
             timer_panel_enabled && self.state.read(cx).sidebar_mode() == SidebarMode::Timer;
         let split_view = self.state.read(cx).workspace().split_view;
-        let pdf_open = !read_mode && self.state.read(cx).workspace().pdf.is_some();
-        let side_pane = split_view || pdf_open;
+        let first_pane = self.pane_view(Pane::Primary, window, cx);
+        let second_pane =
+            (split_view || read_mode).then(|| self.pane_view(Pane::Secondary, window, cx));
         let split_ratio = self.state.read(cx).workspace().split_ratio;
         let sidebar_width = self.state.read(cx).sidebar_width();
         let find_bar_visible = self.state.read(cx).ui().find_bar.is_some()
@@ -1740,7 +1808,7 @@ impl Render for MainWindow {
                         0.0
                     };
                     let ai = ai_split_store.read(cx);
-                    let right = if ai.settings.enabled && ai.visible {
+                    let right = if ai.is_docked(cx) {
                         ai.settings.sidebar_width
                     } else {
                         0.0
@@ -1861,14 +1929,14 @@ impl Render for MainWindow {
                                     .map(|d| match page_w {
                                         Some(w) => d.flex_none().w(w),
                                         None => d
-                                            .flex_grow(if side_pane { split_ratio } else { 1.0 })
+                                            .flex_grow(if split_view { split_ratio } else { 1.0 })
                                             .flex_basis(px(0.0)),
                                     })
                                     .min_w_0()
                                     .min_h_0()
-                                    .child(self.text_editor.clone()),
+                                    .child(first_pane),
                             )
-                            .when(side_pane || read_mode, |d| {
+                            .when_some(second_pane, |d, second_pane| {
                                 d.when(!read_mode, |d| {
                                     d.child(
                                     div()
@@ -1898,10 +1966,7 @@ impl Render for MainWindow {
                                         })
                                         .min_w_0()
                                         .min_h_0()
-                                        .map(|d| match pdf_open {
-                                            true => d.child(self.pdf_view.clone()),
-                                            false => d.child(self.text_editor_secondary.clone()),
-                                        }),
+                                        .child(second_pane),
                                 )
                             })
                             // Drawn over the pages: a border would make one of them narrower.

@@ -3,7 +3,10 @@ use gpui::prelude::*;
 use gpui::*;
 
 use crate::theme::{color, radius, space};
-use crate::{document::TabId, state::AppState};
+use crate::{
+    document::TabId,
+    state::{AppState, TabKind},
+};
 
 /// Tab drag payload, also the drag preview.
 #[derive(Clone)]
@@ -143,88 +146,22 @@ impl TabBar {
                 )),
                 TabContextTarget::Tab(tab_id) => {
                     let save_as_state = state.clone();
-                    d.child(Self::menu_item(
-                        "tab-ctx-save",
-                        "Save",
-                        p,
-                        cx.listener(move |this, _ev, _window, cx| {
-                            this.context_menu = None;
-                            let state = this.state.clone();
-                            let prepared = state.update(cx, |s, cx| {
-                                let prepared = s
-                                    .workspace()
-                                    .tabs
-                                    .iter()
-                                    .position(|t| t.id == tab_id)
-                                    .map(|idx| s.prepare_save(idx))
-                                    .transpose()
-                                    .map(|prepared| prepared.flatten());
-                                cx.notify();
-                                prepared
-                            });
-                            if let Ok(Some((id, paragraphs, origin, path, doc_style))) = prepared {
-                                cx.spawn(async move |_this, cx| {
-                                    let started = std::time::Instant::now();
-                                    let result = cx
-                                        .background_executor()
-                                        .spawn(async move {
-                                            crate::app::store::DocumentStore::save_document(
-                                                &paragraphs,
-                                                origin.as_deref(),
-                                                &path,
-                                                doc_style,
-                                            )
-                                        })
-                                        .await;
-                                    state.update(cx, |s, cx| {
-                                        s.complete_save(id, None, result, started.elapsed());
-                                        cx.notify();
-                                    });
-                                })
-                                .detach();
-                            } else if let Err(e) = prepared {
-                                crate::state::log_line(&format!("[save] {e}"));
-                                this.state.update(cx, |s, _| {
-                                    s.apply_effect(crate::app::command::AppEffect::ShowError(
-                                        format!("Save failed: {e}"),
-                                    ));
-                                });
-                            }
-                            cx.notify();
-                        }),
-                    ))
-                    .child(Self::menu_item("tab-ctx-save-as", "Save As", p, {
-                        let s = save_as_state.clone();
-                        cx.listener(move |this, _ev, _window, cx| {
-                            this.context_menu = None;
-                            cx.notify();
-                            let (dir, suggested) = {
-                                let st = s.read(cx);
-                                let tab = st.workspace().tabs.iter().find(|t| t.id == tab_id);
-                                let dir = tab
-                                    .and_then(|t| t.file_path.as_ref())
-                                    .and_then(|p| p.parent().map(|d| d.to_path_buf()))
-                                    .unwrap_or_else(|| st.workspace().working_directory.clone());
-                                let suggested = tab
-                                    .map(|t| t.title.clone())
-                                    .filter(|t| t.ends_with(".docx"))
-                                    .unwrap_or_else(|| "Untitled.docx".to_string());
-                                (dir, suggested)
-                            };
-                            let path_rx = cx.prompt_for_new_path(&dir, Some(&suggested));
-                            let s = s.clone();
-                            cx.spawn(async move |_this, cx| {
-                                let Ok(Ok(Some(path))) = path_rx.await else {
-                                    return; // cancelled, or no picker available
-                                };
-                                let prepared = s.update(cx, |st, cx| {
-                                    // Resolved after the await: tabs can be reordered or closed.
-                                    let prepared = st
+                    let is_document = state.read(cx).view_kind(tab_id).is_none();
+                    d.when(is_document, |d| {
+                        d.child(Self::menu_item(
+                            "tab-ctx-save",
+                            "Save",
+                            p,
+                            cx.listener(move |this, _ev, _window, cx| {
+                                this.context_menu = None;
+                                let state = this.state.clone();
+                                let prepared = state.update(cx, |s, cx| {
+                                    let prepared = s
                                         .workspace()
                                         .tabs
                                         .iter()
                                         .position(|t| t.id == tab_id)
-                                        .map(|idx| st.prepare_save_as(idx, path))
+                                        .map(|idx| s.prepare_save(idx))
                                         .transpose()
                                         .map(|prepared| prepared.flatten());
                                     cx.notify();
@@ -233,36 +170,129 @@ impl TabBar {
                                 if let Ok(Some((id, paragraphs, origin, path, doc_style))) =
                                     prepared
                                 {
-                                    let started = std::time::Instant::now();
-                                    let save_path = path.clone();
-                                    let result = cx
-                                        .background_executor()
-                                        .spawn(async move {
-                                            crate::app::store::DocumentStore::save_document(
-                                                &paragraphs,
-                                                origin.as_deref(),
-                                                &save_path,
-                                                doc_style,
-                                            )
-                                        })
-                                        .await;
-                                    s.update(cx, |st, cx| {
-                                        st.complete_save(id, Some(path), result, started.elapsed());
-                                        cx.notify();
-                                    });
+                                    cx.spawn(async move |_this, cx| {
+                                        let started = std::time::Instant::now();
+                                        let result = cx
+                                            .background_executor()
+                                            .spawn(async move {
+                                                crate::app::store::DocumentStore::save_document(
+                                                    &paragraphs,
+                                                    origin.as_deref(),
+                                                    &path,
+                                                    doc_style,
+                                                )
+                                            })
+                                            .await;
+                                        state.update(cx, |s, cx| {
+                                            s.complete_save(id, None, result, started.elapsed());
+                                            cx.notify();
+                                        });
+                                    })
+                                    .detach();
                                 } else if let Err(e) = prepared {
-                                    crate::state::log_line(&format!("[save as] {e}"));
-                                    s.update(cx, |st, _| {
-                                        st.apply_effect(crate::app::command::AppEffect::ShowError(
-                                            format!("Save As failed: {e}"),
+                                    crate::state::log_line(&format!("[save] {e}"));
+                                    this.state.update(cx, |s, _| {
+                                        s.apply_effect(crate::app::command::AppEffect::ShowError(
+                                            format!("Save failed: {e}"),
                                         ));
                                     });
                                 }
+                                cx.notify();
+                            }),
+                        ))
+                        .child(Self::menu_item("tab-ctx-save-as", "Save As", p, {
+                            let s = save_as_state.clone();
+                            cx.listener(move |this, _ev, _window, cx| {
+                                this.context_menu = None;
+                                cx.notify();
+                                let (dir, suggested) = {
+                                    let st = s.read(cx);
+                                    let tab = st.workspace().tabs.iter().find(|t| t.id == tab_id);
+                                    let dir = tab
+                                        .and_then(|t| t.file_path.as_ref())
+                                        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+                                        .unwrap_or_else(|| {
+                                            st.workspace().working_directory.clone()
+                                        });
+                                    let suggested = tab
+                                        .map(|t| t.title.clone())
+                                        .filter(|t| t.ends_with(".docx"))
+                                        .unwrap_or_else(|| "Untitled.docx".to_string());
+                                    (dir, suggested)
+                                };
+                                let path_rx = cx.prompt_for_new_path(&dir, Some(&suggested));
+                                let s = s.clone();
+                                cx.spawn(async move |_this, cx| {
+                                    let Ok(Ok(Some(path))) = path_rx.await else {
+                                        return; // cancelled, or no picker available
+                                    };
+                                    let prepared = s.update(cx, |st, cx| {
+                                        // Resolved after the await: tabs can be reordered or closed.
+                                        let prepared = st
+                                            .workspace()
+                                            .tabs
+                                            .iter()
+                                            .position(|t| t.id == tab_id)
+                                            .map(|idx| st.prepare_save_as(idx, path))
+                                            .transpose()
+                                            .map(|prepared| prepared.flatten());
+                                        cx.notify();
+                                        prepared
+                                    });
+                                    if let Ok(Some((id, paragraphs, origin, path, doc_style))) =
+                                        prepared
+                                    {
+                                        let started = std::time::Instant::now();
+                                        let save_path = path.clone();
+                                        let result = cx
+                                            .background_executor()
+                                            .spawn(async move {
+                                                crate::app::store::DocumentStore::save_document(
+                                                    &paragraphs,
+                                                    origin.as_deref(),
+                                                    &save_path,
+                                                    doc_style,
+                                                )
+                                            })
+                                            .await;
+                                        s.update(cx, |st, cx| {
+                                            st.complete_save(
+                                                id,
+                                                Some(path),
+                                                result,
+                                                started.elapsed(),
+                                            );
+                                            cx.notify();
+                                        });
+                                    } else if let Err(e) = prepared {
+                                        crate::state::log_line(&format!("[save as] {e}"));
+                                        s.update(cx, |st, _| {
+                                            st.apply_effect(
+                                                crate::app::command::AppEffect::ShowError(format!(
+                                                    "Save As failed: {e}"
+                                                )),
+                                            );
+                                        });
+                                    }
+                                })
+                                .detach();
                             })
-                            .detach();
-                        })
-                    }))
-                    .child(div().h(px(1.0)).my(px(space::XXS)).bg(rgb(p.border_subtle)))
+                        }))
+                        .child(div().h(px(1.0)).my(px(space::XXS)).bg(rgb(p.border_subtle)))
+                    })
+                    .child(Self::menu_item(
+                        "tab-ctx-split",
+                        "Open in Split Pane",
+                        p,
+                        cx.listener(move |this, _ev, _window, cx| {
+                            this.context_menu = None;
+                            this.state.update(cx, |s, cx| {
+                                s.open_in_split(tab_id);
+                                cx.notify();
+                            });
+                            cx.notify();
+                        }),
+                    ))
                     .child(Self::menu_item(
                         "tab-ctx-close",
                         "Close",
@@ -272,9 +302,7 @@ impl TabBar {
                             this.state.update(cx, |s, cx| {
                                 // Through `request_close_tab`, so a dirty tab gets
                                 // the same Save/Discard/Cancel dialog the × does.
-                                if let Some(idx) =
-                                    s.workspace().tabs.iter().position(|t| t.id == tab_id)
-                                {
+                                if let Some(idx) = s.strip().iter().position(|&t| t == tab_id) {
                                     s.request_close_tab(idx);
                                 }
                                 cx.notify();
@@ -289,9 +317,7 @@ impl TabBar {
                         cx.listener(move |this, _ev, _window, cx| {
                             this.context_menu = None;
                             this.state.update(cx, |s, cx| {
-                                if let Some(idx) =
-                                    s.workspace().tabs.iter().position(|t| t.id == tab_id)
-                                {
+                                if let Some(idx) = s.strip().iter().position(|&t| t == tab_id) {
                                     s.close_tabs_to_left(idx);
                                 }
                                 cx.notify();
@@ -306,9 +332,7 @@ impl TabBar {
                         cx.listener(move |this, _ev, _window, cx| {
                             this.context_menu = None;
                             this.state.update(cx, |s, cx| {
-                                if let Some(idx) =
-                                    s.workspace().tabs.iter().position(|t| t.id == tab_id)
-                                {
+                                if let Some(idx) = s.strip().iter().position(|&t| t == tab_id) {
                                     s.close_tabs_to_right(idx);
                                 }
                                 cx.notify();
@@ -425,10 +449,10 @@ impl Render for TabBar {
         let state = self.state.read(cx);
         let p = state.current_palette();
         let accent_alt = p.accent_alt;
-        let tabs = state.workspace().tabs.clone();
-        let active_idx = state.workspace().active_tab;
+        let tabs = state.strip_tabs();
+        let active_idx = state.focused_position();
         // Mark the secondary pane's tab.
-        let secondary_idx = state.pane_tab_index(crate::state::Pane::Secondary);
+        let secondary_id = state.pane_tab_id(crate::state::Pane::Secondary);
         let speech_id = state.speech_tab_id();
         let speech_prompt = state.ui().speech_prompt.clone();
         let prompt_label = match &state.ui().prompt_kind {
@@ -469,7 +493,7 @@ impl Render for TabBar {
             .enumerate()
             .map(|(idx, tab)| {
                 let is_active = idx == active_idx;
-                let title = if tab.document.is_modified {
+                let title = if tab.modified {
                     format!("● {}", tab.title)
                 } else {
                     tab.title.clone()
@@ -498,6 +522,7 @@ impl Render for TabBar {
                 let rename_input_id = ElementId::named_usize("tab-rename-input", tab.id.0);
                 // Raw title, without the modified "● " prefix.
                 let tab_id_for_rename = tab.id;
+                let is_document = tab.kind.is_none();
                 let tab_title_for_rename = tab.title.clone();
 
                 let is_renaming = renaming_tab_id == Some(tab.id);
@@ -548,7 +573,7 @@ impl Render for TabBar {
                             .active(move |s| s.bg(rgb(chrome_active)))
                     })
                     .when(is_active, move |d| d.border_t_1().border_color(rgb(accent)))
-                    .when(Some(idx) == secondary_idx, move |d| {
+                    .when(Some(tab.id) == secondary_id, move |d| {
                         d.border_b_2().border_color(rgb(accent_alt))
                     })
                     // Highlight this tab's left edge when a dragged tab hovers over it.
@@ -571,7 +596,7 @@ impl Render for TabBar {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
-                            if ev.click_count >= 2 {
+                            if ev.click_count >= 2 && is_document {
                                 this.renaming_tab_id = Some(tab_id_for_rename);
                                 this.rename_buffer = tab_title_for_rename.clone();
                                 this.rename_focus.clone().focus(window, cx);
@@ -617,6 +642,13 @@ impl Render for TabBar {
                             cx.new(|_| ghost)
                         },
                     )
+                    .when(matches!(tab.kind, Some(TabKind::Chat(_))), |d| {
+                        d.child(crate::icons::icon(
+                            crate::icons::Icon::Ai,
+                            p.text_muted,
+                            14.0,
+                        ))
+                    })
                     .child(title_area)
                     // Speech doc pill, in the title's own color like the "●" marker.
                     .when(speech_id == Some(tab.id), move |d| {

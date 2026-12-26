@@ -1,12 +1,13 @@
 // Not `super::*`: its `gpui::*` brings in a `test` macro that shadows the one `#[gpui::test]`
 // expands to.
 use super::{Edit, Kind, Menu, OcrState, Paint, PdfView, Pos, Source, Spot};
+use crate::document::TabId;
 use crate::keybinds::{
     CopyAction, CutAction, HighlightAction, SelectAllAction, UnderlineAction, UndoAction,
 };
 use crate::pdf::marks::tests::whole;
 use crate::pdf::page::tests::{hello, pdf, FONT};
-use crate::state::AppState;
+use crate::state::{AppState, TabKind};
 use gpui::{
     div, point, prelude::*, px, Context, Entity, MouseButton, TestAppContext, VisualTestContext,
     Window,
@@ -25,7 +26,7 @@ impl Render for Root {
     }
 }
 
-/// Writes a PDF to a temp file and opens it.
+/// Writes a PDF to a temp file and opens it beside a document.
 fn open<'a>(
     name: &str,
     bytes: &[u8],
@@ -39,14 +40,29 @@ fn open<'a>(
     let path = std::env::temp_dir().join(format!("vimbatim-{}-{name}.pdf", std::process::id()));
     std::fs::write(&path, bytes).unwrap();
     let state = cx.new(|_| AppState::new());
-    let (root, cx) = cx.add_window_view(|_, cx| Root(cx.new(|cx| PdfView::new(state.clone(), cx))));
+    // The split takes one id for a blank tab, which the PDF then replaces.
+    let next = TabId(state.read_with(cx, |s, _| s.workspace().next_tab_id) + 1);
+    let (root, cx) =
+        cx.add_window_view(|_, cx| Root(cx.new(|cx| PdfView::new(state.clone(), next, cx))));
     let view = root.update(cx, |root, _| root.0.clone());
     // After the window, whose creation runs all background work: here none of it has run yet.
     state.update(cx, |s, cx| {
-        s.open_pdf(path.clone());
+        s.open_file_in_side_pane(path.clone());
         cx.notify();
     });
     (state, view, cx, path)
+}
+
+/// Shows another PDF in the same view, as if its tab had changed.
+fn show(
+    state: &Entity<AppState>,
+    view: &Entity<PdfView>,
+    path: PathBuf,
+    cx: &mut VisualTestContext,
+) {
+    let id = state.update(cx, |s, _| s.open_view(TabKind::Pdf(path)));
+    view.update(cx, |v, _| v.tab = id);
+    state.update(cx, |_, cx| cx.notify());
 }
 
 /// Three pages, each a full-page picture with no text.
@@ -75,7 +91,7 @@ fn scan() -> Vec<u8> {
 fn late_result_for_a_closed_pdf_is_dropped(cx: &mut TestAppContext) {
     let (state, view, cx, path) = open("late", &hello(0), cx);
     state.update(cx, |s, cx| {
-        s.close_pdf();
+        s.close_tab(s.focused_position());
         cx.notify();
     });
     cx.run_until_parked();
@@ -83,10 +99,7 @@ fn late_result_for_a_closed_pdf_is_dropped(cx: &mut TestAppContext) {
         assert!(v.file.is_none() && v.sizes.is_empty() && v.slots.is_empty());
     });
     // Opening it again works.
-    state.update(cx, |s, cx| {
-        s.open_pdf(path.clone());
-        cx.notify();
-    });
+    show(&state, &view, path.clone(), cx);
     cx.run_until_parked();
     view.update(cx, |v, _| {
         assert_eq!(v.sizes, [(300.0, 300.0)]);
@@ -121,10 +134,7 @@ fn ocr_runs_one_page_at_a_time(cx: &mut TestAppContext) {
     // Another PDF opened meanwhile must not get that page's text.
     let other = path.with_extension("other.pdf");
     std::fs::write(&other, hello(0)).unwrap();
-    state.update(cx, |s, cx| {
-        s.open_pdf(other.clone());
-        cx.notify();
-    });
+    show(&state, &view, other.clone(), cx);
     view.update(cx, |v, _| assert!(v.ocr_running.is_some()));
     cx.run_until_parked();
     view.update(cx, |v, _| {
@@ -135,10 +145,7 @@ fn ocr_runs_one_page_at_a_time(cx: &mut TestAppContext) {
         assert_eq!(v.slots[0].ocr, OcrState::No);
     });
     // And the pane still reads scans afterwards.
-    state.update(cx, |s, cx| {
-        s.open_pdf(path.clone());
-        cx.notify();
-    });
+    show(&state, &view, path.clone(), cx);
     cx.run_until_parked();
     view.update(cx, |v, _| assert_eq!(v.slots[0].ocr, OcrState::Done));
     std::fs::remove_file(other).unwrap();
@@ -375,13 +382,49 @@ fn marks_are_saved_even_if_the_pdf_is_closed_at_once(cx: &mut TestAppContext) {
         v.mark_section(cx);
     });
     state.update(cx, |s, cx| {
-        s.close_pdf();
+        s.close_tab(s.focused_position());
         cx.notify();
     });
     cx.run_until_parked();
     let file = crate::pdf::page::PdfFile::open(&path).unwrap();
     assert_eq!(crate::pdf::marks::read(&file).len(), 2);
     std::fs::remove_file(path).unwrap();
+}
+
+/// Closing a tab drops its view, with marks perhaps still being written.
+#[gpui::test]
+fn marks_outlive_the_view_and_so_do_their_errors(cx: &mut TestAppContext) {
+    for changed in [false, true] {
+        let (state, view, cx, path) = open("dropped", &whole(hello(0)), cx);
+        cx.run_until_parked();
+        select(&view, cx, (0, 0), (0, 5));
+        if changed {
+            std::fs::write(&path, whole(three_pages())).unwrap();
+        }
+        view.update(cx, |v, cx| {
+            v.paint(Paint::Underline, cx);
+            v.paint(Paint::Highlight("yellow".into()), cx);
+        });
+        let weak = view.downgrade();
+        drop(view);
+        state.update(cx, |s, cx| {
+            s.close_tab(s.focused_position());
+            cx.notify();
+        });
+        cx.update(|window, cx| {
+            let root = window.root::<Root>().flatten().unwrap();
+            let other = cx.new(|cx| PdfView::new(state.clone(), TabId(999), cx));
+            root.update(cx, |root, _| root.0 = other);
+        });
+        assert!(weak.upgrade().is_none());
+        cx.run_until_parked();
+        let file = crate::pdf::page::PdfFile::open(&path).unwrap();
+        let saved = crate::pdf::marks::read(&file).len();
+        assert_eq!(saved, if changed { 0 } else { 2 });
+        let told = state.update(cx, |s, _| s.ui().notifications.len());
+        assert_eq!(told > 0, changed);
+        std::fs::remove_file(path).unwrap();
+    }
 }
 
 #[gpui::test]
@@ -601,5 +644,40 @@ fn the_highlight_key_works_in_the_pdf_but_not_while_renaming(cx: &mut TestAppCon
     cx.simulate_keystrokes("f11");
     cx.run_until_parked();
     view.update(cx, |v, _| assert_eq!(v.marks.len(), 1));
+    std::fs::remove_file(path).unwrap();
+}
+
+#[gpui::test]
+fn a_covered_pdf_keeps_its_place_but_not_its_pictures(cx: &mut TestAppContext) {
+    let (state, view, cx, path) = open("covered", &three_pages(), cx);
+    cx.run_until_parked();
+    view.update(cx, |v, cx| {
+        v.zoom_by(2.0, cx);
+        v.scroll_to(200.0);
+    });
+    cx.run_until_parked();
+    let pictures = |v: &PdfView| v.slots.iter().filter(|s| s.image.is_some()).count();
+    let zoom = view.update(cx, |v, _| {
+        assert!(pictures(v) > 0);
+        v.zoom
+    });
+    state.update(cx, |s, cx| {
+        s.new_tab();
+        cx.notify();
+    });
+    view.update(cx, |v, _| {
+        assert!(!v.shown && v.ocr.is_none());
+        assert_eq!(pictures(v), 0);
+        assert_eq!((v.scrolled(), v.zoom), (200.0, zoom));
+    });
+    state.update(cx, |s, cx| {
+        s.prev_tab();
+        cx.notify();
+    });
+    cx.run_until_parked();
+    view.update(cx, |v, _| {
+        assert!(pictures(v) > 0);
+        assert_eq!((v.scrolled(), v.zoom), (200.0, zoom));
+    });
     std::fs::remove_file(path).unwrap();
 }

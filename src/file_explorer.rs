@@ -625,7 +625,7 @@ impl FileExplorer {
                             if crate::state::is_pdf(&path) {
                                 side_pane.update(cx, |s, cx| {
                                     s.close_file_context_menu();
-                                    s.open_pdf(path);
+                                    s.open_file_in_side_pane(path);
                                     cx.notify();
                                 });
                                 return;

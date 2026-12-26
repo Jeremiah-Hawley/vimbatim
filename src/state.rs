@@ -722,10 +722,46 @@ impl Default for GlobalVimState {
     }
 }
 
+/// `active_tab` when neither pane shows a document. Past the end of any list, so `tabs.get` is `None`.
+pub const NO_DOCUMENT: usize = usize::MAX;
+
+/// What a tab that isn't a Word document shows. A new kind goes here and in
+/// `MainWindow::pane_view`; documents are `Tab`s, which are autosaved and restored as `.docx`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum TabKind {
+    Pdf(PathBuf),
+    /// An AI chat, by its conversation's id.
+    Chat(String),
+}
+
+pub struct ViewTab {
+    pub id: TabId,
+    pub kind: TabKind,
+}
+
+/// One tab as the tab bar draws it.
+#[derive(Clone)]
+pub struct StripTab {
+    pub id: TabId,
+    pub title: String,
+    pub modified: bool,
+    /// `None` for a document.
+    pub kind: Option<TabKind>,
+}
+
 /// Tab, pane, and filesystem-navigation state.
 pub struct WorkspaceState {
+    /// The open Word documents. `AppState::strip` has every tab, in the order shown.
     pub tabs: Vec<Tab>,
+    /// Index in `tabs` of the document that commands act on: the focused pane's, else the other
+    /// pane's, else `NO_DOCUMENT`. Only `set_panes` moves it.
     pub active_tab: usize,
+    /// Tabs that aren't documents.
+    pub views: Vec<ViewTab>,
+    /// Order of the tab bar. May miss new tabs or name closed ones: read it through `strip`.
+    pub tab_order: Vec<TabId>,
+    /// The document last shown, for commands that need one while none is on screen.
+    pub last_document: Option<TabId>,
     pub pending_focus_editor: Option<Pane>,
     pub next_tab_id: usize,
     pub closed_tabs: Vec<PathBuf>,
@@ -739,8 +775,6 @@ pub struct WorkspaceState {
     pub split_dragging: bool,
     /// Explicitly marked speech doc (`speech_tab_id` falls back to a title match).
     pub speech_tab: Option<TabId>,
-    /// The PDF in the side pane. Never a tab: tabs are autosaved and restored as `.docx`.
-    pub pdf: Option<PathBuf>,
     /// Goes up with every request to open a PDF, so asking for the same one again is noticed.
     pub pdf_requests: usize,
 }

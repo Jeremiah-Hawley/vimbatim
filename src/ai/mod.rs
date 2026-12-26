@@ -16,7 +16,7 @@ pub mod sidebar;
 pub mod skills;
 pub mod tools;
 
-use crate::state::AppState;
+use crate::state::{AppState, TabKind};
 use gpui::{App, AppContext as _, Context, Entity, Global};
 use provider::{AgentEvent, AgentProvider, TurnHandle, TurnRequest};
 use session::{ChatItem, Conversation};
@@ -161,6 +161,14 @@ pub fn install(
     let toggled = store.clone();
     cx.on_action(move |_: &crate::keybinds::ToggleAiSidebarAction, cx| {
         toggled.update(cx, |s, cx| {
+            // From a tab, the chat goes back to the sidebar.
+            let from_tab = s.app.update(cx, |app, cx| {
+                cx.notify();
+                app.close_chat_tab()
+            });
+            if from_tab {
+                s.visible = false;
+            }
             s.toggle_visible();
             cx.notify();
         });
@@ -438,6 +446,24 @@ impl AiStore {
             self.sidebar_width_dirty = false;
             cx.notify();
         }
+    }
+    /// Moves the chat from the sidebar to a tab.
+    pub fn open_in_tab(&mut self, cx: &mut Context<Self>) {
+        self.visible = false;
+        let chat = TabKind::Chat(self.conversation.id.clone());
+        self.app.update(cx, |app, cx| {
+            app.open_view(chat);
+            cx.notify();
+        });
+        cx.notify();
+    }
+    pub fn is_in_tab(&self, cx: &App) -> bool {
+        let app = self.app.read(cx);
+        app.chat_tab().is_some_and(|(id, _)| app.is_on_screen(id))
+    }
+    /// Drawn at the side of the window, and so taking up width there.
+    pub fn is_docked(&self, cx: &App) -> bool {
+        self.settings.enabled && self.visible && !self.is_in_tab(cx)
     }
     pub fn toggle_visible(&mut self) {
         if self.settings.enabled {
